@@ -12,6 +12,7 @@ use asif::{ChunkState, Error, Image, Storage};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use tempfile::{Builder, NamedTempFile};
 
+use crate::attach::open_failure;
 use crate::util::{Failure, print_error};
 
 /// Failure of [`write_raw`], told apart so the message can name the right file.
@@ -98,7 +99,7 @@ pub fn commit(tmp: NamedTempFile, target: &Path, force: bool) -> io::Result<()> 
 pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failure> {
     let file = File::open(source).map_err(|e| Failure::at(source, e))?;
     let source_meta = file.metadata().map_err(|e| Failure::at(source, e))?;
-    let image = Image::from_file(file).map_err(|e| Failure::at(source, e))?;
+    let image = Image::from_file(file).map_err(|e| open_failure(source, e))?;
     check_target(target, &source_meta, force)?;
 
     // Registered before the temporary file exists, so a signal can never leave it behind.

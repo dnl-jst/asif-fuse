@@ -62,16 +62,55 @@ pub struct Process {
 }
 
 /// What a server has to say to whoever wants it to stop.
+///
+/// A server that ends in order leaves nothing or `Failed`. After any other status it has died.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
+    /// It has received a request to stop and saves the changes to the image first. That takes as
+    /// long as it takes.
+    Saving {
+        request: u64,
+        /// The image, for messages.
+        image: String,
+    },
     /// It keeps running, because it could not follow a request to stop.
     Busy {
         /// Number of the request, counted from 1.
         request: u64,
         reason: String,
     },
+    /// It keeps running, but there are changes that it cannot save. Also the answer to the
+    /// request with this number, if there was one.
+    Unsaved { request: u64, reason: String },
     /// It ended, but not everything went well.
     Failed(String),
+}
+
+impl Status {
+    /// The last request that the server knows about, and its answer to that.
+    pub fn answer(&self) -> (u64, Option<&str>) {
+        match self {
+            Status::Saving { request, .. } => (*request, None),
+            Status::Busy { request, reason } | Status::Unsaved { request, reason } => {
+                (*request, Some(reason))
+            }
+            Status::Failed(_) => (0, None),
+        }
+    }
+
+    /// What went wrong, if this is the last status of a server that has ended.
+    pub fn last_words(&self) -> Option<String> {
+        match self {
+            Status::Busy { .. } => None,
+            Status::Failed(reason) => Some(reason.clone()),
+            Status::Unsaved { reason, .. } => Some(format!(
+                "the server ended before it had saved everything, so changes may be lost: {reason}"
+            )),
+            Status::Saving { image, .. } => Some(format!(
+                "the server ended while it was saving {image}; the last changes may be lost"
+            )),
+        }
+    }
 }
 
 impl Session {
@@ -143,6 +182,19 @@ impl Process {
     fn status_name(self) -> String {
         format!("{}-{}.status", self.pid, self.start_time)
     }
+
+    fn from_status_name(name: &str) -> Option<Self> {
+        let (pid, start_time) = name.strip_suffix(".status")?.split_once('-')?;
+        Some(Process {
+            pid: pid.parse().ok()?,
+            start_time: start_time.parse().ok()?,
+        })
+    }
+
+    /// Whether it is still there.
+    fn exists(self) -> bool {
+        start_time(self.pid).is_ok_and(|t| t == self.start_time)
+    }
 }
 
 /// Start time of process `pid` in clock ticks since boot.
@@ -173,6 +225,18 @@ pub fn save(s: &Session) -> Result<()> {
 /// Forget `s` and the status of its server. Newer sessions with the same target stay.
 pub fn remove(s: &Session) -> Result<()> {
     StateDir::open_default()?.remove(s)
+}
+
+/// The session that serves `image` (a canonical path) now, if it is recorded.
+pub fn serving(image: &Path) -> Result<Option<Session>> {
+    let mut sessions = StateDir::open_default()?.sessions()?;
+    sessions.retain(|s| s.image == image && s.process().exists());
+    Ok(sessions.pop())
+}
+
+/// See [`StateDir::unseen_failures`].
+pub fn unseen_failures(image: &Path, target: &Path) -> Result<Vec<String>> {
+    StateDir::open_default()?.unseen_failures(image, target)
 }
 
 /// Keep other `asif` commands away from `target` until the result is dropped. Waits up to
@@ -289,21 +353,65 @@ impl StateDir {
     /// must not remove the record of an `asif mount`, as that is still needed to clean up.
     pub fn remove_of_process(&self, p: Process) -> Result<()> {
         let _lock = self.lock()?;
-        let failed = |e: Errno| Failure::at(&self.path, io::Error::from(e));
-        for entry in Dir::read_from(&self.dir).map_err(failed)? {
-            let name = entry.map_err(failed)?.file_name().to_owned();
-            let Some(name) = name.to_str().ok().filter(|n| n.ends_with(".json")) else {
-                continue;
-            };
+        for name in self.names(".json")? {
             // Records of others must not get in the way, whatever is wrong with them.
-            if let Ok(Some(found)) = self.read::<Session>(name)
+            if let Ok(Some(found)) = self.read::<Session>(&name)
                 && found.process() == p
                 && found.mount.is_none()
             {
-                self.delete(name)?;
+                self.delete(&name)?;
             }
         }
         self.delete(&p.status_name())
+    }
+
+    /// The names of all files that end with `suffix` and are valid text, like all of ours.
+    fn names(&self, suffix: &str) -> Result<Vec<String>> {
+        let failed = |e: Errno| Failure::at(&self.path, io::Error::from(e));
+        let mut names = vec![];
+        for entry in Dir::read_from(&self.dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            names.extend(entry.file_name().to_str().map(String::from));
+        }
+        names.retain(|n| n.ends_with(suffix));
+        Ok(names)
+    }
+
+    /// All readable records.
+    fn sessions(&self) -> Result<Vec<Session>> {
+        let names = self.names(".json")?;
+        Ok(names
+            .iter()
+            .filter_map(|name| self.read(name).ok()?)
+            .collect())
+    }
+
+    /// Failures of servers that have ended, as far as `asif unmount` on `target` does not report
+    /// them anyway: those that no record leads to, which are forgotten with this, and those of
+    /// sessions that served `image` elsewhere.
+    pub fn unseen_failures(&self, image: &Path, target: &Path) -> Result<Vec<String>> {
+        let _lock = self.lock()?;
+        let sessions = self.sessions()?;
+        let mut failures = vec![];
+        for name in self.names(".status")? {
+            let Some(process) = Process::from_status_name(&name).filter(|p| !p.exists()) else {
+                continue;
+            };
+            let status = self.read::<Status>(&name).ok().flatten();
+            let last_words = status.and_then(|s| s.last_words());
+            match sessions.iter().find(|s| s.process() == process) {
+                None => {
+                    failures.extend(last_words);
+                    self.delete(&name)?;
+                }
+                Some(s) if s.image == image && s.target != target => {
+                    let place = s.target.display();
+                    failures.extend(last_words.map(|words| format!("{place}: {words}")));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(failures)
     }
 
     /// Path of the private directory for the FUSE file system of an `asif mount` on `target`.
@@ -341,6 +449,11 @@ impl StateDir {
     pub fn save_status(&self, p: Process, status: &Status) -> Result<()> {
         let _lock = self.lock()?;
         self.write(&p.status_name(), status)
+    }
+
+    pub fn remove_status(&self, p: Process) -> Result<()> {
+        let _lock = self.lock()?;
+        self.delete(&p.status_name())
     }
 
     /// Claim what `stop` asks of the server `p`; `None` if others still do after `timeout`.
@@ -788,6 +901,46 @@ mod tests {
         assert!(s.load(&other.target).is_ok());
         assert!(s.load(&reused.target).is_ok());
         assert_eq!(files(&d), 2);
+    }
+
+    #[test]
+    fn failures_that_nobody_would_see_are_found() {
+        let (d, s) = dir();
+        // Pids above the limit of the kernel never exist.
+        let save = |pid: u32, target: Option<&str>, image: &str, status: &Status| {
+            let mut x = session(target.unwrap_or("/"));
+            (x.pid, x.image) = (4_194_305 + pid, image.into());
+            if target.is_some() {
+                s.save(&x).unwrap();
+            }
+            s.save_status(x.process(), status).unwrap();
+        };
+        let failed = |text: &str| Status::Failed(text.into());
+        let ours = "/images/a.asif";
+        save(1, None, ours, &failed("one"));
+        save(2, Some("/mnt/2"), ours, &failed("two"));
+        save(3, Some("/mnt/3"), "/images/b.asif", &failed("three"));
+        save(4, Some("/mnt/here"), ours, &failed("four"));
+        let busy = Status::Busy {
+            request: 1,
+            reason: "five".into(),
+        };
+        save(5, None, ours, &busy);
+        // A server that is still there speaks for itself.
+        let me = Process::current().unwrap();
+        s.save_status(me, &failed("me")).unwrap();
+
+        let find = || {
+            let found = s.unseen_failures(Path::new(ours), Path::new("/mnt/here"));
+            let mut found = found.unwrap();
+            found.sort();
+            found
+        };
+        assert_eq!(find(), ["/mnt/2: two", "one"]);
+        // Without a record there is no second chance; the others are left to `asif unmount`.
+        assert_eq!(find(), ["/mnt/2: two"]);
+        assert_eq!(files(&d), 7);
+        assert_eq!(s.status(me).unwrap(), Some(failed("me")));
     }
 
     #[test]

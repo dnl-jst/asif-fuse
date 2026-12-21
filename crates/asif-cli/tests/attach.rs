@@ -11,20 +11,28 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink,
+};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use asif::Storage;
+use rustix::fs::FallocateFlags;
 use rustix::process::{Pid, Signal};
 
-use common::{ImageBuilder, pseudo_random};
+use common::{Fault, ImageBuilder, Op, SimStorage, pseudo_random, sample};
 
 const CS: usize = 32768;
+const EPERM: i32 = 1;
 const EIO: i32 = 5;
+const EACCES: i32 = 13;
+const ENOSPC: i32 = 28;
 const EROFS: i32 = 30;
+const EOPNOTSUPP: i32 = 95;
 /// Upper limit for anything that is expected to happen soon.
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -104,11 +112,44 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Held while a program is started. A new process has copies of all our open files until its
+/// `exec`, so without this a file that a test has just closed could still be in use, because
+/// another test starts something. This way nothing is left of it once a program has started.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn starting() -> MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What to use instead of the methods of [`Command`].
+trait Start {
+    fn start(&mut self) -> std::io::Result<Child>;
+    fn run_status(&mut self) -> std::io::Result<ExitStatus>;
+    fn run_output(&mut self) -> std::io::Result<Output>;
+}
+
+impl Start for Command {
+    fn start(&mut self) -> std::io::Result<Child> {
+        let _guard = starting();
+        self.spawn()
+    }
+
+    fn run_status(&mut self) -> std::io::Result<ExitStatus> {
+        self.start()?.wait()
+    }
+
+    fn run_output(&mut self) -> std::io::Result<Output> {
+        self.stdin(Stdio::null());
+        self.stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.start()?.wait_with_output()
+    }
+}
+
 fn signal(pid: u32, name: &str) {
     let s = Command::new("kill")
         .arg(format!("-{name}"))
         .arg(pid.to_string())
-        .status()
+        .run_status()
         .unwrap();
     assert!(s.success());
 }
@@ -161,7 +202,7 @@ fn detach_mounts_below(root: &Path) {
             .args(["-u", "-z", "--"])
             .arg(&m.point)
             .stderr(Stdio::null())
-            .status();
+            .run_status();
     }
 }
 
@@ -253,7 +294,7 @@ impl Fixture {
 
     fn with(turn: Turn, limit: Duration) -> Option<Self> {
         let device = OpenOptions::new().read(true).write(true).open("/dev/fuse");
-        let helper = Command::new("fusermount3").arg("-V").output();
+        let helper = Command::new("fusermount3").arg("-V").run_output();
         let reason = match (device, helper) {
             (Err(e), _) => format!("/dev/fuse is not usable: {e}"),
             (_, Err(e)) => format!("fusermount3 is not usable: {e}"),
@@ -379,7 +420,7 @@ impl Fixture {
 /// Run to the end with captured output. Output only ends once every process that holds the
 /// pipes is gone, so a server that keeps them shows up as a timeout.
 fn finish(c: &mut Command) -> Run {
-    let child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).start();
     let child = child.unwrap();
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -432,7 +473,11 @@ fn attach_shows_exactly_disk_raw() {
     assert_eq!(r.out, format!("{}\n", f.mnt.join("disk.raw").display()));
 
     // `ls -a` shows the raw entries, unlike `read_dir`.
-    let ls = Command::new("ls").arg("-a").arg(&f.mnt).output().unwrap();
+    let ls = Command::new("ls")
+        .arg("-a")
+        .arg(&f.mnt)
+        .run_output()
+        .unwrap();
     let listed = String::from_utf8(ls.stdout).unwrap();
     let mut listed: Vec<&str> = listed.lines().collect();
     listed.sort();
@@ -441,7 +486,7 @@ fn attach_shows_exactly_disk_raw() {
     let m = fs::symlink_metadata(f.mnt.join("disk.raw")).unwrap();
     assert!(m.is_file());
     assert_eq!(m.len(), 8 * CS as u64);
-    assert_eq!(m.mode() & 0o7777, 0o444);
+    assert_eq!(m.mode() & 0o7777, 0o400);
     let me = fs::metadata(&f.root).unwrap();
     assert_eq!((m.uid(), m.gid()), (me.uid(), me.gid()));
     let d = fs::metadata(&f.mnt).unwrap();
@@ -723,7 +768,7 @@ fn a_pipe_as_target_is_refused_without_waiting_for_it() {
     let f = fixture!();
     let img = f.image("a.asif", &small_image());
     let pipe = f.root.join("pipe");
-    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    let made = Command::new("mkfifo").arg(&pipe).run_status().unwrap();
     assert!(made.success());
     let r = f.asif(&["attach".as_ref(), img.as_path(), &pipe]);
     assert_eq!(r.code, 1);
@@ -921,7 +966,7 @@ fn killed_server_does_not_block_a_new_attach() {
 }
 
 fn fusermount(args: &[&str], dir: &Path) {
-    let s = Command::new("fusermount3").args(args).arg(dir).status();
+    let s = Command::new("fusermount3").args(args).arg(dir).run_status();
     assert!(s.unwrap().success());
 }
 
@@ -1032,7 +1077,7 @@ fn use_in_another_mount_namespace_is_reported() {
     // The new namespace gets copies of all mounts, which ours does not reach.
     let mut holder = Command::new("unshare");
     holder.args(["--user", "--mount", "sh", "-c", "echo; exec sleep 600"]);
-    let holder = holder.stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let holder = holder.stdout(Stdio::piped()).stderr(Stdio::null()).start();
     let Ok(holder) = holder else {
         common::skip("unshare is not installed");
         return;
@@ -1141,7 +1186,7 @@ struct DeafMount {
     session: Option<fuser::BackgroundSession>,
 }
 
-struct Deaf(std::sync::Mutex<mpsc::Receiver<()>>);
+struct Deaf(Mutex<mpsc::Receiver<()>>);
 
 impl fuser::Filesystem for Deaf {
     fn statfs(&self, _: &fuser::Request, _: fuser::INodeNo, reply: fuser::ReplyStatfs) {
@@ -1156,7 +1201,8 @@ impl DeafMount {
         let mut config = fuser::Config::default();
         config.mount_options = vec![fuser::MountOption::Subtype("asif".into())];
         config.n_threads = Some(4);
-        let deaf = Deaf(std::sync::Mutex::new(released));
+        let deaf = Deaf(Mutex::new(released));
+        let _guard = starting();
         let session = fuser::Session::new(deaf, dir, &config).unwrap();
         DeafMount {
             release: Some(release),
@@ -1268,7 +1314,7 @@ fn a_reused_pid_is_never_signalled() {
     let server = f.attach_ok(&f.image("a.asif", &small_image()));
     // Start times count in ticks of 10 ms. A real reuse of a pid takes far longer than one tick.
     std::thread::sleep(Duration::from_millis(50));
-    let mut other = KillOnDrop(Command::new("sleep").arg("600").spawn().unwrap());
+    let mut other = KillOnDrop(Command::new("sleep").arg("600").start().unwrap());
     let state = f.state_files().remove(0);
     let text = fs::read_to_string(&state).unwrap();
     let forged = text.replace(
@@ -1341,7 +1387,7 @@ fn server_gives_up_if_nobody_waits_for_it() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let mut c = f.command(&["__serve".as_ref(), img.as_path(), &f.mnt]);
-    let status = c.stdout(writer).stderr(Stdio::null()).status().unwrap();
+    let status = c.stdout(writer).stderr(Stdio::null()).run_status().unwrap();
     assert_eq!(status.code(), Some(1));
     f.assert_nothing_left();
 }
@@ -1441,13 +1487,1273 @@ fn runtime_directory_decides_the_place_and_must_be_set() {
     }
 }
 
+// ---------------------------------------------------------------- writing
+
+/// Like [`small_image`], but with directory versions that allow writing.
+fn writable_image() -> Vec<u8> {
+    ImageBuilder::new()
+        .dir_versions(1, 2)
+        .full(0, &pseudo_random(1, CS))
+        .full(3, &pseudo_random(2, CS))
+        .unmapped(5)
+        .partial(6, &pseudo_random(3, CS), &[1])
+        .build()
+}
+
+/// 24 chunks of 1 MiB and an odd rest, all empty.
+fn large_image() -> (Vec<u8>, usize) {
+    const MIB: u64 = 1 << 20;
+    let size = 24 * MIB + 77 * 512;
+    let image = ImageBuilder::with_chunk_size(MIB)
+        .dir_versions(1, 2)
+        .size_sectors(size / 512)
+        .build();
+    (image, size as usize)
+}
+
+impl Fixture {
+    fn disk(&self) -> PathBuf {
+        self.mnt.join("disk.raw")
+    }
+
+    /// Attach for writing at `dir`.
+    fn attach_writable_at(&self, image: &Path, dir: &Path) -> Run {
+        let args = ["attach".as_ref(), "--experimental-write".as_ref()];
+        self.asif(&[args[0], args[1], image.as_os_str(), dir.as_os_str()])
+    }
+
+    /// Attach for writing and return the server and an open file.
+    fn attach_writable(&self, image: &Path) -> (u32, File) {
+        let r = self.attach_writable_at(image, &self.mnt);
+        assert_eq!(r.code, 0, "{}", r.err);
+        (self.server(), open_rw(&self.disk()))
+    }
+
+    fn unmount_ok(&self) {
+        let r = self.unmount();
+        assert_eq!((r.code, r.out.as_str(), r.err.as_str()), (0, "", ""));
+        self.assert_nothing_left();
+    }
+
+    /// Another directory to attach to.
+    fn other(&self) -> PathBuf {
+        let dir = self.root.join("other");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The image has no problems and exactly this content.
+    fn assert_content(&self, image: &Path, want: &[u8]) {
+        let r = self.asif(&["check".as_ref(), image]);
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("No problems found"), "{}", r.out);
+        let raw = self.root.join("check.raw");
+        let r = self.asif(&["to-raw".as_ref(), "--force".as_ref(), image, &raw]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_equal(&fs::read(&raw).unwrap(), want);
+    }
+}
+
+fn open_rw(path: &Path) -> File {
+    let file = OpenOptions::new().read(true).write(true).open(path);
+    file.unwrap()
+}
+
+fn assert_equal(got: &[u8], want: &[u8]) {
+    assert_eq!(got.len(), want.len(), "length");
+    let differs = got.iter().zip(want).position(|(a, b)| a != b);
+    assert_eq!(differs, None, "position of the first difference");
+}
+
+fn errno_of<T>(r: std::io::Result<T>) -> Option<i32> {
+    match r {
+        Ok(_) => None,
+        Err(e) => Some(e.raw_os_error().unwrap()),
+    }
+}
+
+/// A FUSE file system with the single file `a.asif`, whose storage can be made to fail.
+struct FaultyFs(SimStorage);
+
+impl FaultyFs {
+    fn attr(&self, ino: fuser::INodeNo) -> fuser::FileAttr {
+        let root = ino == fuser::INodeNo::ROOT;
+        let time = std::time::UNIX_EPOCH;
+        fuser::FileAttr {
+            ino,
+            size: self.0.len().unwrap(),
+            blocks: 0,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            crtime: time,
+            kind: if root {
+                fuser::FileType::Directory
+            } else {
+                fuser::FileType::RegularFile
+            },
+            perm: 0o700,
+            nlink: 1,
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    fn answer(reply: fuser::ReplyEmpty, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+}
+
+impl fuser::Filesystem for FaultyFs {
+    fn lookup(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        name: &OsStr,
+        reply: fuser::ReplyEntry,
+    ) {
+        if name == "a.asif" {
+            let attr = self.attr(fuser::INodeNo(2));
+            reply.entry(&Duration::ZERO, &attr, fuser::Generation(0));
+        } else {
+            reply.error(fuser::Errno::ENOENT);
+        }
+    }
+    fn getattr(
+        &self,
+        _: &fuser::Request,
+        ino: fuser::INodeNo,
+        _: Option<fuser::FileHandle>,
+        reply: fuser::ReplyAttr,
+    ) {
+        reply.attr(&Duration::ZERO, &self.attr(ino));
+    }
+    fn setattr(
+        &self,
+        _: &fuser::Request,
+        ino: fuser::INodeNo,
+        changes: fuser::SetAttr,
+        _: Option<fuser::FileHandle>,
+        _: bool,
+        reply: fuser::ReplyAttr,
+    ) {
+        match changes.size.map_or(Ok(()), |size| self.0.set_len(size)) {
+            Ok(()) => reply.attr(&Duration::ZERO, &self.attr(ino)),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn open(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        _: fuser::OpenFlags,
+        _: bool,
+        reply: fuser::ReplyOpen,
+    ) {
+        reply.opened(fuser::FileHandle(0), fuser::FopenFlags::FOPEN_DIRECT_IO);
+    }
+    fn read(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        _: fuser::FileHandle,
+        offset: u64,
+        size: u32,
+        _: fuser::OpenFlags,
+        _: Option<fuser::LockOwner>,
+        reply: fuser::ReplyData,
+    ) {
+        let left = self.0.len().unwrap().saturating_sub(offset);
+        let mut data = vec![0; left.min(size.into()) as usize];
+        self.0.read_exact_at(&mut data, offset).unwrap();
+        reply.data(&data);
+    }
+    fn write(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        _: fuser::FileHandle,
+        offset: u64,
+        data: &[u8],
+        _: fuser::WriteFlags,
+        _: fuser::OpenFlags,
+        _: Option<fuser::LockOwner>,
+        reply: fuser::ReplyWrite,
+    ) {
+        match self.0.write_all_at(data, offset) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn fsync(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        _: fuser::FileHandle,
+        _: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        Self::answer(reply, self.0.sync_data());
+    }
+    fn fallocate(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        _: fuser::FileHandle,
+        offset: u64,
+        length: u64,
+        _: fuser::FallocateFlags,
+        reply: fuser::ReplyEmpty,
+    ) {
+        Self::answer(reply, self.0.punch_hole(offset, length));
+    }
+}
+
+/// An image on a disk that can be made to fail.
+struct FaultyDisk {
+    storage: SimStorage,
+    image: PathBuf,
+    // In this order: unmounted before the directory is removed.
+    _session: fuser::BackgroundSession,
+    _dir: tempfile::TempDir,
+}
+
+impl FaultyDisk {
+    fn new(bytes: Vec<u8>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let storage = SimStorage::new(bytes);
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("faulty".into())];
+        let fs = FaultyFs(storage.clone());
+        let _guard = starting();
+        let session = fuser::Session::new(fs, &path, &config).unwrap();
+        FaultyDisk {
+            storage,
+            image: path.join("a.asif"),
+            _session: session.spawn().unwrap(),
+            _dir: dir,
+        }
+    }
+
+    /// No room for metadata, which is written in single sectors. Larger writes still work.
+    fn fill_up(&self) {
+        self.storage.fail_if(|op| {
+            let metadata = matches!(op, Op::Write { data, .. } if data.len() == 512);
+            metadata.then_some(Fault {
+                errno: ENOSPC,
+                written: 0,
+            })
+        });
+    }
+
+    fn fail_syncs(&self) {
+        self.storage.fail_if(|op| {
+            (*op == Op::Sync).then_some(Fault {
+                errno: EIO,
+                written: 0,
+            })
+        });
+    }
+
+    /// Copy the current content of the image file to `path`.
+    fn copy_to(&self, path: &Path) {
+        fs::write(path, self.storage.bytes()).unwrap();
+    }
+}
+
+#[test]
+fn writing_needs_the_flag_and_warns() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let before = fs::read(&img).unwrap();
+    f.attach_ok(&img);
+    let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+    assert_eq!(mode(&f.disk()), 0o400);
+    let open = OpenOptions::new().write(true).open(f.disk());
+    assert_eq!(errno_of(open), Some(EROFS));
+    f.unmount_ok();
+    assert!(fs::read(&img).unwrap() == before, "the image was changed");
+
+    let r = f.attach_writable_at(&img, &f.mnt);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.out, format!("{}\n", f.disk().display()));
+    for part in ["asif: ", "warning", "experimental", "backup copy", "a.asif"] {
+        assert!(r.err.contains(part), "{part}: {}", r.err);
+    }
+    assert_eq!(mode(&f.disk()), 0o600);
+    let m = mounts_below(&f.root);
+    let options: Vec<&str> = m[0].options.split(',').collect();
+    for o in ["rw", "nosuid", "nodev", "noexec"] {
+        assert!(options.contains(&o), "{o}: {options:?}");
+    }
+    f.assert_attached();
+    f.unmount_ok();
+}
+
+#[test]
+fn written_data_survives_unmount_and_every_signal() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let mut want = small_raw();
+    // An existing, an unmapped, a partial and a never used chunk, across the borders.
+    let places = [100, 5 * CS - 700, 6 * CS + 513, 2 * CS - 1];
+    for (i, end) in ["unmount", "TERM", "INT", "HUP"].into_iter().enumerate() {
+        let (pid, disk) = f.attach_writable(&img);
+        let data = pseudo_random(50 + i as u64, 1500);
+        disk.write_all_at(&data, places[i] as u64).unwrap();
+        want[places[i]..places[i] + data.len()].copy_from_slice(&data);
+        assert_equal(&fs::read(f.disk()).unwrap(), &want);
+        drop(disk);
+        if end == "unmount" {
+            f.unmount_ok();
+        } else {
+            signal(pid, end);
+            f.wait_nothing_left();
+        }
+        f.assert_content(&img, &want);
+        f.attach_ok(&img);
+        assert_equal(&fs::read(f.disk()).unwrap(), &want);
+        f.unmount_ok();
+    }
+}
+
+#[test]
+fn a_mapping_that_outlives_its_file_is_saved() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    f.attach_writable(&img);
+    let script = "import mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    m = mmap.mmap(fd, 0, trackfd=False)
+except TypeError:
+    # Before Python 3.13 it keeps a copy of fd, which is closed last.
+    m = mmap.mmap(fd, 0)
+os.close(fd)
+m[40000:40005] = b'hello'
+";
+    let run = Command::new("python3")
+        .args(["-c", script])
+        .arg(f.disk())
+        .run_status();
+    match run {
+        Err(_) => return common::skip("python3 is not installed"),
+        Ok(status) => assert!(status.success()),
+    }
+    f.unmount_ok();
+    let mut want = small_raw();
+    want[40000..40005].copy_from_slice(b"hello");
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn changes_are_saved_after_a_few_seconds_without_fsync() {
+    // Starting a program closes a copy of the open file, which would save the changes.
+    let Some(f) = Fixture::alone() else { return };
+    let img = f.image("a.asif", &writable_image());
+    let (_, disk) = f.attach_writable(&img);
+    disk.write_all_at(&[7; 3000], CS as u64 + 10).unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let copy = f.root.join("copy.asif");
+    fs::write(&copy, fs::read(&img).unwrap()).unwrap();
+    let mut want = small_raw();
+    want[CS + 10..CS + 3010].fill(7);
+    f.assert_content(&copy, &want);
+    drop(disk);
+    f.unmount_ok();
+}
+
+#[test]
+fn closing_a_file_saves_its_changes() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (pid, disk) = f.attach_writable(&img);
+    disk.write_all_at(&[7; 3000], CS as u64 + 10).unwrap();
+    drop(disk);
+    signal(pid, "KILL");
+    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let mut want = small_raw();
+    want[CS + 10..CS + 3010].fill(7);
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn synchronous_writes_are_durable_when_they_return() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (pid, _) = f.attach_writable(&img);
+    // O_DSYNC, with the file still open.
+    let mut options = OpenOptions::new();
+    let disk = options.write(true).custom_flags(0o10000).open(f.disk());
+    let disk = disk.unwrap();
+    disk.write_all_at(&[7; 3000], CS as u64 + 10).unwrap();
+    signal(pid, "KILL");
+    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    drop(disk);
+    let mut want = small_raw();
+    want[CS + 10..CS + 3010].fill(7);
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn holes_and_zero_ranges_take_effect() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let blocks = || fs::metadata(&img).unwrap().blocks();
+    let before = blocks();
+    let (_, disk) = f.attach_writable(&img);
+    let mut want = small_raw();
+    let size = want.len();
+    // In the page cache, which must not show the old content afterwards.
+    assert_equal(&fs::read(f.disk()).unwrap(), &want);
+    let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+    let zero = FallocateFlags::ZERO_RANGE;
+    let zero_keep = zero | FallocateFlags::KEEP_SIZE;
+    for (flags, off, len) in [
+        (hole, 1, 1),
+        (hole, 700, 5000),
+        (zero, 9000, 777),
+        (zero_keep, 4 * CS - 3, 6),
+        // Up to the end and beyond it, which changes nothing there.
+        (hole, 6 * CS + 100, 100 * CS),
+        (zero_keep, size - 1, 1000),
+        (hole, size + 5, 1000),
+        (zero, size - 10, 10),
+        (hole, 3 * CS, CS),
+    ] {
+        rustix::fs::fallocate(&disk, flags, off as u64, len as u64)
+            .unwrap_or_else(|e| panic!("{flags:?} {off} {len}: {e}"));
+        want[off.min(size)..(off + len).min(size)].fill(0);
+        assert_equal(&fs::read(f.disk()).unwrap(), &want);
+    }
+    for (flags, off, len) in [
+        (FallocateFlags::empty(), 0, 100),
+        (FallocateFlags::KEEP_SIZE, 0, 100),
+        (zero, size - 10, 11),
+        (FallocateFlags::COLLAPSE_RANGE, 0, 4096),
+    ] {
+        let e = rustix::fs::fallocate(&disk, flags, off as u64, len as u64).unwrap_err();
+        assert_eq!(e.raw_os_error(), EOPNOTSUPP, "{flags:?}");
+    }
+    let tool = Command::new("fallocate")
+        .args(["--punch-hole", "-o", "513", "-l", "100"])
+        .arg(f.disk())
+        .run_status();
+    match tool {
+        Ok(status) => {
+            assert!(status.success());
+            want[513..613].fill(0);
+        }
+        Err(_) => common::skip("fallocate is not installed"),
+    }
+    disk.sync_all().unwrap();
+    assert!(blocks() < before, "the space of chunk 3 was not released");
+    drop(disk);
+    f.unmount_ok();
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn the_size_is_fixed_and_other_attributes_are_harmless() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (_, disk) = f.attach_writable(&img);
+    let size = small_raw().len() as u64;
+    for wrong in [0, 1, size - 1, size + 1, u64::MAX >> 2] {
+        assert_eq!(errno_of(disk.set_len(wrong)), Some(EPERM), "{wrong}");
+    }
+    disk.set_len(size).unwrap();
+    // Like on a device, truncating while opening does nothing.
+    let mut truncating = OpenOptions::new();
+    let truncating = truncating.write(true).truncate(true).open(f.disk());
+    drop(truncating.unwrap());
+    let created = File::create(f.disk()).unwrap();
+    created.set_modified(std::time::UNIX_EPOCH).unwrap();
+    fs::set_permissions(f.disk(), fs::Permissions::from_mode(0o777)).unwrap();
+    let m = fs::metadata(f.disk()).unwrap();
+    assert_eq!((m.len(), m.mode() & 0o7777), (size, 0o600));
+    f.assert_attached();
+    assert_eq!(
+        errno_of(disk.write_all_at(&[1], size)),
+        Some(ENOSPC),
+        "writing behind the end"
+    );
+
+    if !rustix::process::geteuid().is_root() {
+        let new = f.mnt.join("new");
+        assert_eq!(errno_of(File::create(&new)), Some(EACCES));
+        assert_eq!(errno_of(fs::create_dir(&new)), Some(EACCES));
+        assert_eq!(errno_of(fs::remove_file(f.disk())), Some(EACCES));
+        assert_eq!(errno_of(fs::rename(f.disk(), &new)), Some(EACCES));
+    }
+    drop((disk, created));
+    f.unmount_ok();
+    f.assert_content(&img, &small_raw());
+}
+
+#[test]
+fn dd_and_shell_redirection_work_like_on_a_device() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    f.attach_writable(&img);
+    let mut want = small_raw();
+    let part = f.image("part", &pseudo_random(8, 70_000));
+    want[..70_000].copy_from_slice(&pseudo_random(8, 70_000));
+    // Both truncate the target first.
+    let dd = Command::new("dd")
+        .arg(format!("if={}", part.display()))
+        .arg(format!("of={}", f.disk().display()))
+        .args(["bs=7001", "status=none"])
+        .run_status();
+    assert!(dd.unwrap().success());
+    assert_equal(&fs::read(f.disk()).unwrap(), &want);
+    let mut cat = Command::new("sh");
+    cat.args(["-c", "printf hello > \"$0\""]).arg(f.disk());
+    assert!(cat.run_status().unwrap().success());
+    want[..5].copy_from_slice(b"hello");
+    f.unmount_ok();
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn odd_offsets_and_sizes_above_one_request() {
+    let f = fixture!();
+    let (bytes, size) = large_image();
+    let img = f.image("a.asif", &bytes);
+    let (_, disk) = f.attach_writable(&img);
+    let mut want = vec![0; size];
+    // The kernel sends at most 1 MiB per request.
+    for (i, (off, len)) in [
+        (12_345, 5_000_001),
+        (4_999_999, 3),
+        ((20 << 20) - 1, 2 << 20),
+        (size - 1_500_000, 1_500_000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = pseudo_random(i as u64, len);
+        disk.write_all_at(&data, off as u64).unwrap();
+        want[off..off + len].copy_from_slice(&data);
+    }
+    // Past the page cache: aligned, larger than one request.
+    let mut direct = OpenOptions::new();
+    let direct = direct.write(true).custom_flags(0o40000).open(f.disk());
+    let data = pseudo_random(9, 3 << 20);
+    let direct = direct.unwrap();
+    let aligned = {
+        // Direct access needs an aligned buffer.
+        let mut buf = vec![0; data.len() + 4096];
+        let start = buf.as_ptr().align_offset(4096);
+        buf[start..start + data.len()].copy_from_slice(&data);
+        (buf, start)
+    };
+    let part = &aligned.0[aligned.1..aligned.1 + data.len()];
+    direct.write_all_at(part, 9 << 20).unwrap();
+    want[9 << 20..(9 << 20) + data.len()].copy_from_slice(&data);
+    drop(direct);
+
+    assert_equal(&fs::read(f.disk()).unwrap(), &want);
+    for (off, len) in [(1, 4_000_000), (4_999_998, 7), (size - 3, 3)] {
+        let mut got = vec![0xEE; len];
+        disk.read_exact_at(&mut got, off as u64).unwrap();
+        assert_equal(&got, &want[off..off + len]);
+    }
+    drop(disk);
+    f.unmount_ok();
+    f.assert_content(&img, &want);
+}
+
+/// Deterministic random number below `n`.
+fn random(seed: &mut u64, n: usize) -> usize {
+    *seed += 1;
+    let bytes = pseudo_random(*seed, 8);
+    (u64::from_le_bytes(bytes.try_into().unwrap()) % n as u64) as usize
+}
+
+#[test]
+fn several_processes_write_at_random() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    f.attach_writable(&img);
+    let mut want = small_raw();
+    // Each worker has its own part, but they share chunks, sectors and pages.
+    let share = want.len() / 4 + 1;
+    let disk = f.disk();
+    let root = &f.root;
+    std::thread::scope(|scope| {
+        for (worker, part) in want.chunks_mut(share).enumerate() {
+            let disk = &disk;
+            scope.spawn(move || {
+                let mut seed = worker as u64 * 1_000_000;
+                let input = root.join(format!("input-{worker}"));
+                for _ in 0..40 {
+                    let off = random(&mut seed, part.len());
+                    let len = 1 + random(&mut seed, 6000).min(part.len() - off - 1);
+                    let at = worker * share + off;
+                    let mut c;
+                    if random(&mut seed, 4) == 0 {
+                        c = Command::new("fallocate");
+                        c.args(["-p", "-o", &at.to_string(), "-l", &len.to_string()]);
+                        c.arg(disk);
+                        part[off..off + len].fill(0);
+                    } else {
+                        let data = pseudo_random(seed, len);
+                        fs::write(&input, &data).unwrap();
+                        c = Command::new("dd");
+                        c.arg(format!("if={}", input.display()));
+                        c.arg(format!("of={}", disk.display()));
+                        c.arg(format!("seek={at}"));
+                        c.args(["oflag=seek_bytes", "conv=notrunc", "status=none"]);
+                        c.arg(format!("bs={}", 1 + random(&mut seed, 5000)));
+                        part[off..off + len].copy_from_slice(&data);
+                    }
+                    assert!(c.run_status().unwrap().success(), "{c:?}");
+                }
+            });
+        }
+    });
+    assert_equal(&fs::read(&disk).unwrap(), &want);
+    f.unmount_ok();
+    f.assert_content(&img, &want);
+}
+
+/// Run a tool of e2fsprogs; `None` after reporting a skip if it is missing.
+fn e2fs(program: &str, args: &[&OsStr]) -> Option<Run> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // Distributions hide these programs from normal users.
+    let path = [path.as_os_str(), OsStr::new(":/usr/sbin:/sbin")];
+    let mut c = Command::new(program);
+    c.args(args).env("PATH", path.join(OsStr::new("")));
+    match c.run_output() {
+        Ok(_) => Some(finish(&mut c)),
+        Err(_) => {
+            common::skip(&format!("{program} is not installed"));
+            None
+        }
+    }
+}
+
+#[test]
+fn an_ext4_file_system_lives_in_the_disk() {
+    let f = fixture!();
+    let (bytes, _) = large_image();
+    let img = f.image("a.asif", &bytes);
+    f.attach_writable(&img);
+    let files = f.root.join("files");
+    fs::create_dir(&files).unwrap();
+    let content = pseudo_random(4, 3_000_017);
+    fs::write(files.join("data"), &content).unwrap();
+    let (disk, out) = (f.disk(), f.root.join("out"));
+    let mkfs = ["-q", "-F", "-d"].map(OsStr::new);
+    let mkfs = [&mkfs[..], &[files.as_os_str(), disk.as_os_str()]].concat();
+    let Some(r) = e2fs("mkfs.ext4", &mkfs) else {
+        return;
+    };
+    assert_eq!(r.code, 0, "{}", r.err);
+    f.unmount_ok();
+    let r = f.asif(&["check".as_ref(), img.as_path()]);
+    assert_eq!(r.code, 0, "{}", r.out);
+
+    f.attach_ok(&img);
+    let fsck = ["-f", "-n"].map(OsStr::new);
+    let r = e2fs("fsck.ext4", &[&fsck[..], &[disk.as_os_str()]].concat()).unwrap();
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let dump = format!("dump /data \"{}\"", out.display());
+    let args = ["-R".as_ref(), dump.as_ref(), disk.as_os_str()];
+    if e2fs("debugfs", &args).is_some() {
+        assert_equal(&fs::read(&out).unwrap(), &content);
+    }
+    f.unmount_ok();
+}
+
+#[test]
+fn a_killed_server_loses_nothing_that_was_synced() {
+    const BLOCK: usize = 1000;
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    for round in 0..4u64 {
+        let (pid, disk) = f.attach_writable(&img);
+        let before = fs::read(f.disk()).unwrap();
+        // Three writers, each in its own part. Every pass overwrites all blocks of the part.
+        let parts: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..3)
+                .map(|w| {
+                    let disk = &disk;
+                    scope.spawn(move || {
+                        let start = w * 80 * BLOCK;
+                        // Per block: the version written last and the one synced last.
+                        let mut versions = [(0u8, 0u8); 80];
+                        for i in 0.. {
+                            let (block, version) = (i * 7 % 80, (i / 80 % 200 + 1) as u8);
+                            versions[block].0 = version;
+                            let data = [version; BLOCK];
+                            let off = (start + block * BLOCK) as u64;
+                            if disk.write_all_at(&data, off).is_err() {
+                                break;
+                            }
+                            if i % 5 == 4 {
+                                if disk.sync_data().is_err() {
+                                    break;
+                                }
+                                versions.iter_mut().for_each(|v| v.1 = v.0);
+                            }
+                        }
+                        versions
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(150 + 130 * round));
+            signal(pid, "KILL");
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        drop(disk);
+        wait_until("the server dies", || servers_below(&f.root).is_empty());
+
+        let r = f.asif(&["check".as_ref(), img.as_path()]);
+        assert_eq!(r.code, 0, "{}", r.out);
+        let raw = f.root.join("raw");
+        let r = f.asif(&["to-raw".as_ref(), "--force".as_ref(), img.as_path(), &raw]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let raw = fs::read(&raw).unwrap();
+        let mut synced = 0;
+        for (w, versions) in parts.iter().enumerate() {
+            for (block, &(written, saved)) in versions.iter().enumerate() {
+                let start = (w * 80 + block) * BLOCK;
+                for i in start..start + BLOCK {
+                    let old = saved == 0 && raw[i] == before[i];
+                    let new = written != 0 && (saved.max(1)..=written).contains(&raw[i]);
+                    assert!(
+                        old || new,
+                        "round {round}, byte {i}: {}, synced {saved}, written {written}",
+                        raw[i]
+                    );
+                }
+                synced += usize::from(saved > 0);
+            }
+        }
+        assert!(synced > 0, "nothing was synced in time");
+        // What came after the last sync may be lost, so this is not a success.
+        let r = f.unmount();
+        assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("a.asif"), "{}", r.err);
+        assert!(r.err.contains("may be lost"), "{}", r.err);
+        f.assert_nothing_left();
+    }
+}
+
+#[test]
+fn a_full_disk_is_reported_and_nothing_is_lost() {
+    let Some(f) = Fixture::alone() else { return };
+    fs::create_dir(f.root.join("small")).unwrap();
+    // The second table does not exist yet, so its first use needs room for metadata.
+    let image = ImageBuilder::new()
+        .dir_versions(1, 2)
+        .size_sectors(2050 * CS as u64 / 512)
+        .full(0, &pseudo_random(1, CS));
+    f.image("a.asif", &image.build());
+    let new = pseudo_random(2, 4096);
+    f.image("new", &new);
+    // In a namespace of its own a normal user can mount a small disk. One page is left: enough
+    // for the new data, but not for the metadata that is written when the file is closed.
+    let script = r#"
+        mount -t tmpfs -o size=1m none small || exit 77
+        cat a.asif > small/a.asif
+        cat /dev/zero > small/filler 2>/dev/null
+        truncate -s -4096 small/filler
+        "$ASIF" attach --experimental-write small/a.asif mnt >&2 || exit 78
+        dd if=new of=mnt/disk.raw bs=4096 seek=$((2048 * 8)) conv=notrunc status=none
+        echo "write: $?"
+        sync mnt/disk.raw
+        echo "sync: $?"
+        "$ASIF" unmount mnt
+        echo "unmount: $?"
+        dd if=mnt/disk.raw of=during bs=4096 skip=$((2048 * 8)) count=1 status=none
+        rm small/filler
+        sync mnt/disk.raw
+        echo "sync: $?"
+        "$ASIF" unmount mnt
+        echo "unmount: $?"
+        cat small/a.asif > after.asif
+    "#;
+    let mut c = Command::new("unshare");
+    c.args(["--user", "--map-root-user", "--mount", "sh", "-c", script])
+        .current_dir(&f.root)
+        .env("ASIF", env!("CARGO_BIN_EXE_asif"));
+    f.isolate(&mut c);
+    if Command::new("unshare")
+        .arg("--version")
+        .run_output()
+        .is_err()
+    {
+        return common::skip("unshare is not installed");
+    }
+    let r = finish(&mut c);
+    if r.code == 77 || r.err.contains("unshare failed") {
+        return common::skip(&format!("no private tmpfs: {}", r.err.trim()));
+    }
+    let results: Vec<&str> = r.out.lines().collect();
+    let want = ["write: 1", "sync: 1", "unmount: 1", "sync: 0", "unmount: 0"];
+    assert_eq!(results, want, "{}", r.err);
+    // From dd, sync and asif.
+    assert_eq!(r.err.matches("No space left").count(), 3, "{}", r.err);
+    assert!(r.err.contains("small/a.asif cannot be saved"), "{}", r.err);
+    assert!(r.err.contains("nothing is lost yet"), "{}", r.err);
+    assert_equal(&fs::read(f.root.join("during")).unwrap(), &new);
+    let mut want = vec![0; 2050 * CS];
+    want[..CS].copy_from_slice(&pseudo_random(1, CS));
+    want[2048 * CS..2048 * CS + 4096].copy_from_slice(&new);
+    f.assert_content(&f.root.join("after.asif"), &want);
+}
+
+#[test]
+fn unmount_is_refused_while_there_is_no_room() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (pid, disk) = f.attach_writable(&faulty.image);
+    faulty.fill_up();
+    let mut want = small_raw();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    want[CS..CS + 5000].fill(7);
+    assert_eq!(errno_of(disk.sync_all()), Some(ENOSPC));
+    // `File` ignores errors on closing, this does not.
+    assert_eq!(
+        errno_of(nix::unistd::close(disk).map_err(Into::into)),
+        Some(ENOSPC)
+    );
+    for _ in 0..2 {
+        let r = f.unmount();
+        assert_eq!(r.code, 1);
+        for part in [
+            "a.asif cannot be saved",
+            "No space left",
+            "nothing is lost yet",
+        ] {
+            assert!(r.err.contains(part), "{part}: {}", r.err);
+        }
+        assert_eq!(f.server(), pid);
+        assert_equal(&fs::read(f.disk()).unwrap(), &want);
+    }
+    faulty.storage.heal();
+    f.unmount_ok();
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    f.assert_content(&saved, &want);
+}
+
+#[test]
+fn a_server_without_mount_waits_for_room_and_keeps_others_out() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (pid, disk) = f.attach_writable(&faulty.image);
+    faulty.fill_up();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    // Unmounted behind the back of `asif unmount`.
+    fusermount(&["-u"], &f.mnt);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.server(), pid);
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("nothing is lost yet"), "{}", r.err);
+    assert_eq!(f.server(), pid);
+    // Neither the image nor the directory is free.
+    let r = f.attach_writable_at(&faulty.image, &f.other());
+    assert_eq!(r.code, 1);
+    assert!(
+        r.err.contains("a.asif: is attached for writing at"),
+        "{}",
+        r.err
+    );
+    let healthy = f.image("b.asif", &writable_image());
+    let r = f.attach(&healthy);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("is still running"), "{}", r.err);
+    assert!(r.err.contains("a.asif"), "{}", r.err);
+
+    faulty.storage.heal();
+    // It notices on its own.
+    f.wait_nothing_left();
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    f.assert_content(&saved, &want);
+}
+
+#[test]
+fn a_failed_final_save_is_reported_by_unmount() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    faulty.fail_syncs();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    assert_eq!(errno_of(disk.sync_all()), Some(EIO));
+    faulty.storage.heal();
+    // Nobody knows what the disk holds, so a later success would be a lie.
+    assert_eq!(errno_of(disk.sync_all()), Some(EIO));
+    assert_eq!(errno_of(disk.write_all_at(&[8], 0)), Some(EIO));
+    let mut b = [0; 5000];
+    disk.read_exact_at(&mut b, CS as u64).unwrap();
+    assert_eq!(b, [7; 5000]);
+    drop(disk);
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    for part in ["mnt: ", "a.asif could not be saved", "Input/output error"] {
+        assert!(r.err.contains(part), "{part}: {}", r.err);
+    }
+    f.assert_nothing_left();
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    f.assert_content(&saved, &small_raw());
+}
+
+#[test]
+fn a_failed_periodic_save_is_kept_and_reported() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    faulty.fail_syncs();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    let recorded = || {
+        let files = f.state_files();
+        let status = files
+            .iter()
+            .find(|p| p.extension() == Some("status".as_ref()));
+        status.map(|p| fs::read_to_string(p).unwrap())
+    };
+    wait_until("the timer has noted the failure", || recorded().is_some());
+    faulty.storage.heal();
+    let status = recorded().unwrap();
+    assert!(status.contains("Input/output error"), "{status}");
+    assert_eq!(errno_of(disk.sync_all()), Some(EIO));
+    drop(disk);
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("Input/output error"), "{}", r.err);
+    f.assert_nothing_left();
+}
+
+#[test]
+fn a_killed_server_that_could_not_save_is_reported() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (pid, disk) = f.attach_writable(&faulty.image);
+    faulty.fill_up();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    assert_eq!(f.unmount().code, 1);
+    signal(pid, "KILL");
+    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    for part in ["ended before", "a.asif cannot be saved", "No space left"] {
+        assert!(r.err.contains(part), "{part}: {}", r.err);
+    }
+    f.assert_nothing_left();
+}
+
+#[test]
+fn the_failure_of_an_unrecorded_server_is_reported_by_the_next_attach() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    fusermount(&["-u", "-z"], &f.mnt);
+
+    // The lock protects the image although no record tells who has it.
+    let image = &faulty.image;
+    for r in [f.attach(image), f.attach_writable_at(image, &f.mnt)] {
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("locked by another process"), "{}", r.err);
+    }
+    faulty.fail_syncs();
+    // Not earlier: starting a program closes a copy of the file, which saves the changes.
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    wait_until("the server ends", || servers_below(&f.root).is_empty());
+    faulty.storage.heal();
+    let healthy = f.image("b.asif", &writable_image());
+    let r = f.attach(&healthy);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("a.asif could not be saved"), "{}", r.err);
+    assert_eq!(f.unmount().code, 0);
+    f.assert_nothing_left();
+    let r = f.attach(&healthy);
+    assert_eq!((r.code, r.err.as_str()), (0, ""), "reported twice");
+}
+
+#[test]
+fn a_failure_recorded_for_another_directory_is_shown_when_the_image_is_attached_again() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    faulty.fail_syncs();
+    drop(disk);
+    fusermount(&["-u"], &f.mnt);
+    wait_until("the server ends", || servers_below(&f.root).is_empty());
+    faulty.storage.heal();
+    let other = f.other();
+    let r = f.attach_writable_at(&faulty.image, &other);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("mnt: "), "{}", r.err);
+    assert!(r.err.contains("a.asif could not be saved"), "{}", r.err);
+    assert_eq!(f.asif(&["unmount".as_ref(), other.as_path()]).code, 0);
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("a.asif could not be saved"), "{}", r.err);
+    f.assert_nothing_left();
+}
+
+#[test]
+fn a_lazily_detached_writer_keeps_the_image_and_the_directory() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (old, disk) = f.attach_writable(&img);
+    fusermount(&["-u", "-z"], &f.mnt);
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    for r in [f.attach(&img), f.attach_writable_at(&img, &f.mnt)] {
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("is still running"), "{}", r.err);
+    }
+    let r = f.attach_writable_at(&img, &f.other());
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("is attached for writing at"), "{}", r.err);
+    assert_eq!(f.server(), old);
+    drop(disk);
+    f.wait_nothing_left();
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn unmount_waits_for_a_slow_save_and_says_so() {
+    // Whatever starts while the file is being closed has to wait for the save, too.
+    let Some(f) = Fixture::alone() else { return };
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    // Longer than a server may take to react. This is the periodic save, so the server itself is
+    // busy when the request to stop arrives.
+    let (saving, at_save) = mpsc::channel();
+    let mut slept = false;
+    faulty.storage.fail_if(move |op| {
+        if *op == Op::Sync && !std::mem::replace(&mut slept, true) {
+            saving.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(13));
+        }
+        None
+    });
+    at_save.recv_timeout(PATIENCE).unwrap();
+    // Closing has to wait for the save as well.
+    let closing = std::thread::spawn(move || drop(disk));
+    std::thread::sleep(Duration::from_millis(200));
+    let begin = Instant::now();
+    let r = f.unmount();
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(begin.elapsed() > Duration::from_secs(11), "it did not wait");
+    assert!(r.err.contains("a.asif: still saving"), "{}", r.err);
+    assert_eq!(r.err.lines().count(), 1, "{}", r.err);
+    closing.join().unwrap();
+    f.assert_nothing_left();
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    f.assert_content(&saved, &want);
+}
+
+#[test]
+fn unmount_without_record_saves_first() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    faulty.fill_up();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("No space left"), "{}", r.err);
+    assert!(r.err.contains("still attached"), "{}", r.err);
+    assert_eq!(mounts_below(&f.root).len(), 1);
+
+    faulty.storage.heal();
+    let r = f.unmount();
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    f.wait_nothing_left();
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    f.assert_content(&saved, &want);
+}
+
+#[test]
+fn unmount_without_record_reports_changes_that_are_lost() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    faulty.fail_syncs();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("could not be saved"), "{}", r.err);
+    // Keeping it attached would not help anybody.
+    assert_eq!(mounts_below(&f.root), vec![]);
+    wait_until("the server ends", || servers_below(&f.root).is_empty());
+}
+
+#[test]
+fn readers_and_writers_of_one_image_exclude_each_other() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let other = f.other();
+    f.attach_ok(&img);
+    let r = f.attach_writable_at(&img, &other);
+    assert_eq!(r.code, 1);
+    let place = format!("a.asif: is attached at {};", f.mnt.display());
+    assert!(r.err.contains(&place), "{}", r.err);
+    assert!(!r.err.contains("warning"), "{}", r.err);
+    f.unmount_ok();
+
+    f.attach_writable(&img);
+    let out = f.root.join("out.raw");
+    let place = format!("a.asif: is attached for writing at {};", f.mnt.display());
+    for args in [
+        &["attach".as_ref(), img.as_path(), &other][..],
+        &["info".as_ref(), &img],
+        &["check".as_ref(), &img],
+        &["to-raw".as_ref(), &img, &out],
+    ] {
+        let r = f.asif(args);
+        assert_eq!((r.code, r.out.as_str()), (1, ""), "{args:?}: {}", r.err);
+        assert!(r.err.contains(&place), "{args:?}: {}", r.err);
+        assert!(r.err.contains("asif unmount"), "{args:?}: {}", r.err);
+        assert_eq!(r.err.lines().count(), 1, "{args:?}: {}", r.err);
+    }
+    f.unmount_ok();
+}
+
+#[test]
+fn images_with_problems_are_refused_for_writing() {
+    let f = fixture!();
+    // Two chunks share their data.
+    let twice = ImageBuilder::new().dir_versions(1, 2).full(0, &[1; CS]);
+    let data = twice.chunk_count() - 1;
+    let twice = twice.raw_entry(1, common::STATUS_FULL | data);
+    let img = f.image("a.asif", &twice.build());
+    let first = f.asif(&["check".as_ref(), img.as_path()]);
+    let first = first
+        .out
+        .lines()
+        .find_map(|l| l.strip_prefix("  - ").map(String::from));
+    for foreground in [false, true] {
+        let mut args = vec!["attach".as_ref(), "--experimental-write".as_ref()];
+        args.extend(foreground.then_some(Path::new("--foreground")));
+        args.extend([img.as_path(), &f.mnt]);
+        let r = f.asif(&args);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains(first.as_ref().unwrap()), "{}", r.err);
+        assert!(r.err.contains("run `asif check`"), "{}", r.err);
+        f.assert_nothing_left();
+    }
+    // Without the flag it is still readable.
+    f.attach_ok(&img);
+    f.unmount_ok();
+
+    let img = f.image("b.asif", &small_image());
+    let r = f.attach_writable_at(&img, &f.mnt);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("equal versions"), "{}", r.err);
+    assert!(!r.err.contains("asif check"), "it finds nothing: {}", r.err);
+}
+
+#[test]
+fn an_image_without_write_permission_is_refused_for_writing() {
+    let f = fixture!();
+    if rustix::process::geteuid().is_root() {
+        return common::skip("root may write to everything");
+    }
+    let img = f.image("a.asif", &writable_image());
+    fs::set_permissions(&img, fs::Permissions::from_mode(0o400)).unwrap();
+    let r = f.attach_writable_at(&img, &f.mnt);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("a.asif: "), "{}", r.err);
+    assert!(r.err.contains("Permission denied"), "{}", r.err);
+    f.assert_nothing_left();
+}
+
+#[test]
+fn unmount_of_a_writable_file_system_in_use_fails_and_can_be_retried() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (pid, disk) = f.attach_writable(&img);
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    for _ in 0..2 {
+        let r = f.unmount();
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("mnt: still in use"), "{}", r.err);
+        assert_eq!(f.server(), pid);
+    }
+    disk.write_all_at(&[8; 5000], 4 * CS as u64).unwrap();
+    drop(disk);
+    f.unmount_ok();
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    want[4 * CS..4 * CS + 5000].fill(8);
+    f.assert_content(&img, &want);
+}
+
+#[test]
+fn a_writable_copy_of_klein_stays_healthy() {
+    let f = fixture!();
+    let (Some(asif), Some(gz)) = (sample("klein.asif"), sample("klein.raw.gz")) else {
+        return;
+    };
+    let mut want = vec![];
+    let gz = flate2::read::GzDecoder::new(File::open(gz).unwrap());
+    let mut gz = gz;
+    gz.read_to_end(&mut want).unwrap();
+    let img = f.image("copy.asif", &fs::read(&asif).unwrap());
+    let (_, disk) = f.attach_writable(&img);
+    let mut seed = 77;
+    for _ in 0..60 {
+        let off = random(&mut seed, want.len());
+        let len = 1 + random(&mut seed, 300_000).min(want.len() - off - 1);
+        if random(&mut seed, 3) == 0 {
+            let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+            rustix::fs::fallocate(&disk, hole, off as u64, len as u64).unwrap();
+            want[off..off + len].fill(0);
+        } else {
+            let data = pseudo_random(seed, len);
+            disk.write_all_at(&data, off as u64).unwrap();
+            want[off..off + len].copy_from_slice(&data);
+        }
+    }
+    drop(disk);
+    f.unmount_ok();
+    f.assert_content(&img, &want);
+}
+
 // ---------------------------------------------------------------- foreground
 
 fn foreground(f: &Fixture, img: &Path) -> KillOnDrop {
     let args = ["attach".as_ref(), "--foreground".as_ref(), img, &f.mnt];
     let mut c = f.command(&args);
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = KillOnDrop(c.spawn().unwrap());
+    let child = KillOnDrop(c.start().unwrap());
     wait_until("the foreground attach is ready", || f.is_ready());
     child
 }
@@ -1487,6 +2793,40 @@ fn foreground_serves_until_interrupted() {
         .unwrap();
     assert_eq!(out, format!("{}\n", f.mnt.join("disk.raw").display()));
     assert!(err.contains("still in use"), "{err}");
+}
+
+#[test]
+fn foreground_writes_and_reports_failures_on_stderr() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let args = ["attach", "--foreground", "--experimental-write"].map(OsStr::new);
+    let args = [&args[..], &[faulty.image.as_os_str(), f.mnt.as_os_str()]].concat();
+    let mut c = f.command(&args);
+    c.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = KillOnDrop(c.start().unwrap());
+    wait_until("the foreground attach is ready", || f.is_ready());
+    let disk = open_rw(&f.disk());
+    faulty.fill_up();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    // Two rounds of the timer; the failure is reported once.
+    std::thread::sleep(Duration::from_secs(11));
+    drop(disk);
+    faulty.storage.heal();
+    signal(child.0.id(), "INT");
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+    let mut err = String::new();
+    let mut stderr = child.0.stderr.take().unwrap();
+    stderr.read_to_string(&mut err).unwrap();
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(lines[0].contains("backup copy"), "{err}");
+    assert!(lines[1].contains("a.asif cannot be saved"), "{err}");
+    f.assert_nothing_left();
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    f.assert_content(&saved, &want);
 }
 
 #[test]

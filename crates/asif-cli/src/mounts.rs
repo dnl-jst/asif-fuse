@@ -1,6 +1,7 @@
 //! The mount table, and removing FUSE mounts from it.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
@@ -26,8 +27,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// The hidden command that runs [`probe`].
 pub const PROBE_COMMAND: &str = "__probe";
 
-/// Its exit code if the mount has lost its server.
-const PROBE_DEAD: u8 = 3;
+const EIO: i32 = Errno::IO.raw_os_error();
 
 /// One line of the mount table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,11 @@ impl MountEntry {
     /// Whether an `asif` server made this mount.
     pub fn is_ours(&self) -> bool {
         self.fstype == FSTYPE
+    }
+
+    /// Whether the file system was mounted for writing.
+    pub fn is_writable(&self) -> bool {
+        self.options.split(|&b| b == b',').next() == Some(b"rw")
     }
 
     /// Whether it is a FUSE file system. Those have no device number of their own origin; only
@@ -129,40 +134,51 @@ pub fn topmost(target: &Path) -> io::Result<Option<MountEntry>> {
 
 /// Whether the FUSE mount at `path` has lost its server. Asks the file system itself, because
 /// cached attributes outlive the server. One that does not answer in time is not dead.
-///
-/// The question is left to a process of its own. Once a server has taken a request and does not
-/// answer it, nothing ends the thread that waits for it, not even SIGKILL, and a process only
-/// ends together with all its threads. That can happen to a server that is merely being stopped.
 pub fn is_dead(path: &Path) -> bool {
-    let probe = std::env::current_exe().and_then(|exe| {
-        Command::new(exe)
-            .arg(PROBE_COMMAND)
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    });
-    let Ok(mut probe) = probe else { return false };
-    let deadline = Instant::now() + ANSWER_TIMEOUT;
-    while Instant::now() < deadline {
-        match probe.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Ok(Some(status)) => return status.code() == Some(PROBE_DEAD.into()),
-            Err(_) => return false,
+    ask(path, false, |waited| waited < ANSWER_TIMEOUT) == Some(Errno::NOTCONN.raw_os_error())
+}
+
+/// Have a process of its own [`probe`] the file `path` and return the error number, 0 for none.
+/// Asks `go_on` with the time that has passed whether to keep waiting. `None` if it did not or
+/// if there is no answer for another reason.
+///
+/// Once a server has taken a request and does not answer it, nothing ends the thread that waits
+/// for it, not even SIGKILL, and a process only ends together with all its threads. That can
+/// happen to a server that is merely being stopped, so no command must ask such a question itself.
+pub fn ask(path: &Path, save: bool, mut go_on: impl FnMut(Duration) -> bool) -> Option<i32> {
+    let mut probe = Command::new(std::env::current_exe().ok()?)
+        .arg(PROBE_COMMAND)
+        .args(save.then_some("--save"))
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let begin = Instant::now();
+    while go_on(begin.elapsed()) {
+        match probe.try_wait().ok()? {
+            None => std::thread::sleep(Duration::from_millis(5)),
+            Some(status) => return status.code(),
         }
     }
     // Takes effect at the latest when the server answers or ends. Do not wait for that.
     let _ = probe.kill();
-    false
+    None
 }
 
-/// The process behind [`is_dead`]: ask the file system at `path` and exit with the result.
-pub fn probe(path: &Path) -> ExitCode {
-    match rustix::fs::statfs(path) {
-        Err(Errno::NOTCONN) => ExitCode::from(PROBE_DEAD),
-        _ => ExitCode::SUCCESS,
-    }
+/// The process behind [`ask`]: access the file system at `path`, or save the changes to the file
+/// at `path`, and exit with the error number.
+pub fn probe(path: &Path, save: bool) -> ExitCode {
+    let result = if save {
+        let file = File::options().write(true).open(path);
+        file.and_then(|f| f.sync_all())
+    } else {
+        rustix::fs::statfs(path).map(drop).map_err(Into::into)
+    };
+    let errno = result.map_or_else(|e| e.raw_os_error().unwrap_or(EIO), |()| 0);
+    // Linux has no error numbers above 133.
+    ExitCode::from(u8::try_from(errno).unwrap_or(u8::MAX))
 }
 
 /// One particular mount. The only way to unmount anything here, because paths, device numbers and
@@ -365,6 +381,17 @@ broken line
     }
 
     #[test]
+    fn writable_file_systems_are_recognised() {
+        let is_writable = |line: &str| parse(line.as_bytes())[0].is_writable();
+        // The options of the file system count, which come last.
+        assert!(is_writable("1 1 0:1 / /m ro - fuse.asif asif rw,user_id=1"));
+        assert!(!is_writable(
+            "1 1 0:1 / /m rw - fuse.asif asif ro,user_id=1"
+        ));
+        assert!(!is_writable("1 1 0:1 / /m rw - fuse.asif asif"));
+    }
+
+    #[test]
     fn fuse_file_systems_are_recognised() {
         let is_fuse = |fstype: &str| {
             let line = format!("1 1 0:1 / /mnt ro - {fstype} x ro");
@@ -409,7 +436,7 @@ broken line
         impl fuser::Filesystem for Empty {}
         let d = tempfile::tempdir().unwrap();
         let path = d.path().canonicalize().unwrap();
-        let mut config = crate::fs::mount_config();
+        let mut config = crate::fs::mount_config(false);
         let name = "/dev/loop5p1,user_id=0";
         let name = fuser::MountOption::FSName(name.into());
         config.mount_options = vec![fuser::MountOption::RO, name];
@@ -449,9 +476,9 @@ broken line
 
     #[test]
     fn ordinary_directories_are_not_dead() {
-        for path in ["/", "/does/not/exist"] {
-            assert_eq!(probe(Path::new(path)), ExitCode::SUCCESS, "{path}");
-        }
+        assert_eq!(probe(Path::new("/"), false), ExitCode::SUCCESS);
+        let missing = probe(Path::new("/does/not/exist"), false);
+        assert_eq!(missing, ExitCode::from(2));
     }
 
     #[test]
@@ -463,7 +490,7 @@ broken line
         impl fuser::Filesystem for Empty {}
         let d = tempfile::tempdir().unwrap();
         let path = d.path().canonicalize().unwrap();
-        let session = fuser::Session::new(Empty, &path, &crate::fs::mount_config()).unwrap();
+        let session = fuser::Session::new(Empty, &path, &crate::fs::mount_config(false)).unwrap();
         let device = session.as_fd().try_clone_to_owned().unwrap();
         let session = session.spawn().unwrap();
         let guard = crate::testing::AbortOnDrop::new(&path);
@@ -484,7 +511,7 @@ broken line
         let check = || [&ours, &old_kernel, &other_id, &other_entry].map(|m| m.is_visible());
 
         assert!(ours.is_connected());
-        assert_eq!(probe(&path), ExitCode::SUCCESS);
+        assert_eq!(probe(&path, false), ExitCode::SUCCESS);
         assert_eq!(check(), [true, true, false, false]);
         for m in [&other_id, &other_entry] {
             for result in [m.unmount(), m.detach()] {
@@ -494,7 +521,7 @@ broken line
         assert!(topmost(&path).unwrap().is_some(), "nothing was unmounted");
 
         guard.abort();
-        assert_eq!(probe(&path), ExitCode::from(PROBE_DEAD));
+        assert_eq!(probe(&path, false), ExitCode::from(107));
         // The numbers prove nothing any more, so without unique IDs it counts as gone.
         assert!(!ours.is_connected());
         assert_eq!(check(), [known, false, false, false]);

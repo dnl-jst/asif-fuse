@@ -285,6 +285,14 @@ impl<S: Storage> Image<S> {
         })
     }
 
+    /// Whether an earlier failure has ended all writing. Every [`flush`](Self::flush) fails from
+    /// then on. While this is false, a failed one can be repeated without having lost anything.
+    pub fn is_poisoned(&self) -> bool {
+        self.state
+            .read()
+            .map_or(true, |state| state.pending.poisoned)
+    }
+
     /// Check that `len` bytes at `off` may be changed and return their end, or `None` if there
     /// is nothing to do.
     fn changeable_range(&self, off: u64, len: u64) -> Result<Option<u64>, Error> {

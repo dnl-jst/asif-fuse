@@ -6,13 +6,14 @@ use std::process::ExitCode;
 
 use asif::Image;
 
+use crate::attach::open_failure;
 use crate::util::{Failure, emit};
 
 /// Most unreferenced chunk numbers listed individually.
 const LISTED_UNREFERENCED: usize = 16;
 
 pub fn run(path: &Path) -> Result<ExitCode, Failure> {
-    let image = Image::open(path).map_err(|e| Failure::at(path, e))?;
+    let image = Image::open(path).map_err(|e| open_failure(path, e))?;
     let report = image.check().map_err(|e| Failure::at(path, e))?;
 
     let mut text = String::new();

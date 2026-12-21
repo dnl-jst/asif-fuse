@@ -62,8 +62,11 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Show the content of an image as the read-only file DIR/disk.raw
+    /// Show the content of an image as the file DIR/disk.raw, read-only by default
     Attach {
+        /// Allow changes to the image. EXPERIMENTAL: can damage it, so keep a backup copy
+        #[arg(long = serve::WRITE_FLAG)]
+        writable: bool,
         /// Stay in the foreground until interrupted or unmounted
         #[arg(long)]
         foreground: bool,
@@ -95,10 +98,20 @@ enum Command {
     },
     /// The background process of `attach` and `mount`
     #[command(name = serve::COMMAND, hide = true)]
-    Serve { image: PathBuf, dir: PathBuf },
-    /// Exits with a special code if the FUSE mount on DIR has lost its server
+    Serve {
+        #[arg(long = serve::WRITE_FLAG)]
+        writable: bool,
+        image: PathBuf,
+        dir: PathBuf,
+    },
+    /// Accesses a file system that may not answer; exits with the error number
     #[command(name = mounts::PROBE_COMMAND, hide = true)]
-    Probe { dir: PathBuf },
+    Probe {
+        /// Save the changes to the file PATH
+        #[arg(long)]
+        save: bool,
+        path: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -126,10 +139,11 @@ fn main() -> ExitCode {
             force,
         } => to_raw::run(source, target, *force),
         Command::Attach {
+            writable,
             foreground,
             image,
             dir,
-        } => attach::attach(image, dir, *foreground),
+        } => attach::attach(image, dir, *foreground, *writable),
         Command::Mount {
             partition,
             volume,
@@ -138,8 +152,12 @@ fn main() -> ExitCode {
             dir,
         } => mount::mount(image, dir, *partition, *volume, *keep_owner),
         Command::Unmount { dir } => attach::unmount(dir),
-        Command::Serve { image, dir } => serve::run_background(image, dir),
-        Command::Probe { dir } => Ok(mounts::probe(dir)),
+        Command::Serve {
+            writable,
+            image,
+            dir,
+        } => serve::run_background(image, dir, *writable),
+        Command::Probe { save, path } => Ok(mounts::probe(path, *save)),
     };
     match result {
         Ok(code) => code,

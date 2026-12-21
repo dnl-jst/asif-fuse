@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use asif::{Error, Header, Image};
 
+use crate::attach::open_failure;
 use crate::util::{Failure, emit, format_uuid, human_size};
 
 pub fn run(path: &Path) -> Result<ExitCode, Failure> {
@@ -36,6 +37,7 @@ pub fn run(path: &Path) -> Result<ExitCode, Failure> {
         }
         // The header may still be readable although the structure behind it is damaged.
         Err(Error::Io(e)) => return Err(Failure::at(path, e)),
+        Err(e @ Error::Locked) => return Err(open_failure(path, e)),
         Err(e) => {
             let header = read_header(path).map_err(|_| Failure::at(path, &e))?;
             describe_header(&mut text, &header, None);

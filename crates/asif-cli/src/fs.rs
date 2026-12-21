@@ -2,15 +2,18 @@
 
 use std::ffi::OsStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use asif::{Error, FileStorage, Image, Storage};
 use fuser::{
-    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEntry, ReplyOpen, Request, SessionACL,
+    Config, Errno, FallocateFlags, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
+    Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, SessionACL, SetAttr,
+    WriteFlags,
 };
+use rustix::fs::OFlags;
 
 /// Name of the file that holds the image's content.
 pub const DISK_NAME: &str = "disk.raw";
@@ -23,13 +26,101 @@ pub const DISK_INODE: u64 = 2;
 
 const DISK: INodeNo = INodeNo(DISK_INODE);
 
+/// Handles of files that are open for reading only, and of all others.
+const READER: FileHandle = FileHandle(0);
+const WRITER: FileHandle = FileHandle(1);
+
 /// How long the kernel may cache names and attributes. They never change.
 const TTL: Duration = Duration::from_secs(3600);
 
+/// The image that is served. Shared between the file system and the server, which has to save
+/// the last changes when the file system is gone.
+pub struct Disk<S: Storage = FileStorage> {
+    image: Image<S>,
+    /// For messages.
+    path: PathBuf,
+    writable: bool,
+    /// The failure that ended all writing.
+    cause: OnceLock<String>,
+}
+
+/// Why changes are not saved. The reason names the image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsaved {
+    pub reason: String,
+    /// Nothing is lost yet: saving works as soon as there is room.
+    pub can_retry: bool,
+}
+
+impl<S: Storage> Disk<S> {
+    /// `writable` tells whether the image was opened for writing.
+    pub fn new(image: Image<S>, path: PathBuf, writable: bool) -> Self {
+        Disk {
+            image,
+            path,
+            writable,
+            cause: OnceLock::new(),
+        }
+    }
+
+    /// The image, for messages.
+    pub fn name(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Whether changes are waiting to be saved.
+    pub fn is_dirty(&self) -> bool {
+        self.image.is_dirty()
+    }
+
+    /// Make all changes durable.
+    pub fn save(&self) -> Result<(), Unsaved> {
+        self.flush().map_err(|e| {
+            let path = self.path.display();
+            if !self.image.is_poisoned() {
+                return Unsaved {
+                    reason: format!("the changes to {path} cannot be saved: {e}"),
+                    can_retry: true,
+                };
+            }
+            let cause = self.cause.get().cloned().unwrap_or(e.to_string());
+            Unsaved {
+                reason: format!("the last changes to {path} could not be saved: {cause}"),
+                can_retry: false,
+            }
+        })
+    }
+
+    /// Change the image without the file system, so that no `close` saves it.
+    #[cfg(test)]
+    pub fn write(&self, data: &[u8], offset: u64) {
+        self.noted(self.image.write_at(data, offset)).unwrap();
+    }
+
+    fn flush(&self) -> Result<(), Error> {
+        self.noted(self.image.flush())
+    }
+
+    /// Remember the failure after which nothing can be written any more. Later ones only say
+    /// that there was an earlier one.
+    fn noted(&self, result: Result<(), Error>) -> Result<(), Error> {
+        if let Err(e) = &result
+            && !matches!(e, Error::Poisoned)
+            && self.image.is_poisoned()
+        {
+            let _ = self.cause.set(e.to_string());
+        }
+        result
+    }
+}
+
 /// Serves an image as `disk.raw`.
 pub struct DiskFs<S: Storage = FileStorage> {
-    image: Arc<Image<S>>,
-    writable: bool,
+    disk: Arc<Disk<S>>,
     uid: u32,
     gid: u32,
     /// Reported as the time stamps of both files.
@@ -39,16 +130,21 @@ pub struct DiskFs<S: Storage = FileStorage> {
 }
 
 /// How to mount a [`DiskFs`]. The default access rule applies: only the mounting user gets in.
-pub fn mount_config() -> Config {
+pub fn mount_config(writable: bool) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
-        MountOption::RO,
         MountOption::NoSuid,
         MountOption::NoDev,
         MountOption::NoExec,
         MountOption::FSName("asif".into()),
         MountOption::Subtype("asif".into()),
     ];
+    config.mount_options.extend(if writable {
+        // The kernel then refuses to create or remove files, as the directory is read-only.
+        vec![MountOption::RW, MountOption::DefaultPermissions]
+    } else {
+        vec![MountOption::RO]
+    });
     config.acl = SessionACL::Owner;
     config.n_threads = Some(THREADS);
     config
@@ -56,10 +152,9 @@ pub fn mount_config() -> Config {
 
 impl<S: Storage> DiskFs<S> {
     /// `uid` and `gid` are reported as the owner of the file.
-    pub fn new(image: Arc<Image<S>>, writable: bool, uid: u32, gid: u32) -> Self {
+    pub fn new(disk: Arc<Disk<S>>, uid: u32, gid: u32) -> Self {
         DiskFs {
-            image,
-            writable,
+            disk,
             uid,
             gid,
             time: SystemTime::now(),
@@ -78,7 +173,10 @@ impl<S: Storage> DiskFs<S> {
     fn attr(&self, ino: INodeNo) -> Option<FileAttr> {
         let (kind, perm, nlink, size) = match ino {
             INodeNo::ROOT => (FileType::Directory, 0o555, 2, 0),
-            DISK => (FileType::RegularFile, 0o444, 1, self.image.size()),
+            DISK => {
+                let perm = if self.disk.writable { 0o600 } else { 0o400 };
+                (FileType::RegularFile, perm, 1, self.disk.image.size())
+            }
             _ => return None,
         };
         Some(FileAttr {
@@ -101,25 +199,99 @@ impl<S: Storage> DiskFs<S> {
     }
 
     fn may_open(&self, flags: OpenFlags) -> bool {
-        self.writable || flags.acc_mode() == OpenAccMode::O_RDONLY
+        self.disk.writable || flags.acc_mode() == OpenAccMode::O_RDONLY
     }
 
     /// Up to `size` bytes at `offset`; less only at the end of the image.
     fn read_disk(&self, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
-        let left = self.image.size().saturating_sub(offset);
+        let left = self.disk.image.size().saturating_sub(offset);
         // At most `size`, so the conversion cannot truncate.
         let mut data = vec![0u8; left.min(u64::from(size)) as usize];
-        let got = self.image.read_at(&mut data, offset).map_err(errno)?;
+        let got = self.disk.image.read_at(&mut data, offset).map_err(errno)?;
         data.truncate(got);
         Ok(data)
+    }
+}
+
+/// Requests that change the image. They fail with the error number for the caller.
+impl<S: Storage> DiskFs<S> {
+    fn write_disk(&self, offset: u64, data: &[u8], flags: OpenFlags) -> Result<(), Errno> {
+        let written = self.disk.image.write_at(data, offset);
+        self.disk.noted(written).map_err(errno)?;
+        // The kernel usually asks for that itself, but does not promise to.
+        let synchronous = OFlags::DSYNC.bits().cast_signed();
+        if flags.0 & synchronous != 0 {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Make all changes durable, including those that were made through other handles.
+    fn save(&self) -> Result<(), Errno> {
+        self.disk.flush().map_err(errno)
+    }
+
+    /// A handle is closed. Reading leaves nothing to save.
+    fn close(&self, fh: FileHandle) -> Result<(), Errno> {
+        if fh == WRITER { self.save() } else { Ok(()) }
+    }
+
+    /// `fallocate`: ranges can become zero, but the file is allocated and sized as it is.
+    fn zero_range(&self, offset: u64, length: u64, mode: FallocateFlags) -> Result<(), Errno> {
+        let size = self.disk.image.size();
+        let keep = FallocateFlags::FALLOC_FL_KEEP_SIZE;
+        let inside = offset.checked_add(length).is_some_and(|end| end <= size);
+        let supported = mode == FallocateFlags::FALLOC_FL_PUNCH_HOLE | keep
+            || mode == FallocateFlags::FALLOC_FL_ZERO_RANGE | keep
+            || (mode == FallocateFlags::FALLOC_FL_ZERO_RANGE && inside);
+        if !supported {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // Nothing exists behind the end that would have to become zero.
+        let length = length.min(size.saturating_sub(offset));
+        let discarded = self.disk.image.discard(offset.min(size), length);
+        self.disk.noted(discarded).map_err(errno)
+    }
+
+    /// The size is fixed. Everything else is accepted without effect, so that tools which set
+    /// permissions or times go on.
+    fn set_attr(
+        &self,
+        ino: INodeNo,
+        changes: &SetAttr,
+        fh: Option<FileHandle>,
+    ) -> Result<FileAttr, Errno> {
+        let attr = self.attr(ino).ok_or(Errno::ENOENT)?;
+        match changes.size {
+            // Opening with O_TRUNC, which has no effect on a disk either. `truncate` to 0 by
+            // path looks the same; `ftruncate` passes the open file.
+            Some(0) if fh.is_none() => Ok(attr),
+            Some(size) if size != attr.size => Err(Errno::EPERM),
+            _ => Ok(attr),
+        }
     }
 }
 
 /// The error number for a failed access: the storage's own if it has one, `EIO` otherwise.
 fn errno(e: Error) -> Errno {
     match e {
-        Error::Io(e) => e.raw_os_error().map_or(Errno::EIO, Errno::from_i32),
+        Error::Io(e) => match e.raw_os_error().map(Errno::from_i32) {
+            // The kernel would conclude that we do not know the request, count this and all
+            // later ones as successful and not send them any more.
+            None | Some(Errno::ENOSYS) => Errno::EIO,
+            Some(n) => n,
+        },
+        Error::ReadOnly => Errno::EROFS,
+        // As for a device: there is nothing behind the end.
+        Error::OutOfRange => Errno::ENOSPC,
         _ => Errno::EIO,
+    }
+}
+
+fn answer(reply: ReplyEmpty, result: Result<(), Errno>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(e),
     }
 }
 
@@ -157,8 +329,11 @@ impl<S: Storage + 'static> Filesystem for DiskFs<S> {
     ) {
         guarded(|| {
             if self.may_open(flags) {
-                // The content never changes, so cached pages stay valid between opens.
-                reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+                let reads_only = flags.acc_mode() == OpenAccMode::O_RDONLY;
+                let handle = if reads_only { READER } else { WRITER };
+                // The content only changes through the kernel, which keeps its cached pages up
+                // to date, so they stay valid between opens.
+                reply.opened(handle, FopenFlags::FOPEN_KEEP_CACHE);
             } else {
                 reply.error(Errno::EROFS);
             }
@@ -178,6 +353,91 @@ impl<S: Storage + 'static> Filesystem for DiskFs<S> {
     ) {
         guarded(|| match self.read_disk(offset, size) {
             Ok(data) => reply.data(&data),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        guarded(|| match self.write_disk(offset, data, flags) {
+            // Requests are far smaller than 4 GiB.
+            Ok(()) => reply.written(data.len() as u32),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        guarded(|| answer(reply, self.save()));
+    }
+
+    /// Every `close` ends up here and passes on the error.
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        guarded(|| answer(reply, self.close(fh)));
+    }
+
+    /// The last user of an open file is gone. Memory mappings can change it after the last
+    /// `close`. Nobody gets this error, but the server finds out as well.
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        guarded(|| answer(reply, self.close(fh)));
+    }
+
+    fn fallocate(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: FallocateFlags,
+        reply: ReplyEmpty,
+    ) {
+        guarded(|| answer(reply, self.zero_range(offset, length, mode)));
+    }
+
+    fn setattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        changes: SetAttr,
+        fh: Option<FileHandle>,
+        _kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        guarded(|| match self.set_attr(ino, &changes, fh) {
+            Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         });
     }
@@ -210,7 +470,7 @@ impl<S: Storage + 'static> Filesystem for DiskFs<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{ImageBuilder, MemStorage, pseudo_random};
+    use crate::common::{ImageBuilder, MemStorage, Op, SimStorage, pseudo_random};
     use crate::testing::{AbortOnDrop, fuse_available};
     use std::io;
     use std::os::unix::fs::FileExt;
@@ -260,7 +520,166 @@ mod tests {
             inner: MemStorage::new(bytes),
             action,
         };
-        DiskFs::new(Arc::new(Image::from_storage(storage).unwrap()), false, 1, 2)
+        let image = Image::from_storage(storage).unwrap();
+        DiskFs::new(Arc::new(Disk::new(image, "/a.asif".into(), false)), 1, 2)
+    }
+
+    /// Chunk 0 holds data; everything can be changed and made to fail.
+    fn writable() -> (SimStorage, DiskFs<SimStorage>) {
+        let bytes = ImageBuilder::new()
+            .dir_versions(1, 2)
+            .full(0, &pseudo_random(1, CS))
+            .build();
+        let storage = SimStorage::new(bytes);
+        let image = Image::from_storage_writable(storage.clone()).unwrap();
+        let disk = Disk::new(image, "/a.asif".into(), true);
+        (storage, DiskFs::new(Arc::new(disk), 1, 2))
+    }
+
+    fn code<T: std::fmt::Debug>(r: Result<T, Errno>) -> i32 {
+        r.unwrap_err().code()
+    }
+
+    #[test]
+    fn a_read_only_disk_rejects_every_change() {
+        let fs = trapped(|| Ok(()));
+        assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1))), 30);
+        let hole = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
+        assert_eq!(code(fs.zero_range(0, 10, hole)), 30);
+        fs.save().unwrap();
+    }
+
+    #[test]
+    fn only_closing_a_writer_saves() {
+        let (storage, fs) = writable();
+        fs.write_disk(5, &[1; 10], OpenFlags(1)).unwrap();
+        fs.close(READER).unwrap();
+        assert!(fs.disk.is_dirty());
+        fs.close(WRITER).unwrap();
+        assert!(!fs.disk.is_dirty());
+        assert_eq!(storage.ops().last(), Some(&Op::Sync));
+    }
+
+    #[test]
+    fn synchronous_writes_are_saved_at_once() {
+        let (_, fs) = writable();
+        // O_SYNC contains O_DSYNC; O_NONBLOCK is something else.
+        for (flags, saved) in [(0o4000, false), (0o10000, true), (0o4010000, true)] {
+            fs.write_disk(CS as u64, &[1; 10], OpenFlags(flags))
+                .unwrap();
+            assert_eq!(!fs.disk.is_dirty(), saved, "{flags:o}");
+        }
+    }
+
+    #[test]
+    fn ranges_become_zero_up_to_the_end() {
+        let (_, fs) = writable();
+        let (hole, zero, keep) = (
+            FallocateFlags::FALLOC_FL_PUNCH_HOLE,
+            FallocateFlags::FALLOC_FL_ZERO_RANGE,
+            FallocateFlags::FALLOC_FL_KEEP_SIZE,
+        );
+        let size = fs.disk.image.size();
+        let mut want = pseudo_random(1, CS);
+        for (mode, off, len) in [
+            (hole | keep, 1, 2),
+            (zero | keep, 511, 514),
+            (zero, 5000, 1),
+            (zero, size, 0),
+            (zero, size - 1, 1),
+            (hole | keep, size - 1, u64::MAX),
+            (zero | keep, u64::MAX, u64::MAX),
+        ] {
+            fs.zero_range(off, len, mode).unwrap();
+            if off < CS as u64 {
+                want[off as usize..(off + len) as usize].fill(0);
+            }
+            assert!(fs.read_disk(0, CS as u32).unwrap() == want, "{off}+{len}");
+        }
+        let none = FallocateFlags::empty();
+        for (mode, off, len) in [
+            (none, 0, 1),
+            (keep, 0, 1),
+            (hole, 0, 1),
+            (hole | zero | keep, 0, 1),
+            (FallocateFlags::from_bits_retain(8), 0, 4096),
+            (zero, size - 1, 2),
+            (zero, u64::MAX, 2),
+        ] {
+            assert_eq!(code(fs.zero_range(off, len, mode)), 95, "{mode:?} {off}");
+        }
+        assert!(fs.read_disk(0, CS as u32).unwrap() == want);
+    }
+
+    #[test]
+    fn only_the_present_size_can_be_set() {
+        let (_, fs) = writable();
+        let size = fs.disk.image.size();
+        let set = |size, fh| {
+            let mut changes = SetAttr::default();
+            changes.size = size;
+            fs.set_attr(DISK, &changes, fh).map(|attr| attr.size)
+        };
+        for fh in [None, Some(WRITER)] {
+            assert_eq!(set(None, fh).unwrap(), size);
+            assert_eq!(set(Some(size), fh).unwrap(), size);
+            for wrong in [1, size - 1, size + 1] {
+                assert_eq!(code(set(Some(wrong), fh)), 1);
+            }
+        }
+        // `ftruncate` against opening with O_TRUNC.
+        assert_eq!(code(set(Some(0), Some(WRITER))), 1);
+        assert_eq!(set(Some(0), None).unwrap(), size);
+        assert_eq!(code(fs.set_attr(INodeNo(3), &SetAttr::default(), None)), 2);
+    }
+
+    #[test]
+    fn a_full_disk_can_be_retried_and_other_failures_cannot() {
+        let (storage, fs) = writable();
+        let fail = |errno| {
+            storage.fail_if(move |op| {
+                (*op == Op::Sync || matches!(op, Op::Write { data, .. } if data.len() == 512))
+                    .then_some(crate::common::Fault { errno, written: 0 })
+            });
+        };
+        // The first thing that fails is a sync, which nobody can repeat; so sync before.
+        fs.write_disk(CS as u64, &[1; 10], OpenFlags(1)).unwrap();
+        storage.fail_if(|op| {
+            let metadata = matches!(op, Op::Write { data, .. } if data.len() == 512);
+            metadata.then_some(crate::common::Fault {
+                errno: 28,
+                written: 0,
+            })
+        });
+        for _ in 0..2 {
+            let unsaved = fs.disk.save().unwrap_err();
+            assert!(unsaved.can_retry);
+            let text = "the changes to /a.asif cannot be saved: I/O error: No space left";
+            assert!(unsaved.reason.starts_with(text), "{}", unsaved.reason);
+            assert_eq!(code(fs.save()), 28);
+        }
+        fail(5);
+        assert_eq!(code(fs.save()), 5);
+        storage.heal();
+        // The first cause stays, whatever fails later.
+        assert_eq!(code(fs.save()), 5);
+        assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1))), 5);
+        let unsaved = fs.disk.save().unwrap_err();
+        assert!(!unsaved.can_retry);
+        let text = "the last changes to /a.asif could not be saved: I/O error: Input/output";
+        assert!(unsaved.reason.starts_with(text), "{}", unsaved.reason);
+    }
+
+    #[test]
+    fn a_failed_write_is_named_as_the_cause() {
+        let (storage, fs) = writable();
+        storage.fail_nth(0, 6);
+        assert_eq!(code(fs.write_disk(0, &[1; 10], OpenFlags(1))), 6);
+        storage.heal();
+        assert_eq!(code(fs.save()), 5);
+        let unsaved = fs.disk.save().unwrap_err();
+        assert!(!unsaved.can_retry);
+        assert!(unsaved.reason.contains("os error 6"), "{}", unsaved.reason);
     }
 
     #[test]
@@ -274,7 +693,10 @@ mod tests {
         );
         assert_eq!(errno(Error::Corrupt("x".into())).code(), 5);
         assert_eq!(errno(Error::Poisoned).code(), 5);
-        assert_eq!(errno(Error::OutOfRange).code(), 5);
+        assert_eq!(errno(Error::ReadOnly).code(), 30);
+        assert_eq!(errno(Error::OutOfRange).code(), 28);
+        // The kernel would never ask again and count everything as saved.
+        assert_eq!(errno(io(38)).code(), 5);
     }
 
     #[test]
@@ -295,13 +717,13 @@ mod tests {
 
     #[test]
     fn only_reading_is_allowed_unless_writable() {
-        let mut fs = trapped(|| Ok(()));
+        let fs = trapped(|| Ok(()));
         // O_RDONLY, O_WRONLY, O_RDWR
         assert!(fs.may_open(OpenFlags(0)));
         assert!(!fs.may_open(OpenFlags(1)));
         assert!(!fs.may_open(OpenFlags(2)));
-        fs.writable = true;
-        assert!(fs.may_open(OpenFlags(2)));
+        let (_, fs) = writable();
+        assert!(fs.may_open(OpenFlags(1)) && fs.may_open(OpenFlags(2)));
     }
 
     #[test]
@@ -310,7 +732,7 @@ mod tests {
         let disk = fs.attr(DISK).unwrap();
         assert_eq!(
             (disk.size, disk.perm, disk.uid, disk.gid),
-            (8 * CS as u64, 0o444, 1, 2)
+            (8 * CS as u64, 0o400, 1, 2)
         );
         assert_eq!(disk.kind, FileType::RegularFile);
         let root = fs.attr(INodeNo::ROOT).unwrap();
@@ -327,7 +749,7 @@ mod tests {
         let fs = trapped(|| std::panic::resume_unwind(Box::new("deliberate")));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
-        let session = fuser::Session::new(fs, &path, &mount_config()).unwrap();
+        let session = fuser::Session::new(fs, &path, &mount_config(false)).unwrap();
         let session = session.spawn().unwrap();
         let guard = AbortOnDrop::new(&path);
 

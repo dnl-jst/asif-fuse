@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use asif::Error;
+use rustix::io::Errno;
+
 use crate::fs::DISK_NAME;
 use crate::mounts::{MountEntry, MountIdentity};
 use crate::state::{self, Session};
@@ -17,29 +20,74 @@ use crate::{mount, mounts, serve};
 /// stops a server can take.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub fn attach(image: &Path, dir: &Path, foreground: bool) -> Result<ExitCode> {
+pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Result<ExitCode> {
     let image = canonical_image(image)?;
     let target = canonical_target(dir)?;
     let claim = state::claim(&target, Duration::ZERO)?;
     prepare_target(&target)?;
+    for failure in state::unseen_failures(&image, &target)? {
+        print_error(&failure);
+    }
 
     if foreground {
-        return serve::run_foreground(&image, &target, || {
-            record(std::process::id(), &image, &target)?;
+        return serve::run_foreground(&image, &target, writable, || {
+            record(std::process::id(), &image, &target, writable)?;
             drop(claim);
+            warn_about_writing(&image, writable);
             announce(&target);
             Ok(())
         });
     }
-    let pid = serve::start(&image, &target, false)?;
-    let session = record(pid, &image, &target)?;
+    let pid = serve::start(&image, &target, writable)?;
+    let session = record(pid, &image, &target, writable)?;
     if !serve::is_running(&session)? {
         // It may have ended before it was recorded.
         state::remove(&session)?;
         return Err(Failure::at(&target, "the server ended unexpectedly"));
     }
+    warn_about_writing(&image, writable);
     announce(&target);
     Ok(ExitCode::SUCCESS)
+}
+
+fn warn_about_writing(image: &Path, writable: bool) {
+    if writable {
+        print_error(&format!(
+            "warning: writing to ASIF images is experimental and can damage them; keep a backup \
+             copy of {}",
+            image.display()
+        ));
+    }
+}
+
+/// Describe why `image` could not be opened.
+pub fn open_failure(image: &Path, e: Error) -> Failure {
+    match e {
+        Error::Locked => {
+            // Only to help the user, so it does not matter if this fails.
+            let canonical = image.canonicalize().ok();
+            let holder = canonical.and_then(|path| state::serving(&path).ok()?);
+            Failure::at(
+                image,
+                match holder {
+                    None => "the image is locked by another process: it is in use elsewhere, or \
+                             the server of an earlier `asif attach` has not ended yet"
+                        .into(),
+                    Some(s) => format!(
+                        "is attached{} at {}; run `asif unmount` on that directory first",
+                        if s.writable { " for writing" } else { "" },
+                        s.target.display()
+                    ),
+                },
+            )
+        }
+        // From the check that precedes all writing.
+        Error::Corrupt(reason) if reason.contains("refusing to write") => {
+            let hint = "run `asif check` to see all problems";
+            Failure::at(image, format!("corrupt ASIF image: {reason}; {hint}"))
+        }
+        e => Failure::at(image, e),
+    }
 }
 
 /// The server has another working directory, so it needs an absolute path.
@@ -51,8 +99,8 @@ pub fn canonical_image(image: &Path) -> Result<PathBuf> {
 }
 
 /// Record the server `pid`; if that fails, stop it, as nobody could find it again.
-fn record(pid: u32, image: &Path, target: &Path) -> Result<Session> {
-    let session = Session::new(pid, image, target, false)
+fn record(pid: u32, image: &Path, target: &Path, writable: bool) -> Result<Session> {
+    let session = Session::new(pid, image, target, writable)
         .map_err(|e| Failure::Message(format!("cannot identify the server: {e}")))?;
     if let Err(e) = state::save(&session) {
         if pid != std::process::id() {
@@ -92,7 +140,16 @@ pub fn prepare_target(target: &Path) -> Result<()> {
             if our_mount(target)?.is_some() {
                 return attached();
             }
-            // Detached from the directory, but still in use: it ends on its own.
+            // Detached from the directory, but still in use: it ends on its own. Without a
+            // record nobody would learn whether it could save the last changes.
+            if s.writable {
+                let reason = format!(
+                    "the server of {}, which was attached here for writing, is still running; \
+                     run `asif unmount` to find out why",
+                    s.image.display()
+                );
+                return Err(Failure::at(target, reason));
+            }
         }
         Ok(s) => {
             if our_mount(&s.fuse_dir)?.is_some_and(|m| !m.is_dead()) {
@@ -139,9 +196,12 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
         Ok(s) => s,
         Err(e @ Failure::NoSession(_)) => {
             // The record may be lost although the image is attached.
-            let what = match our_mount(&target)? {
-                Some(mount) => Some(release_mount(&mount, &target)?),
-                None => None,
+            let (what, saved) = match our_mount(&target)? {
+                Some(mount) => {
+                    let saved = save_unrecorded(&mount, &target)?;
+                    (Some(release_mount(&mount, &target)?), saved)
+                }
+                None => (None, Ok(())),
             };
             state::remove_damaged(&target)?;
             let Some(what) = what else {
@@ -153,7 +213,7 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
                 return Err(e);
             };
             note(&format!("no session was recorded; {what}"));
-            return Ok(ExitCode::SUCCESS);
+            return saved.map(|()| ExitCode::SUCCESS);
         }
         Err(e) => return Err(e),
     };
@@ -194,6 +254,34 @@ pub fn end_server(s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
         pid => format!("the server process {pid} was no longer running; {what}"),
     });
     Ok(last_words)
+}
+
+/// Have the server of `mount`, which is not recorded, save all changes, as nobody could ask it
+/// about them later. Fails if that may still work. The inner result is a final failure.
+fn save_unrecorded(mount: &MountIdentity, target: &Path) -> Result<Result<()>> {
+    if !mount.entry().is_writable() || mount.is_dead() {
+        return Ok(Ok(()));
+    }
+    let mut explained = false;
+    let answer = mounts::ask(&target.join(DISK_NAME), true, |waited| {
+        if waited >= serve::LONG_SAVE && !explained {
+            print_error(&serve::still_saving(target));
+            explained = true;
+        }
+        true
+    });
+    let e = match answer {
+        Some(0) => return Ok(Ok(())),
+        Some(n) => std::io::Error::from_raw_os_error(n),
+        None => std::io::Error::other("the server cannot be asked"),
+    };
+    let no_room = [Errno::NOSPC, Errno::DQUOT, Errno::FBIG];
+    if no_room.iter().any(|n| answer == Some(n.raw_os_error())) || answer.is_none() {
+        let reason = format!("the changes cannot be saved: {e}; the image is still attached");
+        return Err(Failure::at(target, reason));
+    }
+    let reason = format!("the last changes could not be saved: {e}");
+    Ok(Err(Failure::at(target, reason)))
 }
 
 /// Remove an asif mount without the help of its server and say what was done.

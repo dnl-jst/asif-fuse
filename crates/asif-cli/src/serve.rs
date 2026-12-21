@@ -5,18 +5,19 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use asif::Image;
+use asif::{FileStorage, Image, Storage};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::fs::{DiskFs, mount_config};
+use crate::attach::open_failure;
+use crate::fs::{Disk, DiskFs, Unsaved, mount_config};
 use crate::mounts::MountIdentity;
 use crate::state::{Process, Session, StateDir, Status, start_time};
 use crate::util::{Failure, Result, print_error};
@@ -24,11 +25,21 @@ use crate::util::{Failure, Result, print_error};
 /// The hidden command that runs the background server.
 pub const COMMAND: &str = "__serve";
 
+/// The option that allows writing, for users and for the background server.
+pub const WRITE_FLAG: &str = "experimental-write";
+
 /// What the background server writes once the image is accessible.
 const READY: &str = "ready";
 
-/// How long [`stop`] waits for the server to end or to refuse.
+/// How long [`stop`] waits for the server to end or to answer. One that answers that it is
+/// saving changes gets all the time it needs.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After this time [`stop`] tells the user why it is still waiting.
+pub const LONG_SAVE: Duration = Duration::from_secs(3);
+
+/// How often changes are saved that nobody has asked to save.
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How long the server waits for the kernel to let go after a successful unmount. Shorter than
 /// [`STOP_TIMEOUT`], so that `stop` learns the reason.
@@ -44,13 +55,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Until the caller ends or waits for it, the server is its child, so the pid cannot be reused
 /// before the caller has built a [`Session`] from it.
 pub fn start(image: &Path, fuse_dir: &Path, writable: bool) -> Result<u32> {
-    if writable {
-        return Err(Failure::at(image, "writing is not supported yet"));
-    }
     let cannot = |e: io::Error| Failure::Message(format!("cannot start the server: {e}"));
     let (mut reader, writer) = io::pipe().map_err(cannot)?;
     let mut child = Command::new(std::env::current_exe().map_err(cannot)?)
         .arg(COMMAND)
+        .args(writable.then(|| format!("--{WRITE_FLAG}")))
         .arg(image)
         .arg(fuse_dir)
         .current_dir("/")
@@ -94,8 +103,11 @@ pub fn is_running(s: &Session) -> Result<bool> {
 }
 
 /// Ask the server of `s` to unmount and end, and wait for that. Fails if it cannot (it then
-/// keeps running), if it does not react in time, or if it reported a problem at its end. A
-/// server that is gone already is only checked for such a report.
+/// keeps running), if it does not react in time, or if it reported a problem at its end. As long
+/// as the server is saving changes there is no time limit, only a message to the user.
+///
+/// A server that is gone already is only checked for such a report. If it served the image for
+/// writing and did not end in order, that is a failure as well.
 pub fn stop(s: &Session) -> Result<()> {
     stop_within(&StateDir::open_default()?, s, STOP_TIMEOUT)
 }
@@ -107,11 +119,14 @@ fn stop_within(state: &StateDir, s: &Session, timeout: Duration) -> Result<()> {
         return Err(Failure::at(&s.target, reason));
     };
     if let Some(pidfd) = open_server(s)? {
-        let refusals = |status| match status {
-            Some(Status::Busy { request, reason }) => (request, reason),
-            _ => (0, String::new()),
+        let answer = |status: Option<Status>| match status {
+            Some(status) => {
+                let (request, reason) = status.answer();
+                (request, reason.map(String::from))
+            }
+            None => (0, None),
         };
-        let (known, _) = refusals(state.status(s.process())?);
+        let (known, _) = answer(state.status(s.process())?);
         match rustix::process::pidfd_send_signal(&pidfd, Signal::TERM) {
             Ok(()) | Err(Errno::SRCH) => {}
             Err(e) => {
@@ -120,13 +135,22 @@ fn stop_within(state: &StateDir, s: &Session, timeout: Duration) -> Result<()> {
                 return Err(Failure::at(&s.target, reason));
             }
         }
-        let deadline = Instant::now() + timeout;
+        let begin = Instant::now();
+        let (mut saving, mut explained) = (false, false);
         while !has_ended(&pidfd, POLL_INTERVAL)? {
-            let (request, reason) = refusals(state.status(s.process())?);
-            if request > known {
-                return Err(Failure::at(&s.target, reason));
+            match answer(state.status(s.process())?) {
+                (request, Some(reason)) if request > known => {
+                    return Err(Failure::at(&s.target, reason));
+                }
+                (request, None) => saving |= request > known,
+                _ => {}
             }
-            if Instant::now() >= deadline {
+            if saving {
+                if !explained && begin.elapsed() >= LONG_SAVE {
+                    print_error(&still_saving(&s.image));
+                    explained = true;
+                }
+            } else if begin.elapsed() >= timeout {
                 let reason = format!(
                     "the server process {} did not react within {timeout:?}; it is still running",
                     s.pid
@@ -135,10 +159,34 @@ fn stop_within(state: &StateDir, s: &Session, timeout: Duration) -> Result<()> {
             }
         }
     }
-    match state.status(s.process())? {
-        Some(Status::Failed(reason)) => Err(Failure::at(&s.target, reason)),
-        _ => Ok(()),
+    let last_words = state.status(s.process())?.and_then(|s| s.last_words());
+    if let Some(reason) = last_words {
+        return Err(Failure::at(&s.target, reason));
     }
+    // A server removes its own record at the end, but not that of an `asif mount`.
+    let died = s.mount.is_none()
+        && state
+            .load(&s.target)
+            .is_ok_and(|found| found.process() == s.process());
+    if s.writable && died {
+        let reason = format!(
+            "the server process {} of {} ended unexpectedly; changes since the last save may be \
+             lost",
+            s.pid,
+            s.image.display()
+        );
+        return Err(Failure::at(&s.target, reason));
+    }
+    Ok(())
+}
+
+/// What the user learns while the changes to `subject` take long to save.
+pub fn still_saving(subject: &Path) -> String {
+    format!(
+        "{}: still saving the last changes, which can take a while on a slow disk; the server \
+         goes on even if you interrupt this command",
+        subject.display()
+    )
 }
 
 /// A handle on the server process of `s`, or `None` if it is gone. The handle keeps naming the
@@ -178,7 +226,7 @@ fn has_ended(pidfd: &OwnedFd, timeout: Duration) -> Result<bool> {
 // ---------------------------------------------------------------- being the server
 
 /// Entry point of the background process: detach, serve, tell [`start`] about it.
-pub fn run_background(image: &Path, dir: &Path) -> Result<ExitCode> {
+pub fn run_background(image: &Path, dir: &Path, writable: bool) -> Result<ExitCode> {
     let cannot = |e: io::Error| Failure::Message(format!("cannot detach the server: {e}"));
     close_inherited_descriptors().map_err(cannot)?;
     rustix::process::setsid().map_err(|e| cannot(e.into()))?;
@@ -186,7 +234,7 @@ pub fn run_background(image: &Path, dir: &Path) -> Result<ExitCode> {
     let null = OpenOptions::new().read(true).write(true).open("/dev/null");
     let null = null.map_err(cannot)?;
 
-    let server = Server::launch(image, dir)?;
+    let server = Server::launch(image, dir, writable)?;
     let mut out = io::stdout().lock();
     // Fails if whoever started us is gone; then nobody knows about the mount.
     if let Err(e) = writeln!(out, "{READY}").and_then(|()| detach_stdio(&null)) {
@@ -194,7 +242,7 @@ pub fn run_background(image: &Path, dir: &Path) -> Result<ExitCode> {
         return Err(cannot(e));
     }
     drop((out, null));
-    server.run(|_| {})
+    serve(server, |_| {})
 }
 
 /// Serve in the calling process until interrupted or unmounted. `ready` runs once the content is
@@ -202,14 +250,23 @@ pub fn run_background(image: &Path, dir: &Path) -> Result<ExitCode> {
 pub fn run_foreground(
     image: &Path,
     dir: &Path,
+    writable: bool,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<ExitCode> {
-    let server = Server::launch(image, dir)?;
+    let server = Server::launch(image, dir, writable)?;
     if let Err(e) = ready() {
         server.abandon();
         return Err(e);
     }
-    server.run(|refusal| print_error(&refusal.to_string()))
+    serve(server, |message| print_error(&message.to_string()))
+}
+
+/// Run `server` beside the main thread, which stays idle. The kernel gives signals to the main
+/// thread if it does not block them. While that waits for a slow disk, it could not even note
+/// that there is a request to stop, and no other thread would.
+fn serve(server: Server, tell: impl Fn(&Failure) + Send) -> Result<ExitCode> {
+    let ended = std::thread::scope(|scope| scope.spawn(|| server.run(tell)).join());
+    ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Close everything except the standard streams, for example what a shell had open. Must run
@@ -234,8 +291,8 @@ fn detach_stdio(null: &File) -> io::Result<()> {
 }
 
 enum Event {
-    /// Somebody wants the server to end.
-    StopRequested,
+    /// Somebody wants the server to end. Requests are counted from 1.
+    StopRequested(u64),
     /// The FUSE threads have ended.
     SessionEnded,
 }
@@ -251,49 +308,84 @@ impl Drop for SessionEnd {
 }
 
 /// A mounted image and what is needed to end it in order.
-struct Server {
+struct Server<S: Storage = FileStorage> {
+    disk: Arc<Disk<S>>,
     events: Receiver<Event>,
     dir: PathBuf,
     /// To never touch somebody else's mount.
     mount: MountIdentity,
     state: StateDir,
     process: Process,
+    save_interval: Duration,
+    /// The last request to stop.
+    request: u64,
+    /// Why the changes are not saved, since the last attempt.
+    trouble: Option<Unsaved>,
+    ending: Ending,
 }
 
+/// Whether the server has said its last words. Holding the lock keeps others from doing so.
+type Ending = Arc<Mutex<bool>>;
+
 impl Server {
-    fn launch(image: &Path, dir: &Path) -> Result<Self> {
+    fn launch(image: &Path, dir: &Path, writable: bool) -> Result<Self> {
         let state = StateDir::open_default()?;
         let process = Process::current()
             .map_err(|e| Failure::Message(format!("cannot identify this process: {e}")))?;
-        let content = Image::open(image).map_err(|e| Failure::at(image, e))?;
+        let content = if writable {
+            Image::open_writable(image)
+        } else {
+            Image::open(image)
+        };
+        let content = content.map_err(|e| open_failure(image, e))?;
         // Before mounting: from then on a signal must never just kill the process.
         let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])
             .map_err(|e| Failure::Message(format!("cannot install signal handlers: {e}")))?;
         let (tx, events) = mpsc::channel();
         let on_signal = tx.clone();
+        let ending = Ending::default();
+        // The server itself may be busy with saving. Whoever asks shall know that it is alive.
+        let acknowledge = if writable {
+            Some((StateDir::open_default()?, Arc::clone(&ending)))
+        } else {
+            None
+        };
+        let name = image.display().to_string();
         std::thread::spawn(move || {
-            for _ in signals.forever() {
-                if on_signal.send(Event::StopRequested).is_err() {
+            for (request, _) in (1..).zip(signals.forever()) {
+                if let Some((state, ending)) = &acknowledge {
+                    let ending = ending.lock().unwrap_or_else(PoisonError::into_inner);
+                    let image = name.clone();
+                    if !*ending {
+                        let _ = state.save_status(process, &Status::Saving { request, image });
+                    }
+                }
+                if on_signal.send(Event::StopRequested(request)).is_err() {
                     break;
                 }
             }
         });
+        let disk = Arc::new(Disk::new(content, image.into(), writable));
         let fs = DiskFs::new(
-            Arc::new(content),
-            false,
+            Arc::clone(&disk),
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
         );
         let fs = fs.with_companion(SessionEnd(tx));
-        Self::mount(fs, dir, state, process, events)
+        let server = Self::mount(disk, fs, dir, state, process, events)?;
+        Ok(Server { ending, ..server })
     }
+}
 
-    /// Mount `fs`, which must own a [`SessionEnd`] that sends to `events`. When the session ends,
-    /// for whatever reason, [`run`] returns and the process exits: a process that kept the
-    /// connection open without serving it would block everybody who touches the directory.
+impl<S: Storage> Server<S> {
+    /// Mount `fs`, which shows `disk` and must own a [`SessionEnd`] that sends to `events`. When
+    /// the session ends, for whatever reason, [`run`] saves the last changes and returns, and the
+    /// process exits: a process that kept the connection open without serving it would block
+    /// everybody who touches the directory.
     ///
     /// [`run`]: Self::run
     fn mount(
+        disk: Arc<Disk<S>>,
         fs: impl fuser::Filesystem,
         dir: &Path,
         state: StateDir,
@@ -305,7 +397,7 @@ impl Server {
                 .map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))
         };
         let before = visible()?;
-        let (session, connection) = fuser::Session::new(fs, dir, &mount_config())
+        let (session, connection) = fuser::Session::new(fs, dir, &mount_config(disk.is_writable()))
             .and_then(|session| {
                 let connection = session.as_fd().try_clone_to_owned()?;
                 Ok((session.spawn()?, connection))
@@ -327,32 +419,44 @@ impl Server {
         // Never drop or join it: fuser would then unmount by path, whatever is mounted there.
         std::mem::forget(session);
         Ok(Server {
+            disk,
             events,
             dir: dir.into(),
             mount,
             state,
             process,
+            save_interval: SAVE_INTERVAL,
+            request: 0,
+            trouble: None,
+            ending: Ending::default(),
         })
     }
 
-    /// Serve until the file system is released, by request or from outside. Requests that cannot
-    /// be followed are recorded for [`stop`] and passed to `refused`.
-    fn run(self, refused: impl Fn(&Failure)) -> Result<ExitCode> {
-        let mut request = 0;
-        while let Ok(Event::StopRequested) = self.events.recv() {
-            request += 1;
-            let reason = match self.unmount() {
-                Err(reason) => reason,
-                Ok(()) if self.wait_for_end() => break,
-                Ok(()) => "unmounted, but still in use elsewhere (another mount of it or \
-                           another mount namespace); the server ends with its last user"
-                    .into(),
+    /// Serve until the file system is released, by request or from outside, and all changes are
+    /// saved. Requests that cannot be followed and failures to save are recorded for [`stop`] and
+    /// passed to `tell`.
+    fn run(mut self, tell: impl Fn(&Failure)) -> Result<ExitCode> {
+        let mut next_save = Instant::now() + self.save_interval;
+        loop {
+            let event = if self.disk.is_writable() {
+                let left = next_save.saturating_duration_since(Instant::now());
+                self.events.recv_timeout(left)
+            } else {
+                self.events.recv().map_err(RecvTimeoutError::from)
             };
-            refused(&Failure::at(&self.dir, &reason));
-            // Without the record, `stop` reports a timeout. Nothing better can be done here.
-            let _ = self
-                .state
-                .save_status(self.process, &Status::Busy { request, reason });
+            match event {
+                Ok(Event::StopRequested(request)) => {
+                    self.request = request;
+                    self.acknowledge();
+                    match self.release() {
+                        Ok(()) => break,
+                        Err(reason) => self.refuse(reason, &tell),
+                    }
+                }
+                Ok(Event::SessionEnded) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => self.save_unasked(&tell),
+            }
+            next_save = Instant::now() + self.save_interval;
         }
         // Normally the kernel ends the session. If it did not, the FUSE threads are broken.
         let failed = self.mount.is_connected();
@@ -360,15 +464,133 @@ impl Server {
         if self.mount.is_visible() {
             let _ = self.mount.detach();
         }
-        if !failed {
+        // Only now nothing can change any more.
+        let saved = self.save_finally(&tell);
+
+        let broken = "the server ended with an error: no thread is left to answer requests";
+        let reasons = [failed.then(|| broken.into()), saved.err()];
+        let reasons: Vec<String> = reasons.into_iter().flatten().collect();
+        *self.ending.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        if reasons.is_empty() {
             self.state.remove_of_process(self.process)?;
             return Ok(ExitCode::SUCCESS);
         }
-        let reason = "the server ended with an error: no thread is left to answer requests";
+        let reason = reasons.join("; ");
         // Kept together with the session until `asif unmount` has reported it.
         self.state
-            .save_status(self.process, &Status::Failed(reason.into()))?;
+            .save_status(self.process, &Status::Failed(reason.clone()))?;
         Err(Failure::at(&self.dir, reason))
+    }
+
+    /// Follow a request to stop. The error is a reason for the user; then the server goes on.
+    fn release(&mut self) -> std::result::Result<(), String> {
+        // As long as programs can get at the data, a full disk is no reason to give it up.
+        // Nothing would be gained by waiting after any other failure.
+        self.save();
+        if let Some(trouble) = &self.trouble
+            && trouble.can_retry
+        {
+            return Err(trouble.reason.clone());
+        }
+        self.unmount()?;
+        if self.wait_for_end() {
+            return Ok(());
+        }
+        Err(
+            "unmounted, but still in use elsewhere (another mount of it or another mount \
+             namespace); the server ends with its last user"
+                .into(),
+        )
+    }
+
+    /// Say that the last request is being followed. The signal thread has already done so, but a
+    /// save that was running at that time may have replaced it by its own outcome.
+    fn acknowledge(&self) {
+        if self.disk.is_writable() {
+            let (request, image) = (self.request, self.disk.name());
+            let _ = self
+                .state
+                .save_status(self.process, &Status::Saving { request, image });
+        }
+    }
+
+    /// Answer the last request with `reason`.
+    fn refuse(&self, reason: String, tell: &impl Fn(&Failure)) {
+        let request = self.request;
+        let status = match &self.trouble {
+            None => Status::Busy { request, reason },
+            Some(trouble) if trouble.reason == reason => Status::Unsaved { request, reason },
+            Some(trouble) => Status::Unsaved {
+                request,
+                reason: format!("{reason}; {}", trouble.reason),
+            },
+        };
+        // Without the record, `stop` reports a timeout. Nothing better can be done here.
+        let _ = self.state.save_status(self.process, &status);
+        if let (_, Some(reason)) = status.answer() {
+            tell(&Failure::at(&self.dir, reason));
+        }
+    }
+
+    /// Save all changes and note the outcome.
+    fn save(&mut self) {
+        self.trouble = self.disk.save().err().map(|mut unsaved| {
+            if unsaved.can_retry {
+                unsaved.reason += &format!(
+                    "; nothing is lost yet: the server keeps the changes in memory, so free some \
+                     space and try again (only killing process {} gives them up)",
+                    self.process.pid
+                );
+            }
+            unsaved
+        });
+    }
+
+    /// Save what has changed since the last time. A failure is kept until saving works again:
+    /// for whoever uses the disk, by the image itself, and for `asif unmount`, even if the server
+    /// is killed, by the status.
+    fn save_unasked(&mut self, tell: &impl Fn(&Failure)) {
+        let before = self.trouble.clone();
+        if !self.disk.is_dirty() && before.is_none() {
+            return;
+        }
+        self.save();
+        if self.trouble == before {
+            return;
+        }
+        match &self.trouble {
+            Some(trouble) => self.refuse(trouble.reason.clone(), tell),
+            None => {
+                let _ = self.state.remove_status(self.process);
+            }
+        }
+    }
+
+    /// Save the last changes when nobody can make any more. Waits for room as long as it takes,
+    /// since they only exist in this process now. Other failures are final.
+    fn save_finally(&mut self, tell: &impl Fn(&Failure)) -> std::result::Result<(), String> {
+        // What the periodic save has reported already is not news.
+        let known = self.trouble.as_ref();
+        let mut answered = known.map(|trouble| (self.request, trouble.reason.clone()));
+        loop {
+            self.save();
+            let Some(trouble) = &self.trouble else {
+                return Ok(());
+            };
+            if !trouble.can_retry {
+                return Err(trouble.reason.clone());
+            }
+            let current = Some((self.request, trouble.reason.clone()));
+            if answered != current {
+                self.refuse(trouble.reason.clone(), tell);
+                answered = current;
+            }
+            match self.events.recv_timeout(self.save_interval) {
+                Ok(Event::StopRequested(request)) => self.request = request,
+                Ok(Event::SessionEnded) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.save_interval),
+            }
+        }
     }
 
     /// Unmount if nothing uses the file system. The error is a reason for the user.
@@ -391,13 +613,13 @@ impl Server {
     }
 
     /// Whether the session ends within [`RELEASE_TIMEOUT`].
-    fn wait_for_end(&self) -> bool {
+    fn wait_for_end(&mut self) -> bool {
         let deadline = Instant::now() + RELEASE_TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left) {
                 Ok(Event::SessionEnded) => return true,
-                Ok(Event::StopRequested) => {}
+                Ok(Event::StopRequested(request)) => self.request = request,
                 Err(_) => return false,
             }
         }
@@ -406,13 +628,15 @@ impl Server {
     /// Give up right after mounting, when nobody has learned about the mount yet.
     fn abandon(self) {
         let _ = self.mount.detach();
+        // In case somebody has found it nevertheless.
+        let _ = self.disk.save();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::ImageBuilder;
+    use crate::common::{Fault, ImageBuilder, MemStorage, Op, SimStorage};
     use crate::fs::THREADS;
     use crate::mounts;
     use crate::testing::{AbortOnDrop, fuse_available};
@@ -457,7 +681,8 @@ mod tests {
         (d, s)
     }
 
-    const IGNORES_TERM: &str = "trap '' TERM; echo; while :; do sleep 0.05; done";
+    /// Ends some time after the longest wait of a test, so that no failure lets a test hang.
+    const IGNORES_TERM: &str = "trap '' TERM; echo; for i in $(seq 400); do sleep 0.05; done";
     const SOON: Duration = Duration::from_millis(300);
 
     #[test]
@@ -573,24 +798,30 @@ mod tests {
         }
     }
 
-    fn disk_server(path: &Path, state: StateDir) -> Server {
+    fn empty_disk() -> Arc<Disk<MemStorage>> {
         let image = Image::from_storage(ImageBuilder::new().build_storage()).unwrap();
-        let me = Process::current().unwrap();
-        let (tx, events) = mpsc::channel();
-        let fs = DiskFs::new(Arc::new(image), false, 0, 0).with_companion(SessionEnd(tx));
-        Server::mount(fs, path, state, me, events).unwrap()
+        Arc::new(Disk::new(image, "/a.asif".into(), false))
     }
 
-    fn fragile_server(path: &Path, state: StateDir) -> Server {
+    fn disk_server(path: &Path, state: StateDir) -> Server<MemStorage> {
+        let disk = empty_disk();
         let me = Process::current().unwrap();
         let (tx, events) = mpsc::channel();
-        Server::mount(Fragile(SessionEnd(tx)), path, state, me, events).unwrap()
+        let fs = DiskFs::new(Arc::clone(&disk), 0, 0).with_companion(SessionEnd(tx));
+        Server::mount(disk, fs, path, state, me, events).unwrap()
+    }
+
+    fn fragile_server(path: &Path, state: StateDir) -> Server<MemStorage> {
+        let me = Process::current().unwrap();
+        let (tx, events) = mpsc::channel();
+        let fs = Fragile(SessionEnd(tx));
+        Server::mount(empty_disk(), fs, path, state, me, events).unwrap()
     }
 
     /// Run `server` while `lookup`, which must fail, is repeated until no worker is left.
     /// Bounded: if the server does not end, its connection is aborted.
     fn run_while_workers_die(
-        server: Server,
+        server: Server<MemStorage>,
         guard: &AbortOnDrop,
         lookup: impl Fn() + Send + 'static,
     ) -> Result<ExitCode> {
@@ -633,7 +864,7 @@ mod tests {
         let (_d, state) = state();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
-        let server = disk_server(&path, state);
+        let mut server = disk_server(&path, state);
         let _guard = AbortOnDrop::new(&path);
         assert!(server.mount.is_connected());
         server.unmount().unwrap();
@@ -657,7 +888,7 @@ mod tests {
         // Keeps the old file system in use after it is detached.
         let root = File::open(&path).unwrap();
         server.mount.detach().unwrap();
-        let session = fuser::Session::new(Empty, &path, &mount_config()).unwrap();
+        let session = fuser::Session::new(Empty, &path, &mount_config(false)).unwrap();
         let session = session.spawn().unwrap();
         let new = AbortOnDrop::new(&path);
         let entry = mounts::topmost(&path).unwrap();
@@ -672,13 +903,381 @@ mod tests {
         drop(session);
     }
 
+    /// A server of a writable image on a simulated disk, running in a thread.
+    struct Writable {
+        storage: SimStorage,
+        disk: Arc<Disk<SimStorage>>,
+        requests: Sender<Event>,
+        result: Receiver<Result<ExitCode>>,
+        told: Receiver<String>,
+        guard: AbortOnDrop,
+        path: PathBuf,
+        state: StateDir,
+        me: Process,
+        _dirs: [tempfile::TempDir; 2],
+    }
+
+    impl Writable {
+        /// `None` after reporting a skip.
+        fn start(save_interval: Duration) -> Option<Self> {
+            if !fuse_available() {
+                return None;
+            }
+            let (state_dir, state) = state();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().canonicalize().unwrap();
+            let bytes = ImageBuilder::new().dir_versions(1, 2).build();
+            let storage = SimStorage::new(bytes);
+            let image = Image::from_storage_writable(storage.clone()).unwrap();
+            let disk = Arc::new(Disk::new(image, "/a.asif".into(), true));
+            let me = Process::current().unwrap();
+            let (requests, events) = mpsc::channel();
+            let end = SessionEnd(requests.clone());
+            let uid = rustix::process::getuid().as_raw();
+            let gid = rustix::process::getgid().as_raw();
+            let fs = DiskFs::new(Arc::clone(&disk), uid, gid).with_companion(end);
+            let server_disk = Arc::clone(&disk);
+            let server = Server::mount(server_disk, fs, &path, state, me, events).unwrap();
+            let guard = AbortOnDrop::new(&path);
+            let server = Server {
+                save_interval,
+                ..server
+            };
+            let (done, result) = mpsc::channel();
+            let (tell, told) = mpsc::channel();
+            std::thread::spawn(move || {
+                let tell = |f: &Failure| tell.send(f.to_string()).unwrap();
+                done.send(server.run(tell))
+            });
+            Some(Writable {
+                storage,
+                disk,
+                requests,
+                result,
+                told,
+                guard,
+                path,
+                state: StateDir::open(&state_dir.path().join("state")).unwrap(),
+                me,
+                _dirs: [state_dir, dir],
+            })
+        }
+
+        fn fail(&self, errno: i32, which: fn(&Op) -> bool) {
+            self.storage
+                .fail_if(move |op| which(op).then_some(Fault { errno, written: 0 }));
+        }
+
+        fn told(&self) -> String {
+            self.told.recv_timeout(Duration::from_secs(20)).unwrap()
+        }
+
+        fn stop(&self, request: u64) {
+            self.requests.send(Event::StopRequested(request)).unwrap();
+        }
+
+        fn result(&self) -> Result<ExitCode> {
+            self.result.recv_timeout(Duration::from_secs(20)).unwrap()
+        }
+
+        fn status(&self) -> Option<Status> {
+            self.state.status(self.me).unwrap()
+        }
+
+        /// The first bytes of what a crash now would leave for sure.
+        fn saved(&self) -> Vec<u8> {
+            let none_of_the_rest = self.storage.crash_images(0).next().unwrap();
+            let image = Image::from_storage(MemStorage::new(none_of_the_rest)).unwrap();
+            let mut data = vec![0; 100];
+            image.read_at(&mut data, 0).unwrap();
+            data
+        }
+
+        fn is_mounted(&self) -> bool {
+            mounts::topmost(&self.path).unwrap().is_some()
+        }
+    }
+
+    const NEVER: Duration = Duration::from_secs(3600);
+    const ENOSPC: i32 = 28;
+
+    fn is_metadata(op: &Op) -> bool {
+        matches!(op, Op::Write { data, .. } if data.len() == 512)
+    }
+
     #[test]
-    fn writing_is_not_offered_yet() {
-        let e = start(Path::new("/a"), Path::new("/b"), true).unwrap_err();
-        assert!(
-            e.to_string().contains("writing is not supported yet"),
-            "{e}"
+    fn the_last_changes_are_saved_however_the_server_ends() {
+        for by_request in [true, false] {
+            let Some(s) = Writable::start(NEVER) else {
+                return;
+            };
+            s.disk.write(&[7; 100], 0);
+            assert_eq!(s.saved(), [0; 100]);
+            if by_request {
+                s.stop(1);
+            } else {
+                s.guard.abort();
+            }
+            assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+            assert_eq!(s.saved(), [7; 100], "by request: {by_request}");
+            assert!(!s.is_mounted());
+            assert_eq!(s.status(), None);
+        }
+    }
+
+    #[test]
+    fn changes_during_the_unmount_are_saved_too() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        s.disk.write(&[7; 100], 0);
+        // A further write arrives while the first save is running.
+        let (saving, at_save) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        let mut first = true;
+        s.storage.fail_if(move |op| {
+            if *op == Op::Sync && std::mem::take(&mut first) {
+                saving.send(()).unwrap();
+                let _ = wait.recv();
+            }
+            None
+        });
+        s.stop(1);
+        at_save.recv_timeout(Duration::from_secs(20)).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| s.disk.write(&[8; 50], 0));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(go_on);
+        });
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+        assert_eq!(s.saved(), [[8; 50], [7; 50]].concat());
+    }
+
+    #[test]
+    fn a_mapping_is_saved_when_it_ends() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        // Changed after the last `close`, so only the release of the file is left to save it.
+        let script = "import mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    m = mmap.mmap(fd, 0, trackfd=False)
+except TypeError:
+    # Before Python 3.13 it keeps a copy of fd, which is closed last.
+    m = mmap.mmap(fd, 0)
+os.close(fd)
+m[0:100] = bytes([7]) * 100
+";
+        let mut python = Command::new("python3");
+        python.args(["-c", script]).arg(s.path.join("disk.raw"));
+        match python.status() {
+            Err(_) => return crate::common::skip("python3 is not installed"),
+            Ok(status) => assert!(status.success()),
+        }
+        // Nobody waits for the release.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s.saved() != [7; 100] {
+            assert!(Instant::now() < deadline, "not saved");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        s.stop(1);
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn the_timer_saves_only_when_something_has_changed() {
+        let Some(s) = Writable::start(Duration::from_millis(50)) else {
+            return;
+        };
+        std::thread::sleep(SOON);
+        assert_eq!(s.storage.op_count(), 0);
+        s.disk.write(&[7; 100], 0);
+        std::thread::sleep(SOON);
+        assert_eq!(s.saved(), [7; 100]);
+        let ops = s.storage.op_count();
+        std::thread::sleep(SOON);
+        assert_eq!(s.storage.op_count(), ops);
+        s.stop(1);
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn the_timer_reports_a_full_disk_once_and_goes_on_trying() {
+        let Some(s) = Writable::start(Duration::from_millis(50)) else {
+            return;
+        };
+        s.fail(ENOSPC, is_metadata);
+        s.disk.write(&[7; 100], 0);
+        let text = s.told();
+        assert!(text.contains("/a.asif cannot be saved"), "{text}");
+        std::thread::sleep(SOON);
+        assert!(s.told.try_recv().is_err(), "reported again");
+        let status = s.status().unwrap();
+        assert!(matches!(status, Status::Unsaved { request: 0, .. }));
+        assert_eq!(s.saved(), [0; 100]);
+
+        s.storage.heal();
+        std::thread::sleep(SOON);
+        assert_eq!(s.saved(), [7; 100]);
+        assert_eq!(s.status(), None, "the failure is over");
+        s.stop(1);
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_full_disk_keeps_the_image_attached() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        s.disk.write(&[7; 100], 0);
+        s.fail(ENOSPC, is_metadata);
+        for request in 1..3 {
+            s.stop(request);
+            let text = s.told();
+            assert!(text.contains("nothing is lost yet"), "{text}");
+            let status = s.status().unwrap();
+            assert_eq!(status.answer().0, request);
+            assert!(status.last_words().is_some());
+            assert!(s.is_mounted());
+        }
+        s.storage.heal();
+        s.stop(3);
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+        assert_eq!(s.saved(), [7; 100]);
+    }
+
+    #[test]
+    fn a_request_is_acknowledged_before_the_changes_are_saved() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        s.disk.write(&[7; 100], 0);
+        let (saving, at_save) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        s.storage.fail_if(move |op| {
+            if *op == Op::Sync {
+                let _ = saving.send(());
+                let _ = wait.recv();
+            }
+            None
+        });
+        s.stop(4);
+        at_save.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(s.status(), Some(super::tests::saving(4)));
+        drop(go_on);
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_server_that_lost_its_mount_waits_for_room() {
+        let Some(s) = Writable::start(Duration::from_millis(50)) else {
+            return;
+        };
+        s.fail(ENOSPC, is_metadata);
+        s.disk.write(&[7; 100], 0);
+        s.told();
+        s.guard.abort();
+        std::thread::sleep(SOON);
+        assert!(s.result.try_recv().is_err(), "it gave the changes up");
+        assert!(s.told.try_recv().is_err(), "reported again");
+        s.stop(5);
+        s.told();
+        assert_eq!(s.status().unwrap().answer().0, 5);
+        s.storage.heal();
+        assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+        assert_eq!(s.saved(), [7; 100]);
+        assert_eq!(s.status(), None);
+    }
+
+    #[test]
+    fn a_final_failure_is_left_for_unmount() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        s.disk.write(&[7; 100], 0);
+        s.fail(5, |op| *op == Op::Sync);
+        s.stop(1);
+        let e = s.result().unwrap_err().to_string();
+        assert!(e.contains("/a.asif could not be saved"), "{e}");
+        assert!(!s.is_mounted());
+        let words = s.status().unwrap().last_words().unwrap();
+        assert!(words.contains("/a.asif could not be saved"), "{words}");
+        assert!(words.contains("os error 5"), "{words}");
+    }
+
+    #[test]
+    fn a_busy_server_that_cannot_save_says_both() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        let user = File::open(&s.path).unwrap();
+        s.disk.write(&[7; 100], 0);
+        s.fail(5, |op| *op == Op::Sync);
+        s.stop(1);
+        let text = s.told();
+        assert!(text.contains("still in use"), "{text}");
+        assert!(text.contains("/a.asif could not be saved"), "{text}");
+        assert!(matches!(s.status(), Some(Status::Unsaved { .. })));
+        drop(user);
+        // A program that another test starts can have a copy of the file for a moment.
+        let result = (2..100).find_map(|request| {
+            s.stop(request);
+            s.result.recv_timeout(SOON).ok()
+        });
+        result.expect("still in use").unwrap_err();
+    }
+
+    fn saving(request: u64) -> Status {
+        let image = "/a.asif".into();
+        Status::Saving { request, image }
+    }
+
+    #[test]
+    fn stop_waits_for_a_server_that_is_saving() {
+        let (_d, state) = state();
+        let (mut child, s) = process(IGNORES_TERM);
+        // Left over from an earlier request, so it says nothing about this one.
+        state.save_status(s.process(), &saving(1)).unwrap();
+        let e = stop_within(&state, &s, SOON).unwrap_err().to_string();
+        assert!(e.contains("did not react"), "{e}");
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| stop_within(&state, &s, SOON));
+            std::thread::sleep(SOON / 3);
+            state.save_status(s.process(), &saving(2)).unwrap();
+            std::thread::sleep(3 * SOON);
+            assert!(!stop.is_finished(), "it did not wait");
+            state.remove_status(s.process()).unwrap();
+            child.0.kill().unwrap();
+            stop.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_server_that_died_with_unsaved_changes_is_reported() {
+        let (_d, state) = state();
+        let (mut child, mut s) = process(IGNORES_TERM);
+        child.0.kill().unwrap();
+        let words = |s: &Session| {
+            let e = stop_within(&state, s, SOON).err();
+            e.map(|e| e.to_string()).unwrap_or_default()
+        };
+        s.writable = true;
+        assert_eq!(
+            words(&s),
+            "",
+            "it has removed its record, so it ended in order"
         );
+        state.save(&s).unwrap();
+        assert!(words(&s).contains("/image ended unexpectedly"));
+        s.writable = false;
+        assert_eq!(words(&s), "");
+        state.save_status(s.process(), &saving(1)).unwrap();
+        assert!(words(&s).contains("while it was saving /a.asif"));
+        let reason = "no room".into();
+        let unsaved = Status::Unsaved { request: 1, reason };
+        state.save_status(s.process(), &unsaved).unwrap();
+        assert!(words(&s).contains("may be lost: no room"));
     }
 
     #[test]

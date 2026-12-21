@@ -1354,7 +1354,7 @@ fn io_error_poisons() {
             poisoned(img.discard(0, 10));
             poisoned(img.flush());
             assert_eq!(rec.op_count(), after, "no further access");
-            assert!(img.is_dirty());
+            assert!(img.is_dirty() && img.is_poisoned());
             let got = read_windows(&img, &busy_windows());
             assert_same(&got, &model, "in-memory view");
             // The file itself is valid and holds every sector in its old or its new state.
@@ -1396,6 +1396,7 @@ fn flush_without_room_can_be_retried() {
             // One snapshot for all changes would be too coarse for crashes between them.
             history.step(&model);
             assert!(!flush_without_room(&rec, &img, step, written));
+            assert!(img.is_dirty() && !img.is_poisoned());
             assert_same(&content(&img), &model, "after the failure");
             history.step(&model);
             // More of everything, partly undoing what the failed flush tried to save.

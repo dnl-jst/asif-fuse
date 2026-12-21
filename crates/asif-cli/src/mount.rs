@@ -79,7 +79,7 @@ pub fn mount(
     let image = attach::canonical_image(image)?;
     let target = attach::canonical_target(dir)?;
     // Everything that can be wrong with the image shows before anything is changed.
-    let content = Image::open(&image).map_err(|e| Failure::at(&image, e))?;
+    let content = Image::open(&image).map_err(|e| attach::open_failure(&image, e))?;
     let location = gpt::locate(&content, partition).map_err(|e| Failure::at(&image, e))?;
     let block_size = content.header().block_size;
     drop(content);
