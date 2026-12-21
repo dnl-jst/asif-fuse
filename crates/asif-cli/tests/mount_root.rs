@@ -79,8 +79,19 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Nothing of this is left unless the test has failed. Without its server a file system
-        // answers with errors instead of blocking us.
+        // Nothing of this is left unless the test has failed. The path of a loop device only
+        // proves something until the processes are gone, as a mount namespace may go with them.
+        // An open device cannot get another file, so what is ours now is still ours below.
+        let mut held = vec![];
+        for name in self.loops().into_keys() {
+            let node = format!("/dev/{name}");
+            match File::open(&node) {
+                Ok(open) if self.loops().contains_key(&name) => held.push((node, open)),
+                Ok(_) => {}
+                Err(e) => eprintln!("{node} is left over, but cannot be opened: {e}"),
+            }
+        }
+        // Without its server a file system answers with errors instead of blocking us.
         for pid in self.servers() {
             let _ = Command::new("kill").args(["-KILL", &pid]).status();
         }
@@ -92,9 +103,9 @@ impl Drop for Fixture {
             }
         };
         unmount(false);
-        for name in self.loops().keys() {
-            let node = format!("/dev/{name}");
+        for (node, open) in held {
             let _ = Command::new("losetup").args(["-d", &node]).status();
+            drop(open);
         }
         unmount(true);
         if !self.mounts().is_empty() {
