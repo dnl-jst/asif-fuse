@@ -141,7 +141,9 @@ blocked so that no entry reaches the disk before its data:
 `flush` runs on `fsync`, when the virtual file is closed, on unmount, on SIGTERM/SIGINT and additionally
 every few seconds when changes are pending. `asif unmount` waits for the last `flush` and reports errors.
 After a crash, the state of the last `flush` applies, apart from data overwritten directly afterwards, as with
-a normal hard disk. It is assumed that 512-byte writes are not torn.
+a normal hard disk. It is assumed that 512-byte writes are not torn: an overwrite of one
+aligned sector arrives completely or not at all, also if it fails with an error. After a failed `fdatasync`
+no later one is trusted, as Linux may have dropped the changes.
 
 Further safeguards: exclusive lock on the file (`flock`), complete verification before the first write,
 abort of all further write accesses after an I/O error, a clear warning pointing to a backup copy.

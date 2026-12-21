@@ -174,6 +174,15 @@ struct SimInner {
 /// Simulated disk: a [`MemStorage`] that logs every mutating call in order, can make chosen ones
 /// fail, and knows what a crash may leave. Failed calls are not logged, except for the bytes a
 /// short write still stored.
+///
+/// Two assumptions about real disks:
+/// - An overwrite of one aligned 512-byte sector is never cut short, neither by a crash nor by an
+///   error. The write procedure relies on that for its metadata sectors (see the design). If a
+///   test cuts such a write short anyway, a crash drops the sector, but a later sync still makes
+///   the half sector durable, so a retry has to replace it.
+/// - Changes stay loose after a failed sync, and a later successful one makes them durable. Linux
+///   is worse: it may drop them after the error and report success the next time. No test can
+///   show that here; the image must therefore not trust any sync after a failed one.
 #[derive(Clone, Default)]
 pub struct SimStorage {
     pub mem: MemStorage,
