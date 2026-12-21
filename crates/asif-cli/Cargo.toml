@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 asif = { path = "../asif" }
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
 fuser = "0.23"
 nix = { version = "0.32", default-features = false, features = ["fs"] }
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "event", "mount", "stdio"] }
@@ -23,6 +24,7 @@ tempfile = "3"
 
 [dev-dependencies]
 flate2 = "1"
+proptest = "1"
 
 [lints]
 workspace = true

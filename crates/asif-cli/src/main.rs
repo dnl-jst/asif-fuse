@@ -4,10 +4,13 @@
 mod attach;
 mod check;
 mod fs;
+mod gpt;
 mod info;
+mod mount;
 mod mounts;
 mod serve;
 mod state;
+mod system;
 mod to_raw;
 mod util;
 
@@ -69,12 +72,28 @@ enum Command {
         /// An existing, empty directory
         dir: PathBuf,
     },
-    /// Remove an attached image and stop its server
-    Unmount {
-        /// The directory that was passed to `attach`
+    /// Mount the APFS file system in an image read-only (needs root)
+    Mount {
+        /// Number of the partition, if the image does not have exactly one with APFS
+        #[arg(long, value_name = "N")]
+        partition: Option<u32>,
+        /// Number of the volume in the APFS container
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        volume: u32,
+        /// Keep the stored owners instead of assigning all files to the user of sudo
+        #[arg(long)]
+        keep_owner: bool,
+        /// The ASIF image
+        image: PathBuf,
+        /// An existing, empty directory
         dir: PathBuf,
     },
-    /// The background process of `attach`
+    /// Undo `attach` or `mount` and stop the server
+    Unmount {
+        /// The directory that was passed to `attach` or `mount`
+        dir: PathBuf,
+    },
+    /// The background process of `attach` and `mount`
     #[command(name = serve::COMMAND, hide = true)]
     Serve { image: PathBuf, dir: PathBuf },
 }
@@ -108,6 +127,13 @@ fn main() -> ExitCode {
             image,
             dir,
         } => attach::attach(image, dir, *foreground),
+        Command::Mount {
+            partition,
+            volume,
+            keep_owner,
+            image,
+            dir,
+        } => mount::mount(image, dir, *partition, *volume, *keep_owner),
         Command::Unmount { dir } => attach::unmount(dir),
         Command::Serve { image, dir } => serve::run_background(image, dir),
     };

@@ -34,3 +34,36 @@ apfsck "${LOOP}p1"
 | `apfsck` after writing | OK |
 
 The files are owned by uid and gid 99 on disk, so `asif mount` has to map ownership to the calling user. Not covered here: asif-fuse itself, large images, and reading the modified volume on macOS.
+
+## Read-only mounts through asif-fuse
+
+**PENDING: these tests have not been run as root yet. Nothing below is a result.**
+
+Purpose: `asif mount` and `asif unmount` with real loop devices and the real APFS driver. Everything that works without root is part of `cargo test`: the order of all steps, the rollback and a crash at every step (simulated system, `mount.rs`), and failures up to the loop device (user namespace, `tests/mount.rs`).
+
+```sh
+sudo scripts/root-tests.sh root-tests.log
+```
+
+The script builds as the calling user, needs the sample images next to the repository or in `ASIF_TEST_IMAGES`, and takes at most 15 minutes for the tests. It only removes processes, mounts and loop devices that belong to its own temporary directory.
+
+| Component | Version |
+|---|---|
+| Kernel | pending |
+| linux-apfs-rw | pending |
+| util-linux | pending |
+| Commit | pending |
+
+| Check | Result |
+|---|---|
+| `klein.asif`: 506 checksums, options `ro,nosuid,nodev`, read-only loop device, owner mapping | pending |
+| `gross.asif`: the same | pending |
+| `--keep-owner` and no sudo variables: stored owner 99 | pending |
+| Busy file system: unmount fails, everything stays usable, retry works | pending |
+| Forced mount failure: no loop device, no FUSE mount left | pending |
+| Killed server: cleaned up by `unmount` and by the next `mount` | pending |
+| Killed `asif mount`, before and after the loop device is recorded: cleaned up by `unmount` | pending |
+| Replaced loop device: left alone by `unmount` | pending |
+| `asif attach` as root | pending |
+
+Not covered by these tests: the apfs-fuse backend, unless only that is installed; writing.

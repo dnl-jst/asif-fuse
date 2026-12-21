@@ -74,9 +74,11 @@ version = "0.1.0"
 dependencies = [
  "asif",
  "clap",
+ "crc32fast",
  "flate2",
  "fuser",
  "nix",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",

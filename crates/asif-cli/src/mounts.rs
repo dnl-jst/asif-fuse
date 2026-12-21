@@ -33,6 +33,8 @@ pub struct MountEntry {
     /// The directory that the file system is mounted on.
     pub point: PathBuf,
     fstype: Vec<u8>,
+    /// What is mounted, as the file system or whoever mounted it calls it.
+    pub source: PathBuf,
 }
 
 impl MountEntry {
@@ -40,11 +42,17 @@ impl MountEntry {
     pub fn is_ours(&self) -> bool {
         self.fstype == FSTYPE
     }
+
+    /// Whether it is a FUSE file system. Those have no device number of their own origin; only
+    /// `source` tells where the content comes from.
+    pub fn is_fuse(&self) -> bool {
+        self.fstype == b"fuse" || self.fstype.starts_with(b"fuse.")
+    }
 }
 
 /// Parse the format of `/proc/self/mountinfo` (see proc_pid_mountinfo(5)). Lines that do not
 /// follow it are skipped.
-fn parse(table: &[u8]) -> Vec<MountEntry> {
+pub fn parse(table: &[u8]) -> Vec<MountEntry> {
     table
         .split(|&b| b == b'\n')
         .filter_map(parse_line)
@@ -63,6 +71,7 @@ fn parse_line(line: &[u8]) -> Option<MountEntry> {
         device: String::from_utf8(device.to_vec()).ok()?,
         point: OsString::from_vec(unescape(point)).into(),
         fstype: fields.next()?.to_vec(),
+        source: OsString::from_vec(unescape(fields.next()?)).into(),
     })
 }
 
@@ -83,12 +92,14 @@ fn unescape(field: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The mount table, oldest mounts first.
+pub fn all() -> io::Result<Vec<MountEntry>> {
+    Ok(parse(&std::fs::read("/proc/self/mountinfo")?))
+}
+
 /// All mounts on exactly `target` (a canonical path), the visible one last.
 pub fn at(target: &Path) -> io::Result<Vec<MountEntry>> {
-    Ok(mounts_on(
-        parse(&std::fs::read("/proc/self/mountinfo")?),
-        target,
-    ))
+    Ok(mounts_on(all()?, target))
 }
 
 fn mounts_on(table: Vec<MountEntry>, target: &Path) -> Vec<MountEntry> {
@@ -289,7 +300,7 @@ mod tests {
 90 1 0:80 / /mnt/a\\040b\\134c\\012 ro,nosuid shared:9 master:3 - fuse.asif asif ro
 91 1 0:81 / /mnt/x rw - tmpfs none rw
 92 91 0:82 / /mnt/x ro - fuse.asif asif ro
-93 1 0:83 / /mnt/\xff ro - fuse.sshfs asif ro
+93 1 0:83 / /mnt/\xff ro - fuse.sshfs a\\040sif ro
 broken line
 94 1 0:84 / /mnt/no-separator ro
 ";
@@ -304,6 +315,18 @@ broken line
         assert!(!m[0].is_ours());
         assert_eq!(m[4].point.as_os_str().as_bytes(), b"/mnt/\xff");
         assert!(!m[4].is_ours(), "the source name does not matter");
+        assert_eq!(m[4].source, Path::new("a sif"));
+        assert_eq!(m[1].source, Path::new("asif"));
+    }
+
+    #[test]
+    fn fuse_file_systems_are_recognised() {
+        let is_fuse = |fstype: &str| {
+            let line = format!("1 1 0:1 / /mnt ro - {fstype} x ro");
+            parse(line.as_bytes())[0].is_fuse()
+        };
+        assert!(is_fuse("fuse") && is_fuse("fuse.apfs-fuse"));
+        assert!(!is_fuse("apfs") && !is_fuse("fuseblk") && !is_fuse("fusectl"));
     }
 
     #[test]

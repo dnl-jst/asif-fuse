@@ -18,7 +18,10 @@ pub const DISK_NAME: &str = "disk.raw";
 /// Requests that are handled at the same time.
 pub const THREADS: usize = 4;
 
-const DISK: INodeNo = INodeNo(2);
+/// Inode number of that file.
+pub const DISK_INODE: u64 = 2;
+
+const DISK: INodeNo = INodeNo(DISK_INODE);
 
 /// How long the kernel may cache names and attributes. They never change.
 const TTL: Duration = Duration::from_secs(3600);

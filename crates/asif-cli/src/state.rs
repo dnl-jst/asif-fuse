@@ -3,7 +3,7 @@
 //! One JSON file per attached image lives in a directory that only its owner may enter. A
 //! server leaves its last status next to it, for whoever asked it to stop.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -21,7 +21,7 @@ use crate::util::{Failure, Result};
 /// An attached image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
-    /// The server process.
+    /// The server process; 0 until `mount` has started it.
     pub pid: u32,
     /// Its start time as in `/proc/PID/stat`. Pids are reused, the pair is not.
     pub start_time: u64,
@@ -35,6 +35,17 @@ pub struct Session {
     pub fuse_dir: PathBuf,
     pub loop_device: Option<PathBuf>,
     pub writable: bool,
+    /// Only for `asif mount`. Records of older versions do not have it.
+    #[serde(default)]
+    pub mount: Option<MountRecord>,
+}
+
+/// What `asif mount` records in addition. Its record is written before anything else happens and
+/// updated after every step, so that `asif unmount` can clean up after a crash at any point.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountRecord {
+    /// Device number (`major:minor`) of the FUSE file system, once it is mounted.
+    pub fuse_device: Option<String>,
 }
 
 /// Identity of a process that stays unique when its pid is reused.
@@ -68,7 +79,32 @@ impl Session {
             fuse_dir: target.into(),
             loop_device: None,
             writable,
+            mount: None,
         })
+    }
+
+    /// Describe an `asif mount` of `image` on `target` that has not done anything yet. The FUSE
+    /// file system will be at `fuse_dir`, which no other session ever uses.
+    pub fn for_mount(image: &Path, target: &Path, fuse_dir: &Path, writable: bool) -> Self {
+        Session {
+            pid: 0,
+            start_time: 0,
+            image: image.into(),
+            target: target.into(),
+            fuse_dir: fuse_dir.into(),
+            loop_device: None,
+            writable,
+            mount: Some(MountRecord::default()),
+        }
+    }
+
+    /// Whether both describe the same session, although one may know more about it.
+    fn is_same(&self, other: &Session) -> bool {
+        match (&self.mount, &other.mount) {
+            (Some(_), Some(_)) => self.fuse_dir == other.fuse_dir,
+            (None, None) => self.process() == other.process(),
+            _ => false,
+        }
     }
 
     pub fn process(&self) -> Process {
@@ -218,7 +254,7 @@ impl StateDir {
         let _lock = self.lock()?;
         let name = record_name(&s.target);
         if let Some(found) = self.read::<Session>(&name)?
-            && found.process() == s.process()
+            && found.is_same(s)
         {
             self.delete(&name)?;
         }
@@ -234,7 +270,8 @@ impl StateDir {
         }
     }
 
-    /// Forget everything about the server `p`, whatever its target is.
+    /// Forget everything about the server `p`, whatever its target is. For the server itself: it
+    /// must not remove the record of an `asif mount`, as that is still needed to clean up.
     pub fn remove_of_process(&self, p: Process) -> Result<()> {
         let _lock = self.lock()?;
         let failed = |e: Errno| Failure::at(&self.path, io::Error::from(e));
@@ -246,11 +283,39 @@ impl StateDir {
             // Records of others must not get in the way, whatever is wrong with them.
             if let Ok(Some(found)) = self.read::<Session>(name)
                 && found.process() == p
+                && found.mount.is_none()
             {
                 self.delete(name)?;
             }
         }
         self.delete(&p.status_name())
+    }
+
+    /// Path of the private directory for the FUSE file system of an `asif mount` on `target`.
+    /// Contains the calling process, so it is never used twice. Does not create it.
+    pub fn private_dir(&self, target: &Path, caller: Process) -> Result<PathBuf> {
+        // The mount table and the kernel's loop devices show canonical paths.
+        let path = self.path.canonicalize();
+        let path = path.map_err(|e| Failure::at(&self.path, e))?;
+        let (stem, pid, time) = (record_stem(target), caller.pid, caller.start_time);
+        Ok(path.join(format!("{stem}-{pid}-{time}.mnt")))
+    }
+
+    /// Create a directory that [`private_dir`](Self::private_dir) has named.
+    pub fn create_private_dir(&self, path: &Path) -> Result<()> {
+        rustix::fs::mkdirat(&self.dir, last_component(path)?, Mode::RWXU)
+            .map_err(|e| Failure::at(path, format!("cannot create: {}", io::Error::from(e))))
+    }
+
+    /// Remove such a directory, which must be empty and no mount point. It may be gone already.
+    pub fn remove_private_dir(&self, path: &Path) -> Result<()> {
+        match rustix::fs::unlinkat(&self.dir, last_component(path)?, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => {
+                let e = io::Error::from(e);
+                Err(Failure::at(path, format!("cannot remove: {e}")))
+            }
+        }
     }
 
     /// The last status of server `p`, if it left one.
@@ -396,6 +461,11 @@ fn location(
     }
 }
 
+fn last_component(path: &Path) -> Result<&OsStr> {
+    path.file_name()
+        .ok_or_else(|| Failure::at(path, "is no directory for a mount"))
+}
+
 fn refused(path: &Path, reason: &str) -> Failure {
     Failure::at(
         path,
@@ -465,7 +535,6 @@ mod path_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
     fn session(target: &str) -> Session {
@@ -477,7 +546,13 @@ mod tests {
             fuse_dir: target.into(),
             loop_device: None,
             writable: false,
+            mount: None,
         }
+    }
+
+    fn mount_session(target: &str) -> Session {
+        let dir = Path::new("/run/state/x.mnt");
+        Session::for_mount(Path::new("/images/a.asif"), Path::new(target), dir, false)
     }
 
     fn dir() -> (tempfile::TempDir, StateDir) {
@@ -522,6 +597,9 @@ mod tests {
         // Paths are bytes, not text.
         a.image = OsStr::from_bytes(b"/images/\xff\n.asif").into();
         a.fuse_dir = "/run/naïve café".into();
+        a.mount = Some(MountRecord {
+            fuse_device: Some("0:80".into()),
+        });
         s.save(&a).unwrap();
         s.save(&session("/mnt/b")).unwrap();
         assert_eq!(s.load(Path::new("/mnt/a")).unwrap(), a);
@@ -582,6 +660,77 @@ mod tests {
         s.remove(&new).unwrap();
         s.remove(&new).unwrap(); // nothing left is fine
         assert_eq!(files(&d), 0);
+    }
+
+    #[test]
+    fn records_of_older_versions_are_readable() {
+        let (d, s) = dir();
+        let a = session("/mnt/a");
+        let text = r#"{"pid":42,"start_time":1234,"image":"/images/a.asif","target":"/mnt/a",
+            "fuse_dir":"/mnt/a","loop_device":null,"writable":false}"#;
+        std::fs::write(d.path().join("state").join(record_name(&a.target)), text).unwrap();
+        assert_eq!(s.load(&a.target).unwrap(), a);
+    }
+
+    #[test]
+    fn a_mount_is_recognised_although_its_record_is_older() {
+        let (d, s) = dir();
+        let early = mount_session("/mnt/a");
+        s.save(&early).unwrap();
+        let mut late = early.clone();
+        (late.pid, late.start_time) = (42, 1234);
+        s.remove(&late).unwrap();
+        assert_eq!(files(&d), 0);
+
+        // Neither another mount nor an attached image on the same directory.
+        s.save(&early).unwrap();
+        let mut other = early.clone();
+        other.fuse_dir = "/run/state/y.mnt".into();
+        s.remove(&other).unwrap();
+        other = early.clone();
+        other.mount = None;
+        s.remove(&other).unwrap();
+        assert_eq!(s.load(&early.target).unwrap(), early);
+    }
+
+    #[test]
+    fn a_server_never_removes_the_record_of_a_mount() {
+        let (_d, s) = dir();
+        let mut a = mount_session("/mnt/a");
+        (a.pid, a.start_time) = (42, 1234);
+        s.save(&a).unwrap();
+        s.save_status(a.process(), &Status::Failed("x".into()))
+            .unwrap();
+        s.remove_of_process(a.process()).unwrap();
+        assert_eq!(s.load(&a.target).unwrap(), a);
+        assert_eq!(s.status(a.process()).unwrap(), None);
+    }
+
+    #[test]
+    fn private_directories_are_private_and_unique() {
+        let (d, s) = dir();
+        let caller = |pid| Process { pid, start_time: 5 };
+        let path = s.private_dir(Path::new("/mnt/a"), caller(1)).unwrap();
+        for (target, pid) in [("/mnt/a", 2), ("/mnt/b", 1)] {
+            let other = s.private_dir(Path::new(target), caller(pid)).unwrap();
+            assert_ne!(path, other);
+        }
+        let state = d.path().canonicalize().unwrap().join("state");
+        assert_eq!(path.parent().unwrap(), state);
+        s.create_private_dir(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+        let e = s.create_private_dir(&path).unwrap_err().to_string();
+        assert!(e.contains(".mnt: cannot create: "), "{e}");
+
+        std::fs::write(path.join("x"), "").unwrap();
+        let e = s.remove_private_dir(&path).unwrap_err().to_string();
+        assert!(e.contains(".mnt: cannot remove: "), "{e}");
+        std::fs::remove_file(path.join("x")).unwrap();
+        s.remove_private_dir(&path).unwrap();
+        assert!(!path.exists());
+        s.remove_private_dir(&path).unwrap();
+        assert!(s.remove_private_dir(Path::new("/")).is_err());
     }
 
     #[test]
