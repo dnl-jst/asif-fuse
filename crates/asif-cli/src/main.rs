@@ -96,6 +96,9 @@ enum Command {
     /// The background process of `attach` and `mount`
     #[command(name = serve::COMMAND, hide = true)]
     Serve { image: PathBuf, dir: PathBuf },
+    /// Exits with a special code if the FUSE mount on DIR has lost its server
+    #[command(name = mounts::PROBE_COMMAND, hide = true)]
+    Probe { dir: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -136,6 +139,7 @@ fn main() -> ExitCode {
         } => mount::mount(image, dir, *partition, *volume, *keep_owner),
         Command::Unmount { dir } => attach::unmount(dir),
         Command::Serve { image, dir } => serve::run_background(image, dir),
+        Command::Probe { dir } => Ok(mounts::probe(dir)),
     };
     match result {
         Ok(code) => code,

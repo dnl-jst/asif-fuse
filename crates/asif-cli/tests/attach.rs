@@ -1134,6 +1134,64 @@ fn attach_does_not_wait_for_a_stopped_server() {
     f.assert_attached();
 }
 
+/// A mount like ours whose server takes requests for `statfs` but answers none of them until it
+/// is dropped.
+struct DeafMount {
+    release: Option<mpsc::Sender<()>>,
+    session: Option<fuser::BackgroundSession>,
+}
+
+struct Deaf(std::sync::Mutex<mpsc::Receiver<()>>);
+
+impl fuser::Filesystem for Deaf {
+    fn statfs(&self, _: &fuser::Request, _: fuser::INodeNo, reply: fuser::ReplyStatfs) {
+        let _ = self.0.lock().unwrap().recv();
+        reply.statfs(0, 0, 0, 0, 0, 512, 255, 0);
+    }
+}
+
+impl DeafMount {
+    fn new(dir: &Path) -> Self {
+        let (release, released) = mpsc::channel();
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::Subtype("asif".into())];
+        config.n_threads = Some(4);
+        let deaf = Deaf(std::sync::Mutex::new(released));
+        let session = fuser::Session::new(deaf, dir, &config).unwrap();
+        DeafMount {
+            release: Some(release),
+            session: Some(session.spawn().unwrap()),
+        }
+    }
+}
+
+impl Drop for DeafMount {
+    fn drop(&mut self) {
+        // Nobody who waits for an answer can end before this.
+        drop(self.release.take());
+        drop(self.session.take());
+    }
+}
+
+#[test]
+fn a_request_without_an_answer_does_not_keep_a_command_from_ending() {
+    let f = fixture!();
+    let img = f.image("a.asif", &small_image());
+    let deaf = DeafMount::new(&f.mnt);
+    let begin = Instant::now();
+    let r = f.attach(&img);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("already attached here"), "{}", r.err);
+
+    let user = File::open(&f.mnt).unwrap();
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("still in use"), "{}", r.err);
+    assert!(begin.elapsed() < Duration::from_secs(15));
+    drop(user);
+    drop(deaf);
+}
+
 #[test]
 fn unmount_waits_for_another_command_on_the_same_directory() {
     let f = fixture!();

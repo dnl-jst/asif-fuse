@@ -5,8 +5,8 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -22,6 +22,12 @@ const BUSY_GRACE: Duration = Duration::from_millis(500);
 
 /// How long [`is_dead`] waits for an answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The hidden command that runs [`probe`].
+pub const PROBE_COMMAND: &str = "__probe";
+
+/// Its exit code if the mount has lost its server.
+const PROBE_DEAD: u8 = 3;
 
 /// One line of the mount table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,11 +129,40 @@ pub fn topmost(target: &Path) -> io::Result<Option<MountEntry>> {
 
 /// Whether the FUSE mount at `path` has lost its server. Asks the file system itself, because
 /// cached attributes outlive the server. One that does not answer in time is not dead.
+///
+/// The question is left to a process of its own. Once a server has taken a request and does not
+/// answer it, nothing ends the thread that waits for it, not even SIGKILL, and a process only
+/// ends together with all its threads. That can happen to a server that is merely being stopped.
 pub fn is_dead(path: &Path) -> bool {
-    let (tx, rx) = mpsc::channel();
-    let path = path.to_owned();
-    std::thread::spawn(move || tx.send(rustix::fs::statfs(&path).err()));
-    rx.recv_timeout(ANSWER_TIMEOUT) == Ok(Some(Errno::NOTCONN))
+    let probe = std::env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .arg(PROBE_COMMAND)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    let Ok(mut probe) = probe else { return false };
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    while Instant::now() < deadline {
+        match probe.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(Some(status)) => return status.code() == Some(PROBE_DEAD.into()),
+            Err(_) => return false,
+        }
+    }
+    // Takes effect at the latest when the server answers or ends. Do not wait for that.
+    let _ = probe.kill();
+    false
+}
+
+/// The process behind [`is_dead`]: ask the file system at `path` and exit with the result.
+pub fn probe(path: &Path) -> ExitCode {
+    match rustix::fs::statfs(path) {
+        Err(Errno::NOTCONN) => ExitCode::from(PROBE_DEAD),
+        _ => ExitCode::SUCCESS,
+    }
 }
 
 /// One particular mount. The only way to unmount anything here, because paths, device numbers and
@@ -414,8 +449,9 @@ broken line
 
     #[test]
     fn ordinary_directories_are_not_dead() {
-        assert!(!is_dead(Path::new("/")));
-        assert!(!is_dead(Path::new("/does/not/exist")));
+        for path in ["/", "/does/not/exist"] {
+            assert_eq!(probe(Path::new(path)), ExitCode::SUCCESS, "{path}");
+        }
     }
 
     #[test]
@@ -448,6 +484,7 @@ broken line
         let check = || [&ours, &old_kernel, &other_id, &other_entry].map(|m| m.is_visible());
 
         assert!(ours.is_connected());
+        assert_eq!(probe(&path), ExitCode::SUCCESS);
         assert_eq!(check(), [true, true, false, false]);
         for m in [&other_id, &other_entry] {
             for result in [m.unmount(), m.detach()] {
@@ -457,6 +494,7 @@ broken line
         assert!(topmost(&path).unwrap().is_some(), "nothing was unmounted");
 
         guard.abort();
+        assert_eq!(probe(&path), ExitCode::from(PROBE_DEAD));
         // The numbers prove nothing any more, so without unique IDs it counts as gone.
         assert!(!ours.is_connected());
         assert_eq!(check(), [known, false, false, false]);
