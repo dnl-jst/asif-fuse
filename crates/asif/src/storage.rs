@@ -81,6 +81,7 @@ fn punch_result(r: Result<(), Errno>) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+    use std::io::Write;
     use std::os::unix::fs::MetadataExt;
 
     fn tmp() -> (std::path::PathBuf, FileStorage) {
@@ -141,7 +142,8 @@ mod tests {
             0,
             1,
         ) {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "skipped: hole punching unsupported on {}",
                 p.parent().unwrap().display()
             );

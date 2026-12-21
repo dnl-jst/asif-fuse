@@ -11,3 +11,8 @@ rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = "1"
+flate2 = "1"
+sha2 = "0.10"

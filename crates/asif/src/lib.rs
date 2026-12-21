@@ -1,12 +1,16 @@
 //! Reader and writer for Apple Sparse Image Format (ASIF) disk images.
 #![forbid(unsafe_code)]
 
+mod entry;
 mod error;
 mod geometry;
 mod header;
+mod image;
 mod storage;
 
+pub use entry::{ChunkState, sector_state};
 pub use error::Error;
 pub use geometry::{Geometry, Slot};
 pub use header::Header;
+pub use image::Image;
 pub use storage::{FileStorage, Storage};

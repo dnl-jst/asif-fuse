@@ -1,0 +1,382 @@
+//! Shared test helpers: in-memory storage, an image builder and skip reporting.
+#![allow(dead_code)] // each integration test uses a different subset
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use asif::Storage;
+
+pub const BLOCK: u64 = 512;
+
+/// Report a skipped test visibly (stderr is shown even when the test passes with `--nocapture`
+/// and, unlike `eprintln!`, is not swallowed by the harness capture).
+pub fn skip(reason: &str) {
+    let _ = writeln!(io::stderr(), "skipped: {reason}");
+}
+
+/// Directory holding the Apple sample images: `ASIF_TEST_IMAGES`, else the directory that
+/// contains the repository.
+pub fn test_images_dir() -> PathBuf {
+    match std::env::var_os("ASIF_TEST_IMAGES") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+    }
+}
+
+/// Path of a sample image, or `None` (after reporting a skip) if it is missing.
+pub fn sample(name: &str) -> Option<PathBuf> {
+    let p = test_images_dir().join(name);
+    if p.is_file() {
+        Some(p)
+    } else {
+        skip(&format!("sample image {} not found", p.display()));
+        None
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    data: Vec<u8>,
+    log: Vec<(u64, usize)>,
+    /// Reads overlapping this byte range fail with EIO.
+    fail: Option<(u64, u64)>,
+}
+
+/// In-memory [`Storage`]; clones share the same bytes.
+#[derive(Clone, Default)]
+pub struct MemStorage(Arc<Mutex<Inner>>);
+
+impl MemStorage {
+    pub fn new(data: Vec<u8>) -> Self {
+        MemStorage(Arc::new(Mutex::new(Inner {
+            data,
+            ..Inner::default()
+        })))
+    }
+    pub fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().data.clone()
+    }
+    /// All `(offset, len)` read calls since the last [`clear_log`](Self::clear_log).
+    pub fn read_log(&self) -> Vec<(u64, usize)> {
+        self.0.lock().unwrap().log.clone()
+    }
+    pub fn clear_log(&self) {
+        self.0.lock().unwrap().log.clear();
+    }
+    /// Make every read overlapping `start..end` fail with an I/O error.
+    pub fn fail_reads(&self, start: u64, end: u64) {
+        self.0.lock().unwrap().fail = Some((start, end));
+    }
+    pub fn poke(&self, off: usize, bytes: &[u8]) {
+        self.0.lock().unwrap().data[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+impl Storage for MemStorage {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.0.lock().unwrap().data.len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        let mut g = self.0.lock().unwrap();
+        g.log.push((off, buf.len()));
+        let end = off + buf.len() as u64;
+        if let Some((s, e)) = g.fail
+            && off < e
+            && end > s
+        {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        if end > g.data.len() as u64 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.copy_from_slice(&g.data[off as usize..end as usize]);
+        Ok(())
+    }
+    fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        let mut g = self.0.lock().unwrap();
+        let end = off as usize + buf.len();
+        if g.data.len() < end {
+            g.data.resize(end, 0);
+        }
+        g.data[off as usize..end].copy_from_slice(buf);
+        Ok(())
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.lock().unwrap().data.resize(len as usize, 0);
+        Ok(())
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
+        let mut g = self.0.lock().unwrap();
+        let end = ((off + len) as usize).min(g.data.len());
+        if (off as usize) < end {
+            g.data[off as usize..end].fill(0);
+        }
+        Ok(())
+    }
+}
+
+/// Bitmap state value helpers (two bits per sector).
+pub fn bitmap_bytes(states: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; states.len().div_ceil(4)];
+    for (i, &s) in states.iter().enumerate() {
+        v[i / 4] |= (s & 3) << (2 * (i % 4));
+    }
+    v
+}
+
+pub const STATUS_FULL: u64 = 1 << 62;
+pub const STATUS_UNMAPPED: u64 = 2 << 62;
+pub const STATUS_PARTIAL: u64 = 3 << 62;
+
+/// Builds ASIF images with 512-byte sectors. With the default 32 KiB chunk size one table holds
+/// exactly one group (2048 data chunks), so table `t` covers logical chunks `t*2048..`.
+/// With 1 MiB chunks a table holds 63 groups.
+pub struct ImageBuilder {
+    chunk_size: u64,
+    sector_count: u64,
+    max_sector_count: u64,
+    dir_offsets: [u64; 2],
+    versions: [u64; 2],
+    dirs: [BTreeMap<usize, u64>; 2],
+    /// table index -> (physical chunk, entries)
+    tables: BTreeMap<usize, (u64, Vec<u64>)>,
+    /// (logical group index) -> bitmap chunk physical number
+    chunks: Vec<Vec<u8>>, // chunks[0] is the header chunk, grown on demand
+    truncate_to: Option<u64>,
+    last_partial_len: Option<u64>,
+}
+
+impl Default for ImageBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImageBuilder {
+    pub fn new() -> Self {
+        Self::with_chunk_size(32768)
+    }
+
+    pub fn with_chunk_size(chunk_size: u64) -> Self {
+        let mut b = ImageBuilder {
+            chunk_size,
+            sector_count: 0,
+            max_sector_count: 0,
+            dir_offsets: [0x200, 0x4000],
+            versions: [1, 1],
+            dirs: [BTreeMap::new(), BTreeMap::new()],
+            tables: BTreeMap::new(),
+            chunks: vec![vec![0u8; chunk_size as usize]],
+            truncate_to: None,
+            last_partial_len: None,
+        };
+        // Two tables worth of address space by default.
+        let per_table = b.chunks_per_table() * chunk_size / BLOCK;
+        b.max_sector_count = 2 * per_table;
+        b.sector_count = 8 * chunk_size / BLOCK;
+        b
+    }
+
+    fn n(&self) -> u64 {
+        4 * BLOCK
+    }
+    fn groups_per_table(&self) -> u64 {
+        self.chunk_size / (8 * (self.n() + 1))
+    }
+    pub fn chunks_per_table(&self) -> u64 {
+        self.groups_per_table() * self.n()
+    }
+    pub fn chunk_size(&self) -> u64 {
+        self.chunk_size
+    }
+    pub fn table_count(&self) -> u64 {
+        (self.max_sector_count * BLOCK).div_ceil(self.chunks_per_table() * self.chunk_size)
+    }
+
+    pub fn size_sectors(mut self, s: u64) -> Self {
+        self.sector_count = s;
+        self
+    }
+    pub fn max_sectors(mut self, s: u64) -> Self {
+        self.max_sector_count = s;
+        self
+    }
+    pub fn dir_versions(mut self, a: u64, b: u64) -> Self {
+        self.versions = [a, b];
+        self
+    }
+    /// Cut the finished file to `len` bytes.
+    pub fn truncate_file(mut self, len: u64) -> Self {
+        self.truncate_to = Some(len);
+        self
+    }
+    /// Keep only `len` bytes of the last allocated chunk (a truncated final physical chunk).
+    pub fn truncate_last_chunk(mut self, len: u64) -> Self {
+        self.last_partial_len = Some(len);
+        self
+    }
+
+    /// Append a zeroed physical chunk and return its number.
+    pub fn alloc_chunk(&mut self) -> u64 {
+        self.chunks.push(vec![0u8; self.chunk_size as usize]);
+        (self.chunks.len() - 1) as u64
+    }
+
+    fn ensure_table(&mut self, t: usize) {
+        if self.tables.contains_key(&t) {
+            return;
+        }
+        let phys = self.alloc_chunk();
+        let count = (self.groups_per_table() * (self.n() + 1)) as usize;
+        self.tables.insert(t, (phys, vec![0; count]));
+        self.dirs[0].insert(t, phys);
+        self.dirs[1].insert(t, phys);
+    }
+
+    /// (table, data index, bitmap index, bitmap byte offset) of a logical chunk.
+    fn place(&self, chunk: u64) -> (usize, usize, usize, u64) {
+        let t = chunk / self.chunks_per_table();
+        let i = chunk % self.chunks_per_table();
+        let base = (i / self.n()) * (self.n() + 1);
+        let k = i % self.n();
+        (
+            t as usize,
+            (base + k) as usize,
+            (base + self.n()) as usize,
+            k * (self.chunk_size / self.n()),
+        )
+    }
+
+    /// Set the raw data entry of a logical chunk.
+    pub fn raw_entry(mut self, chunk: u64, raw: u64) -> Self {
+        let (t, d, _, _) = self.place(chunk);
+        self.ensure_table(t);
+        self.tables.get_mut(&t).unwrap().1[d] = raw;
+        self
+    }
+    /// Set the raw bitmap entry of the group containing `chunk`.
+    pub fn raw_bitmap_entry(mut self, chunk: u64, raw: u64) -> Self {
+        let (t, _, b, _) = self.place(chunk);
+        self.ensure_table(t);
+        self.tables.get_mut(&t).unwrap().1[b] = raw;
+        self
+    }
+    /// Set a raw directory entry in one copy (0 or 1).
+    pub fn raw_dir_entry(mut self, copy: usize, table: usize, raw: u64) -> Self {
+        self.dirs[copy].insert(table, raw);
+        self
+    }
+    /// Set a raw directory entry in both copies.
+    pub fn raw_dir_entry_both(self, table: usize, raw: u64) -> Self {
+        self.raw_dir_entry(0, table, raw)
+            .raw_dir_entry(1, table, raw)
+    }
+
+    /// Store `data` (zero padded to a chunk) in a new physical chunk; returns its number.
+    pub fn put_chunk(&mut self, data: &[u8]) -> u64 {
+        let p = self.alloc_chunk();
+        self.chunks[p as usize][..data.len()].copy_from_slice(data);
+        p
+    }
+
+    /// Logical chunk fully allocated with `data` (zero padded).
+    pub fn full(mut self, chunk: u64, data: &[u8]) -> Self {
+        self = self.raw_entry(chunk, 0); // allocate the table first: tables precede their data
+        let p = self.put_chunk(data);
+        self.raw_entry(chunk, STATUS_FULL | p)
+    }
+    /// Logical chunk marked unmapped.
+    pub fn unmapped(self, chunk: u64) -> Self {
+        self.raw_entry(chunk, STATUS_UNMAPPED)
+    }
+    /// Logical chunk partially allocated: physical content `data`, sector states `states`
+    /// (one value 0..=3 per sector, missing sectors are 0).
+    pub fn partial(mut self, chunk: u64, data: &[u8], states: &[u8]) -> Self {
+        // Bitmap first, so the data chunk is the last physical chunk of the file.
+        self = self.set_bitmap(chunk, &bitmap_bytes(states));
+        let p = self.put_chunk(data);
+        self.raw_entry(chunk, STATUS_PARTIAL | p)
+    }
+    /// Write raw bitmap bytes for `chunk`, allocating the group's bitmap chunk if needed.
+    pub fn set_bitmap(mut self, chunk: u64, bytes: &[u8]) -> Self {
+        let (t, _, b, off) = self.place(chunk);
+        self.ensure_table(t);
+        let mut bm = self.tables[&t].1[b];
+        if bm == 0 {
+            bm = self.alloc_chunk();
+            self.tables.get_mut(&t).unwrap().1[b] = bm;
+        }
+        let off = off as usize;
+        self.chunks[bm as usize][off..off + bytes.len()].copy_from_slice(bytes);
+        self
+    }
+
+    fn header(&self) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[0..4].copy_from_slice(b"shdw");
+        h[4..8].copy_from_slice(&1u32.to_be_bytes());
+        h[8..12].copy_from_slice(&0x200u32.to_be_bytes());
+        h[0x10..0x18].copy_from_slice(&self.dir_offsets[0].to_be_bytes());
+        h[0x18..0x20].copy_from_slice(&self.dir_offsets[1].to_be_bytes());
+        h[0x20..0x30].copy_from_slice(&[0xAB; 16]);
+        h[0x30..0x38].copy_from_slice(&self.sector_count.to_be_bytes());
+        h[0x38..0x40].copy_from_slice(&self.max_sector_count.to_be_bytes());
+        h[0x40..0x44].copy_from_slice(&(self.chunk_size as u32).to_be_bytes());
+        h[0x44..0x46].copy_from_slice(&(BLOCK as u16).to_be_bytes());
+        h[0x4C..0x50].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        h
+    }
+
+    /// Assemble the image file.
+    pub fn build(mut self) -> Vec<u8> {
+        let header = self.header();
+        let mut c0 = std::mem::take(&mut self.chunks[0]);
+        c0[..512].copy_from_slice(&header);
+        for copy in 0..2 {
+            let off = self.dir_offsets[copy] as usize;
+            c0[off..off + 8].copy_from_slice(&self.versions[copy].to_be_bytes());
+            for (&t, &raw) in &self.dirs[copy] {
+                let o = off + 8 + 8 * t;
+                c0[o..o + 8].copy_from_slice(&raw.to_be_bytes());
+            }
+        }
+        self.chunks[0] = c0;
+        for (&_t, (phys, entries)) in &self.tables {
+            let c = &mut self.chunks[*phys as usize];
+            for (i, e) in entries.iter().enumerate() {
+                c[8 * i..8 * i + 8].copy_from_slice(&e.to_be_bytes());
+            }
+        }
+        let mut out: Vec<u8> = self.chunks.concat();
+        if let Some(l) = self.last_partial_len {
+            let keep = out.len() as u64 - self.chunk_size + l;
+            out.truncate(keep as usize);
+        }
+        if let Some(l) = self.truncate_to {
+            out.truncate(l as usize);
+        }
+        out
+    }
+
+    pub fn build_storage(self) -> MemStorage {
+        MemStorage::new(self.build())
+    }
+}
+
+/// Deterministic pseudo-random bytes (xorshift), never all zero or 0xEE patterns by design.
+pub fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
