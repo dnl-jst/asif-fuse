@@ -2,10 +2,13 @@
 //! ignored by default. Run them with `scripts/root-tests.sh`, which limits their time and
 //! removes whatever a failed test leaves behind.
 //!
+//! Only the tests of the test helpers run without root.
+//!
 //! Every test works in its own directory and only touches loop devices with a file in there.
 
 #[path = "../../asif/tests/common/mod.rs"]
 mod common;
+mod space;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -765,18 +768,33 @@ impl Fixture {
 
     /// `apfsck` finds nothing in the changed `copy` that it does not find in the `original`.
     fn compare_with_apfsck(&self, original: &Path, copy: &Path) {
-        // The other options also report what need not be an error, for example a past crash.
-        for (options, counts) in [(&[][..], true), (&["-cuw"][..], false)] {
+        // One option at a time, as it stops at its first error. What the options add need not be
+        // an error, for example signs of a past crash, so it is only shown.
+        for (options, counts) in [(&[][..], true), (&["-c"][..], false), (&["-w"][..], false)] {
             let Some(before) = self.apfsck(options, original) else {
                 common::skip("apfsck is not installed");
                 return;
             };
+            if before.0 != Some(0) && !counts {
+                report(&format!(
+                    "apfsck {options:?}: fails for the original, not compared"
+                ));
+                continue;
+            }
             let after = self.apfsck(options, copy).unwrap();
             let new: Vec<_> = after.1.iter().filter(|l| !before.1.contains(l)).collect();
             report(&format!(
                 "apfsck {options:?}: original {:?} {:?}, changed copy {:?}, new lines {new:?}",
                 before.0, before.1, after.0
             ));
+            if before.0 != Some(0) {
+                report(
+                    "INCOMPLETE: apfsck stops at its first error, which the original has as well. \
+                     This covers the trees of files, extents and object maps, but neither the \
+                     queues of freed blocks nor the allocation bitmaps. The counts of free blocks \
+                     are compared separately.",
+                );
+            }
             if counts {
                 assert_eq!((after.0, new.len()), (before.0, 0), "{new:?}");
             }
@@ -786,7 +804,56 @@ impl Fixture {
     /// Everything that can be said about a changed copy without the files in it.
     fn verify_image(&self, original: &Path, copy: &Path) {
         self.assert_no_problems(copy);
+        let [before, after] = [original, copy].map(|image| free_space(image).unwrap());
+        assert!(
+            after.transaction >= before.transaction,
+            "{before:?} {after:?}"
+        );
+        report(&format!(
+            "free blocks: {} before, {} after; {} bitmaps agree with the counts",
+            before.free_blocks,
+            after.free_blocks,
+            after.bitmaps.len()
+        ));
         self.compare_with_apfsck(original, copy);
+    }
+}
+
+fn free_space(image: &Path) -> Result<space::Space, String> {
+    let image = asif::Image::open(image).map_err(|e| e.to_string())?;
+    space::check(&space::Container::new(image))
+}
+
+/// The check behind `verify_image` works for both samples and sees what `apfsck` misses.
+#[test]
+fn damaged_free_space_data_is_noticed() {
+    struct Damaged<'a, B: space::Blocks>(&'a B, u64);
+    impl<B: space::Blocks> space::Blocks for Damaged<'_, B> {
+        fn read(&self, block: u64, count: usize) -> Vec<u8> {
+            let mut data = self.0.read(block, count);
+            if (block..block + count as u64).contains(&self.1) {
+                data[(self.1 - block) as usize * 4096 + 2000] ^= 1;
+            }
+            data
+        }
+    }
+    for name in ["klein", "gross"] {
+        let Some(path) = sample(&format!("{name}.asif")) else {
+            return;
+        };
+        let good = space::Container::new(asif::Image::open(&path).unwrap());
+        let found = space::check(&good).unwrap();
+        assert!(
+            !found.bitmaps.is_empty() && found.free_blocks > 0,
+            "{name}: {found:?}"
+        );
+        for &bitmap in &found.bitmaps {
+            let e = space::check(&Damaged(&good, bitmap)).unwrap_err();
+            assert!(
+                e.contains(&format!("its bitmap {bitmap:#x}")),
+                "{name}: {e}"
+            );
+        }
     }
 }
 
@@ -1151,9 +1218,11 @@ fn a_server_killed_in_the_middle_of_writing_leaves_a_sound_file_system() {
     };
     f.mount_writable(&[], &copy);
     let (dir, acknowledged) = (f.mnt.clone(), std::sync::Mutex::new(Written::default()));
+    // Also ends the writer if this thread panics, as the scope would wait for it.
+    let deadline = Instant::now() + Duration::from_secs(20);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            for n in 0..100_000u64 {
+            for n in (0u64..).take_while(|_| Instant::now() < deadline) {
                 let (name, data) = (format!("busy {n}"), pseudo_random(n + 1, 50_000));
                 let done = File::create(dir.join(&name))
                     .and_then(|mut f| f.write_all(&data).map(|()| f))
@@ -1183,6 +1252,10 @@ fn a_server_killed_in_the_middle_of_writing_leaves_a_sound_file_system() {
         std::thread::sleep(Duration::from_millis(1500));
         f.kill_server();
     });
+    assert!(
+        Instant::now() < deadline,
+        "the writer did not notice the end of the server"
+    );
     let acknowledged = acknowledged.into_inner().unwrap();
     report(&format!("{} files to compare", acknowledged.0.len()));
     let r = f.unmount();

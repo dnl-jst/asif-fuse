@@ -98,6 +98,12 @@ Tested without root, as part of `cargo test`:
 
 After each of them `asif check` must find no problem, and `apfsck` nothing that it does not find in the original.
 
+`apfsck` stops at its first error, and the untouched `gross.asif` already has one: "Allocation zone: invalid range.", which belongs to the space manager. For copies of `gross.asif` this comparison is therefore incomplete, and the log says `INCOMPLETE`. It still covers the trees of files, extents and object maps: deliberate damage there was found in both samples alike. It does not cover the queues of freed blocks and the allocation bitmaps. `klein.asif` passes completely. The options `-c` and `-w` are only compared where the original passes, and only shown. `-u` is not used, as `apfsck` does not support the document ids of either sample.
+
+To narrow this gap, the tests read the free space data themselves: for every chunk the number of free blocks must match its bitmap, and the sum must match the space manager. This works for both samples. It does **not** notice a block that is in use but marked as free while another one is marked as used, or a wrong bitmap whose counts were changed along with it. Nor does it read the queues of freed blocks. For `gross.asif` nothing checks these, except that the contents of all files are compared.
+
+`scripts/root-tests.sh` ends the tests after 15 minutes. If they wait for a server that does not answer, not even `SIGKILL` ends them, so the script then kills the servers in its private directory. The same happens after Ctrl-C or when the terminal is closed. If processes remain even so, it reports their pids, keeps the directory and ends.
+
 ### How changes reach the image
 
 The following comes from reading the source of linux-apfs-rw 0.3.22, not from a test.
@@ -110,7 +116,7 @@ Keep enough space free on the disk that holds the image: it grows while files ar
 
 The driver has no support for `fstrim`. Deleted files therefore do not make the image smaller.
 
-`asif mount` sets `PR_SET_IO_FLUSHER` for the server of a writable mount. When memory is short, the kernel could otherwise make the server wait for memory that only becomes free once the server has written the changes of the APFS file system. The flag is meant for exactly such programs. It needs `CAP_SYS_RESOURCE`, which root has; if it cannot be set, the server works without it.
+`asif mount` sets `PR_SET_IO_FLUSHER` for the server of a writable mount. When memory is short, the kernel could otherwise make the server wait for memory that only becomes free once the server has written the changes of the APFS file system. The flag is meant for exactly such programs. It needs `CAP_SYS_RESOURCE`, which root has; if it cannot be set, `asif mount` prints a warning and the server works without it.
 
 ### Owners
 
