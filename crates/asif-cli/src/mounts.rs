@@ -2,12 +2,14 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{AtFlags, CWD, StatxFlags};
 use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
@@ -107,41 +109,111 @@ pub fn is_dead(path: &Path) -> bool {
     rx.recv_timeout(ANSWER_TIMEOUT) == Ok(Some(Errno::NOTCONN))
 }
 
-/// Recognises one particular mount, also after it is gone and others took its numbers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One particular mount. The only way to unmount anything here, because paths, device numbers and
+/// mount IDs can belong to somebody else's mount a moment later.
+#[derive(Debug, Clone)]
 pub struct MountIdentity {
-    /// Only unique while the file system exists.
-    device: String,
+    entry: MountEntry,
     /// Never used twice, but unknown to kernels before 6.8.
     unique_id: Option<u64>,
+    /// The FUSE device of the server that asks about its own mount.
+    connection: Option<Arc<OwnedFd>>,
 }
 
 impl MountIdentity {
     /// Identify `entry`, which must be the visible mount on its directory.
-    pub fn of(entry: &MountEntry) -> Self {
+    pub fn of(entry: MountEntry) -> Self {
         MountIdentity {
-            device: entry.device.clone(),
             unique_id: unique_id(&entry.point),
+            entry,
+            connection: None,
         }
     }
 
-    /// Whether `entry` shows our file system. Only valid while its server is connected.
-    pub fn matches_live(&self, entry: &MountEntry) -> bool {
-        entry.device == self.device
+    /// For the server of the mount: also remember its connection to the kernel.
+    pub fn with_connection(self, device: OwnedFd) -> Self {
+        MountIdentity {
+            connection: Some(Arc::new(device)),
+            ..self
+        }
     }
 
-    /// Whether the visible mount on `dir` is what the ended session of this mount left behind.
-    /// By now the device number may belong to somebody else's mount.
-    pub fn is_left_over_at(&self, dir: &Path) -> bool {
-        if !topmost(dir).is_ok_and(|top| top.is_some_and(|m| self.matches_live(&m))) {
+    /// False once the kernel has given up the file system of this server.
+    pub fn is_connected(&self) -> bool {
+        let Some(device) = &self.connection else {
             return false;
+        };
+        // Errors are always reported, whatever events are asked for.
+        let mut fds = [PollFd::new(device, PollFlags::empty())];
+        let now = Timespec::default();
+        rustix::event::poll(&mut fds, Some(&now)).is_ok()
+            && !fds[0].revents().contains(PollFlags::ERR)
+    }
+
+    /// Whether the directory shows exactly this mount. In doubt it does not.
+    pub fn is_visible(&self) -> bool {
+        if let Some(id) = self.unique_id {
+            return unique_id(&self.entry.point) == Some(id);
         }
-        match (self.unique_id, unique_id(dir)) {
-            (Some(ours), Some(found)) => ours == found,
-            // A mount that is dead harms nobody by going away, whoever made it.
-            _ => is_dead(dir),
+        // The numbers in the entry are only taken as long as the file system exists. A server
+        // knows that from its connection. Commands only keep an identity while they hold the
+        // claim on the directory, so no other `asif attach` can interfere.
+        (self.connection.is_none() || self.is_connected()) && self.is_top()
+    }
+
+    /// Whether this mount exists under another one. Only meaningful while it exists at all.
+    pub fn is_covered(&self) -> bool {
+        at(&self.entry.point).is_ok_and(|all| is_covered_in(&all, &self.entry))
+    }
+
+    fn is_top(&self) -> bool {
+        topmost(&self.entry.point).is_ok_and(|top| top.as_ref() == Some(&self.entry))
+    }
+
+    /// Whether the mount has lost its server, see [`is_dead`].
+    pub fn is_dead(&self) -> bool {
+        is_dead(&self.entry.point)
+    }
+
+    /// Unmount it, but only if nothing uses it. The error is a reason for the user.
+    ///
+    /// Tries for a moment: requests like read-ahead keep the mount busy a little longer than the
+    /// program that caused them.
+    pub fn unmount(&self) -> Result<(), String> {
+        let deadline = Instant::now() + BUSY_GRACE;
+        loop {
+            let result = self.remove(UnmountFlags::NOFOLLOW, &["-u", "--"]);
+            if result.is_ok() || Instant::now() >= deadline {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    /// Take it out of the directory tree at once, even if it is in use.
+    pub fn detach(&self) -> Result<(), String> {
+        let flags = UnmountFlags::NOFOLLOW | UnmountFlags::DETACH;
+        self.remove(flags, &["-u", "-z", "--"])
+    }
+
+    /// Looks again before every attempt, since the mount may have been replaced meanwhile.
+    fn remove(&self, flags: UnmountFlags, helper_args: &[&str]) -> Result<(), String> {
+        if !self.is_visible() {
+            return Err("cannot unmount: the mount is no longer visible here".into());
+        }
+        let path = &self.entry.point;
+        match rustix::mount::unmount(path, flags) {
+            Ok(()) => Ok(()),
+            // Only root may unmount directly; everybody else needs the setuid helper.
+            Err(Errno::PERM) => remove_with_helper(path, helper_args),
+            Err(e) => Err(reason(e == Errno::BUSY, &io::Error::from(e).to_string())),
+        }
+    }
+}
+
+/// Whether `entry` is among `mounts` of one directory, but not the visible one.
+fn is_covered_in(mounts: &[MountEntry], entry: &MountEntry) -> bool {
+    mounts.contains(entry) && mounts.last() != Some(entry)
 }
 
 /// The unique ID of the visible mount on `path`, from cached data: never asks its server.
@@ -151,39 +223,6 @@ fn unique_id(path: &Path) -> Option<u64> {
     let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_DONT_SYNC;
     let found = rustix::fs::statx(CWD, path, flags, wanted).ok()?;
     (found.stx_mask & wanted.bits() != 0).then_some(found.stx_mnt_id)
-}
-
-/// Unmount `path`, but only if nothing uses it. The error is a reason for the user.
-///
-/// Tries for a moment: requests like read-ahead keep the mount busy a little longer than the
-/// program that caused them.
-pub fn unmount(path: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + BUSY_GRACE;
-    loop {
-        let result = remove(path, UnmountFlags::NOFOLLOW, &["-u", "--"]);
-        if result.is_ok() || Instant::now() >= deadline {
-            return result;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Take `path` out of the directory tree at once, even if it is in use.
-pub fn detach(path: &Path) -> Result<(), String> {
-    remove(
-        path,
-        UnmountFlags::NOFOLLOW | UnmountFlags::DETACH,
-        &["-u", "-z", "--"],
-    )
-}
-
-fn remove(path: &Path, flags: UnmountFlags, helper_args: &[&str]) -> Result<(), String> {
-    match rustix::mount::unmount(path, flags) {
-        Ok(()) => Ok(()),
-        // Only root may unmount directly; everybody else needs the setuid helper.
-        Err(Errno::PERM) => remove_with_helper(path, helper_args),
-        Err(e) => Err(reason(e == Errno::BUSY, &io::Error::from(e).to_string())),
-    }
 }
 
 fn remove_with_helper(path: &Path, args: &[&str]) -> Result<(), String> {
@@ -218,6 +257,7 @@ fn reason(busy: bool, detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
 
     const TABLE: &[u8] = b"\
@@ -258,6 +298,17 @@ broken line
         assert_eq!(mounts_on(parse(TABLE), Path::new("/mnt")), []);
     }
 
+    // Only root can mount over our read-only root directory, so this cannot be tried for real.
+    #[test]
+    fn only_a_mount_under_another_one_is_covered() {
+        let all = parse(TABLE);
+        let on_x = mounts_on(all.clone(), Path::new("/mnt/x"));
+        assert!(is_covered_in(&on_x, &on_x[0]));
+        assert!(!is_covered_in(&on_x, &on_x[1]));
+        assert!(!is_covered_in(&on_x, &all[0]));
+        assert!(!is_covered_in(&[], &on_x[0]));
+    }
+
     #[test]
     fn the_live_table_is_readable() {
         assert!(topmost(Path::new("/proc")).unwrap().is_some());
@@ -270,7 +321,7 @@ broken line
     }
 
     #[test]
-    fn a_left_over_mount_is_told_apart_from_one_that_took_its_numbers() {
+    fn a_mount_is_told_apart_from_one_that_took_its_numbers() {
         if !crate::testing::fuse_available() {
             return;
         }
@@ -279,33 +330,41 @@ broken line
         let d = tempfile::tempdir().unwrap();
         let path = d.path().canonicalize().unwrap();
         let session = fuser::Session::new(Empty, &path, &crate::fs::mount_config()).unwrap();
+        let device = session.as_fd().try_clone_to_owned().unwrap();
         let session = session.spawn().unwrap();
         let guard = crate::testing::AbortOnDrop::new(&path);
-        let ours = MountIdentity::of(&topmost(&path).unwrap().unwrap());
+        let ours = MountIdentity::of(topmost(&path).unwrap().unwrap()).with_connection(device);
+        let known = ours.unique_id.is_some();
         // As on a kernel without unique IDs.
         let old_kernel = MountIdentity {
             unique_id: None,
             ..ours.clone()
         };
-        let other_mount = MountIdentity {
+        let other_id = MountIdentity {
             unique_id: Some(ours.unique_id.unwrap_or(0) + 1),
             ..ours.clone()
         };
-        let other_device = MountIdentity {
-            device: "0:0".into(),
-            ..ours.clone()
-        };
-        let check =
-            || [&ours, &old_kernel, &other_mount, &other_device].map(|m| m.is_left_over_at(&path));
-        let known = ours.unique_id.is_some();
-        let live = check();
+        let mut other_entry = old_kernel.clone();
+        other_entry.entry.device = "0:0".into();
+        let check = || [&ours, &old_kernel, &other_id, &other_entry].map(|m| m.is_visible());
+
+        assert!(ours.is_connected());
+        assert_eq!(check(), [true, true, false, false]);
+        for m in [&other_id, &other_entry] {
+            for result in [m.unmount(), m.detach()] {
+                assert!(result.unwrap_err().contains("no longer visible"));
+            }
+        }
+        assert!(topmost(&path).unwrap().is_some(), "nothing was unmounted");
+
         guard.abort();
-        let dead = check();
+        // The numbers prove nothing any more, so without unique IDs it counts as gone.
+        assert!(!ours.is_connected());
+        assert_eq!(check(), [known, false, false, false]);
+        assert!(old_kernel.detach().is_err());
+        assert!(topmost(&path).unwrap().is_some(), "nothing was unmounted");
         drop(guard);
         drop(session);
-        // Without unique IDs only a dead mount counts.
-        assert_eq!(live, [known, false, false, false]);
-        assert_eq!(dead, [true, true, !known, false]);
         if !known {
             crate::common::skip("this kernel has no unique mount IDs");
         }
@@ -314,9 +373,8 @@ broken line
     #[test]
     fn unmounting_something_that_is_not_mounted_reports_the_reason() {
         let d = tempfile::tempdir().unwrap();
-        for f in [unmount, detach] {
-            let e = f(d.path()).unwrap_err();
-            assert!(!e.is_empty() && !e.ends_with('\n'), "{e:?}");
-        }
+        let e = remove_with_helper(d.path(), &["-u", "--"]).unwrap_err();
+        assert!(e.starts_with("cannot unmount: "), "{e}");
+        assert!(!e.ends_with('\n'), "{e:?}");
     }
 }

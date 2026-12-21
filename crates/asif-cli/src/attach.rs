@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::fs::DISK_NAME;
+use crate::mounts::{MountEntry, MountIdentity};
 use crate::state::{self, Session};
 use crate::util::{Failure, Result, emit, print_error};
 use crate::{mounts, serve};
@@ -72,13 +73,13 @@ fn prepare_target(target: &Path) -> Result<()> {
     };
     match state::load(target) {
         Ok(s) if serve::is_running(&s)? => {
-            if is_ours(target)? {
+            if our_mount(target)?.is_some() {
                 return attached();
             }
             // Detached from the directory, but still in use: it ends on its own.
         }
         Ok(s) => {
-            if is_ours(&s.fuse_dir)? && !mounts::is_dead(&s.fuse_dir) {
+            if our_mount(&s.fuse_dir)?.is_some_and(|m| !m.is_dead()) {
                 return attached();
             }
             if let Err(last_words) = clean_up(&s, note)? {
@@ -86,14 +87,15 @@ fn prepare_target(target: &Path) -> Result<()> {
             }
         }
         // No usable record; saving the new one replaces it.
-        Err(_) if is_ours(target)? => {
-            if !mounts::is_dead(target) {
-                return attached();
+        Err(_) => {
+            if let Some(mount) = our_mount(target)? {
+                if !mount.is_dead() {
+                    return attached();
+                }
+                let what = release_mount(&mount, target)?;
+                note(&format!("no session was recorded; {what}"));
             }
-            let what = release_mount(target)?;
-            note(&format!("no session was recorded; {what}"));
         }
-        Err(_) => {}
     }
     if mount_at(target)?.is_some() {
         return Err(Failure::at(target, "is already a mount point"));
@@ -117,17 +119,18 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
     };
     let session = match state::load(&target) {
         Ok(s) => s,
-        // The record may be lost although the image is attached.
-        Err(Failure::NoSession(_)) if is_ours(&target)? => {
-            let what = release_mount(&target)?;
+        Err(e @ Failure::NoSession(_)) => {
+            // The record may be lost although the image is attached.
+            let what = match our_mount(&target)? {
+                Some(mount) => Some(release_mount(&mount, &target)?),
+                None => None,
+            };
             state::remove_damaged(&target)?;
+            let what = what.ok_or(e)?;
             note(&format!("no session was recorded; {what}"));
             return Ok(ExitCode::SUCCESS);
         }
-        Err(e) => {
-            state::remove_damaged(&target)?;
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     if !serve::is_running(&session)? {
         return clean_up(&session, note)?.map(|()| ExitCode::SUCCESS);
@@ -137,8 +140,8 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
         return stopped.map(|()| ExitCode::SUCCESS);
     }
     // Only left if the server died instead of ending in order.
-    if is_ours(&session.fuse_dir)? && mounts::is_dead(&session.fuse_dir) {
-        release_mount(&session.fuse_dir)?;
+    if let Some(mount) = our_mount(&session.fuse_dir)?.filter(MountIdentity::is_dead) {
+        release_mount(&mount, &session.fuse_dir)?;
     }
     state::remove(&session)?;
     stopped.map(|()| ExitCode::SUCCESS)
@@ -148,10 +151,9 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
 /// The inner result is the failure that the server reported at its end.
 fn clean_up(s: &Session, note: impl Fn(&str)) -> Result<Result<()>> {
     let last_words = serve::stop(s);
-    let what = if is_ours(&s.fuse_dir)? {
-        release_mount(&s.fuse_dir)?
-    } else {
-        "the mount was already gone"
+    let what = match our_mount(&s.fuse_dir)? {
+        Some(mount) => release_mount(&mount, &s.fuse_dir)?,
+        None => "the mount was already gone",
     };
     note(&format!(
         "the server process {} was no longer running; {what}",
@@ -162,25 +164,27 @@ fn clean_up(s: &Session, note: impl Fn(&str)) -> Result<Result<()>> {
 }
 
 /// Remove an asif mount without the help of its server and say what was done.
-fn release_mount(dir: &Path) -> Result<&'static str> {
+fn release_mount(mount: &MountIdentity, dir: &Path) -> Result<&'static str> {
     // Asking whether it is dead comes second, as a question without an answer would itself keep
     // the mount in use.
-    match mounts::unmount(dir) {
+    match mount.unmount() {
         Ok(()) => Ok("unmounted"),
-        Err(_) if mounts::is_dead(dir) => {
-            mounts::detach(dir).map_err(|e| Failure::at(dir, e))?;
+        Err(_) if mount.is_dead() => {
+            mount.detach().map_err(|e| Failure::at(dir, e))?;
             Ok("detached the dead mount, which was still in use")
         }
         Err(e) => Err(Failure::at(dir, e)),
     }
 }
 
-fn mount_at(dir: &Path) -> Result<Option<mounts::MountEntry>> {
+fn mount_at(dir: &Path) -> Result<Option<MountEntry>> {
     mounts::topmost(dir).map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))
 }
 
-fn is_ours(dir: &Path) -> Result<bool> {
-    Ok(mount_at(dir)?.is_some_and(|m| m.is_ours()))
+/// The visible mount on `dir`, if an `asif` server made it.
+fn our_mount(dir: &Path) -> Result<Option<MountIdentity>> {
+    let entry = mount_at(dir)?.filter(MountEntry::is_ours);
+    Ok(entry.map(MountIdentity::of))
 }
 
 /// The path that identifies a session. Also works for a directory that was deleted or whose

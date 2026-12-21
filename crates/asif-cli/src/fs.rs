@@ -31,6 +31,8 @@ pub struct DiskFs<S: Storage = FileStorage> {
     gid: u32,
     /// Reported as the time stamps of both files.
     time: SystemTime,
+    /// Dropped together with the file system.
+    _companion: Option<Box<dyn Send + Sync>>,
 }
 
 /// How to mount a [`DiskFs`]. The default access rule applies: only the mounting user gets in.
@@ -58,6 +60,15 @@ impl<S: Storage> DiskFs<S> {
             uid,
             gid,
             time: SystemTime::now(),
+            _companion: None,
+        }
+    }
+
+    /// Drop `companion` when the last FUSE thread lets go of the file system.
+    pub fn with_companion(self, companion: impl Send + Sync + 'static) -> Self {
+        DiskFs {
+            _companion: Some(Box::new(companion)),
+            ..self
         }
     }
 

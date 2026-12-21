@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::common::skip;
-use crate::mounts;
+use crate::mounts::{self, MountIdentity};
 
 /// False after reporting a skip if FUSE cannot be used; `ASIF_REQUIRE_FUSE=1` makes that fail.
 pub fn fuse_available() -> bool {
@@ -42,7 +42,7 @@ fn fuse_needs_the_device_and_the_helper() {
 /// A test process that waits for its own unserved mount cannot even be killed, and everybody
 /// else who touches the mount hangs as well. Only aborting the connection resolves that.
 pub struct AbortOnDrop {
-    dir: PathBuf,
+    mount: MountIdentity,
     control: PathBuf,
 }
 
@@ -53,14 +53,15 @@ impl AbortOnDrop {
         assert!(mount.is_ours());
         let minor = mount.device.split_once(':').unwrap().1;
         AbortOnDrop {
-            dir: dir.into(),
             control: format!("/sys/fs/fuse/connections/{minor}/abort").into(),
+            mount: MountIdentity::of(mount),
         }
     }
 }
 
 impl AbortOnDrop {
-    /// End the connection, but keep the dead mount.
+    /// End the connection, but keep the dead mount. Only allowed while the connection exists, as
+    /// its number is reused.
     pub fn abort(&self) {
         let _ = std::fs::write(&self.control, "1");
     }
@@ -69,10 +70,9 @@ impl AbortOnDrop {
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         // Gone already if the mount ended in order.
-        let ours = |m: mounts::MountEntry| m.is_ours();
-        if mounts::topmost(&self.dir).is_ok_and(|m| m.is_some_and(ours)) {
+        if self.mount.is_visible() {
             self.abort();
-            let _ = mounts::detach(&self.dir);
+            let _ = self.mount.detach();
         }
     }
 }

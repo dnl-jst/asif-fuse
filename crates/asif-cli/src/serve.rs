@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::fs::{DiskFs, mount_config};
-use crate::mounts::{self, MountEntry, MountIdentity};
+use crate::mounts::{self, MountIdentity};
 use crate::state::{Process, Session, StateDir, Status, start_time};
 use crate::util::{Failure, Result, print_error};
 
@@ -236,8 +236,18 @@ fn detach_stdio(null: &File) -> io::Result<()> {
 enum Event {
     /// Somebody wants the server to end.
     StopRequested,
-    /// The kernel has released the file system.
-    Released(io::Result<()>),
+    /// The FUSE threads have ended.
+    SessionEnded,
+}
+
+/// Reports the end of the FUSE session when dropped. The file system owns it, so it is dropped
+/// with the last thread that could answer requests, however that thread ended.
+struct SessionEnd(Sender<Event>);
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        let _ = self.0.send(Event::SessionEnded);
+    }
 }
 
 /// A mounted image and what is needed to end it in order.
@@ -259,12 +269,6 @@ impl Server {
         // Before mounting: from then on a signal must never just kill the process.
         let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])
             .map_err(|e| Failure::Message(format!("cannot install signal handlers: {e}")))?;
-        let fs = DiskFs::new(
-            Arc::new(content),
-            false,
-            rustix::process::getuid().as_raw(),
-            rustix::process::getgid().as_raw(),
-        );
         let (tx, events) = mpsc::channel();
         let on_signal = tx.clone();
         std::thread::spawn(move || {
@@ -274,12 +278,19 @@ impl Server {
                 }
             }
         });
-        Self::mount(fs, dir, state, process, (tx, events))
+        let fs = DiskFs::new(
+            Arc::new(content),
+            false,
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        );
+        let fs = fs.with_companion(SessionEnd(tx));
+        Self::mount(fs, dir, state, process, events)
     }
 
-    /// Mount `fs` and watch its session. When the session ends, for whatever reason, [`run`]
-    /// returns and the process exits: a process that kept the connection open without serving it
-    /// would block everybody who touches the directory.
+    /// Mount `fs`, which must own a [`SessionEnd`] that sends to `events`. When the session ends,
+    /// for whatever reason, [`run`] returns and the process exits: a process that kept the
+    /// connection open without serving it would block everybody who touches the directory.
     ///
     /// [`run`]: Self::run
     fn mount(
@@ -287,15 +298,18 @@ impl Server {
         dir: &Path,
         state: StateDir,
         process: Process,
-        (tx, events): (Sender<Event>, Receiver<Event>),
+        events: Receiver<Event>,
     ) -> Result<Self> {
         let topmost = || {
             mounts::topmost(dir)
                 .map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))
         };
         let before = topmost()?;
-        let session = fuser::Session::new(fs, dir, &mount_config())
-            .and_then(fuser::Session::spawn)
+        let (session, connection) = fuser::Session::new(fs, dir, &mount_config())
+            .and_then(|session| {
+                let connection = session.as_fd().try_clone_to_owned()?;
+                Ok((session.spawn()?, connection))
+            })
             .map_err(|e| {
                 let reason = format!("cannot mount through FUSE: {}", e.to_string().trim());
                 Failure::at(dir, reason)
@@ -306,8 +320,9 @@ impl Server {
             let reason = "the mount did not appear at this directory; is it a canonical path?";
             return Err(Failure::at(dir, reason));
         };
-        let mount = MountIdentity::of(&entry);
-        std::thread::spawn(move || tx.send(Event::Released(session.join())));
+        let mount = MountIdentity::of(entry).with_connection(connection);
+        // Never drop or join it: fuser would then unmount by path, whatever is mounted there.
+        std::mem::forget(session);
         Ok(Server {
             events,
             dir: dir.into(),
@@ -321,88 +336,80 @@ impl Server {
     /// be followed are recorded for [`stop`] and passed to `refused`.
     fn run(self, refused: impl Fn(&Failure)) -> Result<ExitCode> {
         let mut request = 0;
-        let result = loop {
-            match self.events.recv() {
-                Ok(Event::Released(result)) => break result,
-                Ok(Event::StopRequested) => {}
-                Err(e) => break Err(io::Error::other(e)),
-            }
+        while let Ok(Event::StopRequested) = self.events.recv() {
             request += 1;
             let reason = match self.unmount() {
                 Err(reason) => reason,
-                Ok(()) => match self.wait_released() {
-                    Some(result) => break result,
-                    None => "unmounted, but still in use elsewhere (another mount of it or \
-                             another mount namespace); the server ends with its last user"
-                        .into(),
-                },
+                Ok(()) if self.wait_for_end() => break,
+                Ok(()) => "unmounted, but still in use elsewhere (another mount of it or \
+                           another mount namespace); the server ends with its last user"
+                    .into(),
             };
             refused(&Failure::at(&self.dir, &reason));
             // Without the record, `stop` reports a timeout. Nothing better can be done here.
             let _ = self
                 .state
                 .save_status(self.process, &Status::Busy { request, reason });
-        };
-        // An aborted connection ends the session, but leaves a dead mount.
-        if self.mount.is_left_over_at(&self.dir) {
-            let _ = mounts::detach(&self.dir);
         }
-        match result {
-            Ok(()) => {
-                self.state.remove_of_process(self.process)?;
-                Ok(ExitCode::SUCCESS)
-            }
-            Err(e) => {
-                let reason = format!("the server ended with an error: {e}");
-                // Kept together with the session until `asif unmount` has reported it.
-                self.state
-                    .save_status(self.process, &Status::Failed(reason.clone()))?;
-                Err(Failure::at(&self.dir, reason))
-            }
+        // Normally the kernel ends the session. If it did not, the FUSE threads are broken.
+        let failed = self.mount.is_connected();
+        // Still there if the connection was aborted or the threads are broken.
+        if self.mount.is_visible() {
+            let _ = self.mount.detach();
         }
+        if !failed {
+            self.state.remove_of_process(self.process)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let reason = "the server ended with an error: no thread is left to answer requests";
+        // Kept together with the session until `asif unmount` has reported it.
+        self.state
+            .save_status(self.process, &Status::Failed(reason.into()))?;
+        Err(Failure::at(&self.dir, reason))
     }
 
     /// Unmount if nothing uses the file system. The error is a reason for the user.
     fn unmount(&self) -> std::result::Result<(), String> {
-        let mounted = mounts::at(&self.dir).map_err(|e| format!("cannot unmount: {e}"))?;
-        let ours = |m: &MountEntry| self.mount.matches_live(m);
-        if mounted.last().is_some_and(ours) {
-            mounts::unmount(&self.dir)
-        } else if mounted.iter().any(ours) {
-            Err("another file system is mounted on top; unmount that first".into())
-        } else {
-            Err(
-                "still in use, although already detached from the directory; the server ends \
-                 with its last user"
-                    .into(),
-            )
+        let result = self.mount.unmount();
+        if result.is_ok() || !self.mount.is_connected() {
+            // Also if somebody else was faster: then only the end of the session is due.
+            return Ok(());
         }
+        if self.mount.is_visible() {
+            return result;
+        }
+        Err(if self.mount.is_covered() {
+            "another file system is mounted on top; unmount that first".into()
+        } else {
+            "still in use, although already detached from the directory; the server ends with \
+             its last user"
+                .into()
+        })
     }
 
-    fn wait_released(&self) -> Option<io::Result<()>> {
+    /// Whether the session ends within [`RELEASE_TIMEOUT`].
+    fn wait_for_end(&self) -> bool {
         let deadline = Instant::now() + RELEASE_TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left) {
-                Ok(Event::Released(result)) => return Some(result),
+                Ok(Event::SessionEnded) => return true,
                 Ok(Event::StopRequested) => {}
-                Err(_) => return None,
+                Err(_) => return false,
             }
         }
     }
 
     /// Give up right after mounting, when nobody has learned about the mount yet.
     fn abandon(self) {
-        let ours = |m: MountEntry| self.mount.matches_live(&m);
-        if mounts::topmost(&self.dir).is_ok_and(|top| top.is_some_and(ours)) {
-            let _ = mounts::detach(&self.dir);
-        }
+        let _ = self.mount.detach();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::ImageBuilder;
     use crate::fs::THREADS;
     use crate::testing::{AbortOnDrop, fuse_available};
     use fuser::{INodeNo, ReplyEntry, Request};
@@ -555,11 +562,44 @@ mod tests {
     }
 
     /// Every lookup ends the worker thread that handles it.
-    struct Fragile;
+    struct Fragile(#[allow(dead_code)] SessionEnd);
     impl fuser::Filesystem for Fragile {
         fn lookup(&self, _: &Request, _: INodeNo, _: &OsStr, _: ReplyEntry) {
             std::panic::resume_unwind(Box::new("deliberate"));
         }
+    }
+
+    fn disk_server(path: &Path, state: StateDir) -> Server {
+        let image = Image::from_storage(ImageBuilder::new().build_storage()).unwrap();
+        let me = Process::current().unwrap();
+        let (tx, events) = mpsc::channel();
+        let fs = DiskFs::new(Arc::new(image), false, 0, 0).with_companion(SessionEnd(tx));
+        Server::mount(fs, path, state, me, events).unwrap()
+    }
+
+    fn fragile_server(path: &Path, state: StateDir) -> Server {
+        let me = Process::current().unwrap();
+        let (tx, events) = mpsc::channel();
+        Server::mount(Fragile(SessionEnd(tx)), path, state, me, events).unwrap()
+    }
+
+    /// Run `server` while `lookup`, which must fail, is repeated until no worker is left.
+    /// Bounded: if the server does not end, its connection is aborted.
+    fn run_while_workers_die(
+        server: Server,
+        guard: &AbortOnDrop,
+        lookup: impl Fn() + Send + 'static,
+    ) -> Result<ExitCode> {
+        let user = std::thread::spawn(move || (0..2 * THREADS).for_each(|_| lookup()));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(server.run(|_| {})));
+        let result = rx.recv_timeout(Duration::from_secs(20));
+        // Time for anything that would still act behind the server's back.
+        std::thread::sleep(SOON);
+        // What the end of the process does for a real server; until then it is connected.
+        guard.abort();
+        user.join().unwrap();
+        result.expect("the server hangs")
     }
 
     #[test]
@@ -570,28 +610,62 @@ mod tests {
         let (_d, state) = state();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
-        let me = Process::current().unwrap();
-        let server = Server::mount(Fragile, &path, state, me, mpsc::channel()).unwrap();
+        let server = fragile_server(&path, state);
         let guard = AbortOnDrop::new(&path);
+        let file = path.join("x");
+        let result = run_while_workers_die(server, &guard, move || {
+            assert!(std::fs::metadata(&file).is_err());
+        });
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("no thread is left"), "{e}");
+        assert_eq!(mounts::topmost(&path).unwrap(), None);
+    }
 
-        // Without a server that ends, one of these would wait forever.
-        let user = {
-            let path = path.join("x");
-            std::thread::spawn(move || {
-                for _ in 0..2 * THREADS {
-                    assert!(std::fs::metadata(&path).is_err());
-                }
-            })
-        };
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || tx.send(server.run(|_| {})));
-        let result = rx.recv_timeout(Duration::from_secs(20));
-        let mounted = mounts::topmost(&path).unwrap();
-        drop(guard);
-        let e = result.expect("the server hangs").unwrap_err();
-        assert!(e.to_string().contains("ended with an error"), "{e}");
-        assert_eq!(mounted, None);
-        user.join().unwrap();
+    #[test]
+    fn a_request_after_the_end_of_the_mount_is_not_refused() {
+        if !fuse_available() {
+            return;
+        }
+        let (_d, state) = state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let server = disk_server(&path, state);
+        let _guard = AbortOnDrop::new(&path);
+        assert!(server.mount.is_connected());
+        server.unmount().unwrap();
+        assert!(server.wait_for_end());
+        assert!(!server.mount.is_connected());
+        server.unmount().unwrap();
+    }
+
+    #[test]
+    fn a_broken_server_leaves_a_newer_mount_alone() {
+        if !fuse_available() {
+            return;
+        }
+        struct Empty;
+        impl fuser::Filesystem for Empty {}
+        let (_d, state) = state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let server = fragile_server(&path, state);
+        let old = AbortOnDrop::new(&path);
+        // Keeps the old file system in use after it is detached.
+        let root = File::open(&path).unwrap();
+        server.mount.detach().unwrap();
+        let session = fuser::Session::new(Empty, &path, &mount_config()).unwrap();
+        let session = session.spawn().unwrap();
+        let new = AbortOnDrop::new(&path);
+        let entry = mounts::topmost(&path).unwrap();
+
+        let result = run_while_workers_die(server, &old, move || {
+            let flags = rustix::fs::AtFlags::empty();
+            assert!(rustix::fs::statat(&root, "x", flags).is_err());
+        });
+        assert!(result.is_err());
+        assert_eq!(mounts::topmost(&path).unwrap(), entry);
+        drop(new);
+        drop(session);
     }
 
     #[test]

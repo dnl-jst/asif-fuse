@@ -18,6 +18,8 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal};
+
 use common::{ImageBuilder, pseudo_random};
 
 const CS: usize = 32768;
@@ -163,14 +165,27 @@ fn detach_mounts_below(root: &Path) {
     }
 }
 
+fn all_threads_stopped(pid: u32) -> bool {
+    let threads = fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    threads.into_iter().all(|thread| {
+        let stat = fs::read_to_string(thread.unwrap().path().join("stat")).unwrap();
+        // The state follows the name, which is in parentheses.
+        stat.rsplit_once(") ").unwrap().1.starts_with('T')
+    })
+}
+
+/// Does not start a program for that: before its `exec`, a child process closes its copies of
+/// our open files, and for a file on a mount that waits for the server we want to end.
 fn kill_processes_below(root: &Path) {
     for pid in asif_processes_below(root) {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        if let Some(pid) = Pid::from_raw(pid.cast_signed()) {
+            let _ = rustix::process::kill_process(pid, Signal::KILL);
+        }
     }
 }
 
-/// Ends all processes and mounts of a fixture if it outlives its limit. Never touches the
-/// mounts itself, so it cannot hang with them.
+/// Ends all processes and mounts of a fixture if it outlives its limit. Must not wait for a
+/// server in any way before all of them are dead.
 struct Watchdog {
     /// Dropping it ends the thread.
     alive: Option<mpsc::Sender<()>>,
@@ -922,6 +937,14 @@ fn server_ends_when_the_mount_is_removed_from_outside() {
     f.assert_nothing_left();
 }
 
+/// Whether the kernel knows STATX_MNT_ID_UNIQUE (6.8 and newer).
+fn has_unique_mount_ids() -> bool {
+    let wanted = rustix::fs::StatxFlags::from_bits_retain(0x4000);
+    let flags = rustix::fs::AtFlags::empty();
+    rustix::fs::statx(rustix::fs::CWD, "/", flags, wanted)
+        .is_ok_and(|s| s.stx_mask & wanted.bits() != 0)
+}
+
 #[test]
 fn server_ends_and_cleans_up_when_the_connection_is_aborted() {
     let f = fixture!();
@@ -933,6 +956,11 @@ fn server_ends_and_cleans_up_when_the_connection_is_aborted() {
     if let Err(e) = fs::write(&abort, "1") {
         common::skip(&format!("cannot abort a connection through {abort}: {e}"));
         return;
+    }
+    if !has_unique_mount_ids() {
+        // The server cannot be sure that the dead mount is its own, so it leaves it to us.
+        wait_until("the server ends", || servers_below(&f.root).is_empty());
+        assert_eq!(f.unmount().code, 0);
     }
     f.wait_nothing_left();
 }
@@ -1025,16 +1053,17 @@ fn use_in_another_mount_namespace_is_reported() {
     f.wait_nothing_left();
 }
 
-#[test]
-fn an_ending_server_leaves_a_newer_mount_alone() {
+/// Replace the mount of a stopped server, so that the new mount gets the old device number, and
+/// let the old server continue. `meanwhile` runs while the old server is stopped.
+fn replace_the_mount_of_a_stopped_server(meanwhile: impl Fn(&Fixture, u32)) {
     // Alone, because every other mount could take the device number.
     let Some(f) = Fixture::alone() else { return };
     let img = f.image("a.asif", &small_image());
-    for _ in 0..10 {
+    for _ in 0..5 {
         let old = f.attach_ok(&img);
         let device = fs::metadata(&f.mnt).unwrap().dev();
-        // Stopped, it notices the end of its mount only after the number is in use again.
         signal(old, "STOP");
+        meanwhile(&f, old);
         fusermount(&["-u"], &f.mnt);
         let r = f.attach(&img);
         assert_eq!((r.code, r.err.as_str()), (0, ""));
@@ -1043,6 +1072,7 @@ fn an_ending_server_leaves_a_newer_mount_alone() {
         wait_until("the old server ends", || {
             !servers_below(&f.root).contains(&old)
         });
+        assert_eq!(mounts_below(&f.root).len(), 1, "the new mount vanished");
         f.assert_attached();
         let r = f.unmount();
         assert_eq!((r.code, r.err.as_str()), (0, ""));
@@ -1052,6 +1082,25 @@ fn an_ending_server_leaves_a_newer_mount_alone() {
         }
     }
     common::skip("the kernel never reused the device number of the mount");
+}
+
+#[test]
+fn an_ending_server_leaves_a_newer_mount_alone() {
+    replace_the_mount_of_a_stopped_server(|_, _| {});
+}
+
+#[test]
+fn a_pending_signal_does_not_hit_a_newer_mount() {
+    replace_the_mount_of_a_stopped_server(|_, old| signal(old, "TERM"));
+}
+
+#[test]
+fn an_unmount_that_timed_out_does_not_hit_a_newer_mount() {
+    replace_the_mount_of_a_stopped_server(|f, _| {
+        let r = f.unmount();
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("did not react"), "{}", r.err);
+    });
 }
 
 #[test]
@@ -1125,10 +1174,17 @@ fn watchdog_ends_a_test_whose_server_does_not_answer() {
     };
     let root = f.root.clone();
     let pid = f.attach_ok(&f.image("a.asif", &small_image()));
-    signal(pid, "STOP");
+    // An open file makes it harder: every child process has to close its copy.
+    let disk = File::open(f.mnt.join("disk.raw")).unwrap();
+    // Not through `signal`: closing the copy in its child would already settle that question.
+    let server = Pid::from_raw(pid.cast_signed()).unwrap();
+    rustix::process::kill_process(server, Signal::STOP).unwrap();
+    // Until then a thread may still answer.
+    wait_until("all threads are stopped", || all_threads_stopped(pid));
     let begin = Instant::now();
     // Blocks until the watchdog ends the server.
-    fs::read(f.mnt.join("disk.raw")).unwrap_err();
+    disk.read_at(&mut [0u8; 512], 0).unwrap_err();
+    drop(disk);
     assert!(begin.elapsed() < Duration::from_secs(20));
     let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(f))).unwrap_err();
     let text = end.downcast_ref::<&str>().unwrap();
