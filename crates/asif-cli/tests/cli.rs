@@ -91,6 +91,17 @@ fn tmp() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+/// Wait until nobody has locked `file`. Tests that start programs at the same time copy our open
+/// files for a moment, and with them their locks.
+fn wait_until_free(file: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let file = fs::File::open(file).unwrap();
+    while file.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "still locked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()
@@ -608,6 +619,7 @@ fn images_open_for_writing_are_refused() {
     }
     assert!(!dst.exists());
     drop(writer);
+    wait_until_free(&src);
     assert_eq!(to_raw(&src, &dst, &[]).code, 0);
 }
 
@@ -716,7 +728,7 @@ fn to_raw_interrupted_by_a_signal_removes_the_temporary_file() {
             assert!(Instant::now() < deadline, "no temporary file appeared");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(names(&out)[0].starts_with(".asif-to-raw-"));
+        assert!(names(&out)[0].starts_with(".asif-new-"));
         let sent = Command::new("kill")
             .arg(format!("-{signal}"))
             .arg(child.id().to_string())
@@ -752,4 +764,796 @@ fn to_raw_says_that_the_file_exists_when_only_the_directory_sync_fails() {
     assert!(r.err.contains("syncing the directory"), "{}", r.err);
     assert!(fs::read(&target).unwrap() == small_raw());
     assert_eq!(names(&out), ["t.raw"]);
+}
+
+// ---------------------------------------------------------------- create
+
+/// Said after every new image, until somebody has tried one on a Mac.
+const NOT_VERIFIED: &str = "not been verified on macOS yet";
+const MIB: usize = 1 << 20;
+
+fn create(image: &Path, options: &[&str]) -> Run {
+    let mut args: Vec<&OsStr> = vec![OsStr::new("create")];
+    args.extend(options.iter().map(OsStr::new));
+    args.push(image.as_os_str());
+    asif(args)
+}
+
+fn from_raw(source: &Path, image: &Path, extra: &[&str]) -> Run {
+    let mut args: Vec<&OsStr> = vec!["from-raw".as_ref(), source.as_ref(), image.as_ref()];
+    args.extend(extra.iter().map(OsStr::new));
+    asif(args)
+}
+
+fn assert_sound(image: &Path) {
+    let r = asif([OsStr::new("check"), image.as_os_str()]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(!r.out.contains("Unreferenced"), "{}", r.out);
+}
+
+fn allocated(path: &Path) -> u64 {
+    fs::metadata(path).unwrap().blocks() * 512
+}
+
+fn be64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+#[test]
+fn create_makes_an_empty_image_and_says_what_is_next() {
+    let d = tmp();
+    let img = d.path().join("new.asif");
+    let r = create(&img, &["--size", "10m"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.out, "");
+    assert_eq!(r.err.lines().count(), 2, "{}", r.err);
+    assert!(r.err.contains(NOT_VERIFIED), "{}", r.err);
+    let next = r.err.lines().last().unwrap();
+    for part in ["asif attach --experimental-write", "new.asif", "partition"] {
+        assert!(next.contains(part), "{next}");
+    }
+    assert_eq!(
+        names(d.path()),
+        ["new.asif"],
+        "no temporary file may remain"
+    );
+    assert_sound(&img);
+    assert_eq!(fs::metadata(&img).unwrap().len(), 4 * MIB as u64);
+
+    let raw = d.path().join("new.raw");
+    assert_eq!(to_raw(&img, &raw, &[]).code, 0);
+    assert_eq!(fs::read(&raw).unwrap(), vec![0; 10 * MIB]);
+}
+
+#[test]
+fn create_accepts_sizes_in_powers_of_1024() {
+    let d = tmp();
+    let sizes = [
+        ("512", 512),
+        ("1048576", 1 << 20),
+        ("1k", 1 << 10),
+        ("3K", 3 << 10),
+        ("5m", 5 << 20),
+        ("5M", 5 << 20),
+        ("500g", 500 << 30),
+        ("2G", 2 << 30),
+        ("16t", 16 << 40),
+        ("4095T", 4095 << 40),
+        ("4503599626321920", (4 << 50) - (1u64 << 20)),
+    ];
+    for (n, (text, bytes)) in sizes.into_iter().enumerate() {
+        let img = d.path().join(format!("{n}.asif"));
+        let r = create(&img, &["--size", text]);
+        assert_eq!(r.code, 0, "{text}: {}", r.err);
+        assert_eq!(be64(&fs::read(&img).unwrap(), 0x30) * 512, bytes, "{text}");
+        assert_sound(&img);
+        assert!(allocated(&img) < 100_000, "{text}");
+    }
+}
+
+#[test]
+fn create_refuses_impossible_sizes_and_creates_nothing() {
+    let d = tmp();
+    let img = d.path().join("new.asif");
+    for (text, reason) in [
+        ("0", "must not be 0"),
+        ("0g", "must not be 0"),
+        ("511", "multiple of 512"),
+        ("1025", "multiple of 512"),
+        ("4096t", "at most 4503599626321920 bytes"),
+        ("4503599626321921", "at most 4503599626321920 bytes"),
+        ("4503599626322432", "at most 4503599626321920 bytes"),
+        ("18014398509481985k", "at most 4503599626321920 bytes"),
+        ("99999999999999999999999", "at most 4503599626321920 bytes"),
+        ("", "a number"),
+        ("g", "a number"),
+        ("1.5g", "a number"),
+        ("+5m", "a number"),
+        ("-5m", "a number"),
+        ("5 m", "a number"),
+        ("5mm", "a number"),
+        ("5mb", "a number"),
+        ("5p", "a number"),
+        ("0x100000", "a number"),
+        ("5\u{b5}", "a number"),
+    ] {
+        let r = create(&img, &[&format!("--size={text}")]);
+        assert_eq!(r.code, 2, "{text}: {}", r.err);
+        assert!(r.err.starts_with("asif: "), "{text}: {}", r.err);
+        assert!(r.err.contains(reason), "{text}: {}", r.err);
+        assert_eq!(names(d.path()), Vec::<String>::new(), "{text}");
+    }
+    let r = create(&img, &[]);
+    assert_eq!(r.code, 2);
+    assert!(r.err.contains("--size"), "{}", r.err);
+}
+
+/// The two identifiers of an image: from the header and from the metadata.
+fn identifiers(image: &[u8]) -> [String; 2] {
+    let header: String = image[0x20..0x30]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let text = std::str::from_utf8(&image[2 * MIB + 0x200..][..351]).unwrap();
+    let stable = text.split("<string>").nth(1).unwrap();
+    [header, stable[..36].replace('-', "")]
+}
+
+#[test]
+fn every_new_image_gets_its_own_random_identifiers() {
+    let d = tmp();
+    let mut all = std::collections::BTreeSet::new();
+    for n in 0..8 {
+        let img = d.path().join(format!("{n}.asif"));
+        assert_eq!(create(&img, &["--size", "1m"]).code, 0);
+        for id in identifiers(&fs::read(&img).unwrap()) {
+            // Version 4 and the usual variant, as in Apple's images.
+            assert_eq!(&id[12..13], "4", "{id}");
+            assert!("89ab".contains(&id[16..17]), "{id}");
+            assert!(all.insert(id));
+        }
+    }
+    assert_eq!(all.len(), 16);
+}
+
+#[test]
+fn create_replaces_an_existing_file_only_with_force() {
+    let d = tmp();
+    let img = write_image(d.path(), "a.asif", b"precious");
+    let r = create(&img, &["--size", "1m"]);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("a.asif: already exists"), "{}", r.err);
+    assert!(r.err.contains("--force"), "{}", r.err);
+    assert_eq!(fs::read(&img).unwrap(), b"precious");
+    let r = create(&img, &["--size", "1m", "--force"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_sound(&img);
+    assert_eq!(names(d.path()), ["a.asif"]);
+}
+
+#[test]
+fn no_command_replaces_an_image_that_is_in_use() {
+    let d = tmp();
+    let raw = write_image(d.path(), "a.raw", &pseudo_random(1, 4096));
+    let other = write_image(d.path(), "other.asif", &small_image());
+    let img = d.path().join("busy.asif");
+    assert_eq!(create(&img, &["--size", "1m"]).code, 0);
+    let link = d.path().join("link.asif");
+    symlink(&img, &link).unwrap();
+    let before = fs::read(&img).unwrap();
+    for writable in [true, false] {
+        let user = if writable {
+            asif::Image::open_writable(&img).unwrap()
+        } else {
+            asif::Image::open(&img).unwrap()
+        };
+        for target in [&img, &link] {
+            for r in [
+                create(target, &["--size", "2m", "--force"]),
+                from_raw(&raw, target, &["--force"]),
+                to_raw(&other, target, &["--force"]),
+            ] {
+                // Reading `other` does not collide with anything.
+                assert_eq!(r.code, 1, "{}", r.err);
+                assert!(r.err.contains("locked by another process"), "{}", r.err);
+            }
+        }
+        drop(user);
+        wait_until_free(&img);
+        assert!(fs::read(&img).unwrap() == before);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+    let all = ["a.raw", "busy.asif", "link.asif", "other.asif"];
+    assert_eq!(names(d.path()), all);
+    assert_eq!(create(&img, &["--size", "2m", "--force"]).code, 0);
+}
+
+#[test]
+fn new_images_only_replace_regular_files() {
+    let d = tmp();
+    let raw = write_image(d.path(), "a.raw", &[1; 512]);
+    let sub = d.path().join("adir");
+    fs::create_dir(&sub).unwrap();
+    for target in [Path::new("/dev/null"), &sub] {
+        for r in [
+            create(target, &["--size", "1m", "--force"]),
+            from_raw(&raw, target, &["--force"]),
+        ] {
+            assert_eq!(r.code, 1);
+            assert!(r.err.contains("not a regular file"), "{}", r.err);
+        }
+    }
+    let missing = d.path().join("no-such-dir/a.asif");
+    let r = create(&missing, &["--size", "1m"]);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("no-such-dir"), "{}", r.err);
+    assert_eq!(names(d.path()), ["a.raw", "adir"]);
+}
+
+#[test]
+fn permissions_of_new_images_follow_the_umask() {
+    let d = tmp();
+    let raw = write_image(d.path(), "a.raw", &[1; 512]);
+    for (umask, mode) in [("022", 0o644), ("077", 0o600)] {
+        let created = d.path().join(format!("c-{umask}.asif"));
+        let converted = d.path().join(format!("f-{umask}.asif"));
+        let size = Path::new("--size=1m");
+        let r = asif_umask(umask, &[Path::new("create"), size, &created]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let r = asif_umask(umask, &[Path::new("from-raw"), &raw, &converted]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        for file in [created, converted] {
+            let got = fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(got, mode, "umask {umask}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- create --apfs
+
+/// False after reporting a skip if `program` is not installed.
+fn installed(program: &str) -> bool {
+    let dirs = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+    let found = dirs.iter().any(|d| Path::new(d).join(program).exists());
+    if !found {
+        common::skip(&format!("{program} is not installed"));
+    }
+    found
+}
+
+/// Run a program that distributions may hide from normal users.
+fn tool(program: &str, args: &[&OsStr]) -> Run {
+    let o = Command::new(program)
+        .args(args)
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    run_of(o)
+}
+
+/// Partition table and file system of `image` as other programs see them. Returns the partition.
+fn judge_apfs(dir: &Path, image: &Path) -> Vec<u8> {
+    let raw = dir.join("judge.raw");
+    assert_eq!(to_raw(image, &raw, &["--force"]).code, 0);
+    if installed("sfdisk") {
+        let r = tool("sfdisk", &["--verify".as_ref(), raw.as_ref()]);
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("No errors detected"), "{}{}", r.out, r.err);
+        assert_eq!(r.err, "");
+        let r = tool("sfdisk", &["--dump".as_ref(), raw.as_ref()]);
+        let part = r.out.lines().find(|l| l.contains("start=")).unwrap();
+        assert!(part.contains("start=          40,"), "{part}");
+        assert!(
+            part.contains("type=7C3457EF-0000-11AA-AA11-00306543ECAC"),
+            "{part}"
+        );
+    }
+    let raw = fs::read(&raw).unwrap();
+    let end = (raw.len() / 512 - 33) / 8 * 8 * 512;
+    let content = raw[40 * 512..end].to_vec();
+    if installed("apfsck") {
+        let part = write_image(dir, "part.raw", &content);
+        for options in [&[][..], &["-c"], &["-w"], &["-u"]] {
+            let mut args: Vec<&OsStr> = options.iter().map(OsStr::new).collect();
+            args.push(part.as_ref());
+            let r = tool("apfsck", &args);
+            assert_eq!((r.code, r.out, r.err), (0, String::new(), String::new()));
+        }
+        fs::remove_file(part).unwrap();
+    }
+    fs::remove_file(dir.join("judge.raw")).unwrap();
+    content
+}
+
+fn contains(data: &[u8], text: &[u8]) -> bool {
+    data.windows(text.len()).any(|w| w == text)
+}
+
+#[test]
+fn create_with_apfs_makes_a_sound_volume() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    // The smallest one, one that ends inside a chunk and inside an APFS block, a usual one.
+    let long = "x".repeat(255);
+    let cases = [
+        ("561664", "Tiny"),
+        ("5000704", "na\u{ef}ve caf\u{e9}"),
+        ("64m", "-L $HOME `id` \"x\""),
+        ("3m", long.as_str()),
+    ];
+    for (size, name) in cases {
+        let img = d.path().join("new.asif");
+        let r = create(&img, &["--size", size, &format!("--apfs={name}")]);
+        assert_eq!(r.code, 0, "{size}: {}", r.err);
+        assert_eq!(r.out, "");
+        assert_eq!(r.err.lines().count(), 1, "{}", r.err);
+        assert!(r.err.contains(NOT_VERIFIED), "{}", r.err);
+        assert_eq!(names(d.path()), ["new.asif"]);
+        assert_sound(&img);
+        let content = judge_apfs(d.path(), &img);
+        assert_eq!(&content[32..36], b"NXSB");
+        // The label ends with a zero byte.
+        let label = [name.as_bytes(), b"\0"].concat();
+        assert!(contains(&content, &label), "{name}");
+        fs::remove_file(&img).unwrap();
+    }
+}
+
+#[test]
+fn create_with_apfs_works_for_large_sizes() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    let img = d.path().join("new.asif");
+    let r = create(&img, &["--size", "2t", "--apfs", "Large"]);
+    if r.err.contains("File too large") {
+        common::skip("the file system of the temporary directory limits files to less than 2 TiB");
+        return;
+    }
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_sound(&img);
+    assert!(allocated(&img) < 100 << 20, "{}", allocated(&img));
+    let image = asif::Image::open(&img).unwrap();
+    let mut superblock = [0; 48];
+    image.read_at(&mut superblock, 40 * 512).unwrap();
+    assert_eq!(&superblock[32..36], b"NXSB");
+    let blocks = u64::from_le_bytes(superblock[40..].try_into().unwrap());
+    let sectors = image.size() / 512;
+    assert_eq!(blocks, (sectors - 33) / 8 - 5);
+}
+
+#[test]
+fn volume_names_are_checked_before_anything_is_created() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tmp();
+    let img = d.path().join("new.asif");
+    let long = "x".repeat(256);
+    // 128 characters, but 256 bytes.
+    let wide = "\u{e9}".repeat(128);
+    let cases: [(&[u8], &str); 4] = [
+        (b"", "must not be empty"),
+        (long.as_bytes(), "at most 255 bytes"),
+        (wide.as_bytes(), "at most 255 bytes"),
+        (b"\xff\xfe", "invalid UTF-8"),
+    ];
+    for (name, reason) in cases {
+        let option = [b"--apfs=", name].concat();
+        let r = asif([
+            OsStr::new("create"),
+            "--size=1m".as_ref(),
+            OsStr::from_bytes(&option),
+            img.as_ref(),
+        ]);
+        assert_eq!(r.code, 2, "{}", r.err);
+        assert!(r.err.contains(reason), "{reason}: {}", r.err);
+        assert_eq!(names(d.path()), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn sizes_without_room_for_apfs_are_refused_before_anything_is_created() {
+    let d = tmp();
+    let img = write_image(d.path(), "old.asif", b"old");
+    for size in ["512", "10k", "561152"] {
+        let r = create(&img, &["--size", size, "--apfs", "A", "--force"]);
+        assert_eq!(r.code, 1, "{size}: {}", r.err);
+        assert!(r.err.contains("at least 561664 bytes"), "{}", r.err);
+        assert_eq!(fs::read(&img).unwrap(), b"old");
+        assert_eq!(names(d.path()), ["old.asif"]);
+    }
+}
+
+/// Run a script as root of a user namespace, where programs can be replaced and small file
+/// systems mounted. `None` after reporting a skip if that is not possible.
+fn in_namespace(dir: &Path, script: &str) -> Option<(String, String)> {
+    let run = |script: &str| {
+        let o = Command::new("timeout")
+            .args(["-k", "5", "60", "unshare", "--user", "--map-root-user"])
+            .args(["--mount", "sh", "-c", script])
+            .env("asif", env!("CARGO_BIN_EXE_asif"))
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        run_of(o)
+    };
+    let probe =
+        run("mkdir probe && mount -t tmpfs none probe; r=$?; umount probe; rmdir probe; exit $r");
+    if probe.code != 0 {
+        common::skip(&format!(
+            "no user namespace with mounts: {}",
+            probe.err.trim()
+        ));
+        return None;
+    }
+    let r = run(script);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    Some((r.out, r.err))
+}
+
+#[test]
+fn a_missing_mkfs_apfs_names_its_package_and_is_only_needed_for_apfs() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    // Not a regular file any more, so it does not count as a program.
+    let script = r#"
+        mount --bind /dev/null "$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v mkfs.apfs)"
+        "$asif" create --size 1m --apfs A a.asif; echo "code $?"; ls -A
+        # Found out before anything else, even before the target.
+        "$asif" create --size 1m --apfs A probe/a.asif; echo "code $?"
+        "$asif" create --size 1m b.asif; echo "code $?"; ls -A
+    "#;
+    let Some((out, err)) = in_namespace(d.path(), script) else {
+        return;
+    };
+    assert_eq!(out, "code 1\ncode 1\ncode 0\nb.asif\n", "{err}");
+    let want = "asif: `mkfs.apfs` is not installed; it is part of apfsprogs";
+    assert_eq!(err.lines().take(2).collect::<Vec<_>>(), [want, want]);
+}
+
+#[test]
+fn a_failing_or_interrupted_mkfs_apfs_leaves_nothing() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    fs::create_dir(d.path().join("out")).unwrap();
+    let script = r#"
+        replace() {
+            printf '%s\n' '#!/bin/sh' "$1" > fake
+            chmod 755 fake
+            mount --bind fake "$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v mkfs.apfs)"
+        }
+        replace 'echo "args: $1 $2"; ls -l "$3" >&2; echo deliberate >&2; exit 3'
+        "$asif" create --size 1m --apfs 'My Name' out/a.asif; echo "code $?"; ls -A out
+        replace 'kill -TERM $PPID; sleep 0.2'
+        "$asif" create --size 1m --apfs A out/a.asif; echo "code $?"; ls -A out
+        # Ctrl-C ends both, which is not a failure of the program.
+        replace 'kill -INT $PPID; exit 1'
+        "$asif" create --size 1m --apfs A out/a.asif; echo "code $?"; ls -A out
+    "#;
+    let Some((out, err)) = in_namespace(d.path(), script) else {
+        return;
+    };
+    assert_eq!(out, "code 1\ncode 143\ncode 130\n", "{err}");
+    assert!(err.contains("`mkfs.apfs` failed (exit status: 3)"), "{err}");
+    assert!(err.contains("deliberate"), "{err}");
+    assert!(err.contains("args: -L My Name"), "{err}");
+    // The size of the partition: blocks 40 to 2015.
+    assert!(err.contains(&(1968 * 512).to_string()), "{err}");
+    assert_eq!(err.matches("interrupted, not written").count(), 2, "{err}");
+    assert_eq!(err.matches("`mkfs.apfs` failed").count(), 1, "{err}");
+}
+
+#[test]
+fn nothing_about_this_computer_gets_into_an_image() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    let img = d.path().join("secret-name.asif");
+    let r = create(&img, &["--size", "2m", "--apfs", "Volume"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let bytes = fs::read(&img).unwrap();
+    assert!(contains(&bytes, b"Volume"));
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let id = tool("id", &["-un".as_ref()]).out;
+    let dir = d.path().to_str().unwrap();
+    for word in ["secret-name", dir, host.trim(), id.trim()] {
+        // Too short words are there by chance.
+        if word.len() >= 5 {
+            assert!(!contains(&bytes, word.as_bytes()), "{word}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- from-raw
+
+fn random(seed: &mut u64, below: usize) -> usize {
+    *seed += 1;
+    let b = pseudo_random(*seed, 8);
+    (u64::from_le_bytes(b.try_into().unwrap()) % below as u64) as usize
+}
+
+#[test]
+fn from_raw_and_to_raw_give_the_source_again() {
+    use std::os::unix::fs::FileExt;
+    let d = tmp();
+    let [raw, img, again] = ["a.raw", "a.asif", "b.raw"].map(|n| d.path().join(n));
+    let mut seed = 77;
+    for round in 0..40 {
+        // Often at the end of a chunk or close to it.
+        let sectors = match round % 4 {
+            0 => 2048 * (1 + random(&mut seed, 5)),
+            1 => 2048 * random(&mut seed, 5) + 1,
+            2 => 2048 * (1 + random(&mut seed, 5)) - 1,
+            _ => 1 + random(&mut seed, 5 * 2048),
+        };
+        let size = sectors * 512;
+        let file = fs::File::create(&raw).unwrap();
+        file.set_len(size as u64).unwrap();
+        for _ in 0..random(&mut seed, 8) {
+            let at = random(&mut seed, size);
+            let len = 1 + random(&mut seed, [600, 5000, 2_000_000][round % 3]);
+            let len = len.min(size - at);
+            // Zeros that are stored, or data.
+            let data = match random(&mut seed, 3) {
+                0 => vec![0; len],
+                _ => pseudo_random(seed, len),
+            };
+            file.write_all_at(&data, at as u64).unwrap();
+        }
+        let r = from_raw(&raw, &img, &["--force"]);
+        assert_eq!(r.code, 0, "round {round}: {}", r.err);
+        assert_eq!(r.out, "");
+        assert_eq!(r.err.lines().count(), 1, "{}", r.err);
+        assert!(r.err.contains(NOT_VERIFIED), "{}", r.err);
+        assert_sound(&img);
+        assert_eq!(to_raw(&img, &again, &["--force"]).code, 0);
+        let (want, got) = (fs::read(&raw).unwrap(), fs::read(&again).unwrap());
+        assert!(want == got, "round {round}, {sectors} sectors");
+        // Chunks without data are not allocated.
+        let image = asif::Image::open(&img).unwrap();
+        for (n, chunk) in want.chunks(MIB).enumerate() {
+            let state = image.chunk_state(n as u64).unwrap();
+            let empty = chunk.iter().all(|&b| b == 0);
+            let unused = state == asif::ChunkState::Uninitialized;
+            assert_eq!(empty, unused, "round {round}, chunk {n}: {state:?}");
+        }
+    }
+    assert_eq!(names(d.path()), ["a.asif", "a.raw", "b.raw"]);
+}
+
+/// Compare the logical content of two images, however large they are.
+fn assert_same_content(a: &Path, b: &Path) {
+    let [a, b] = [a, b].map(|p| asif::Image::open(p).unwrap());
+    assert_eq!(a.size(), b.size());
+    let (mut x, mut y) = (vec![0; MIB], vec![0; MIB]);
+    let mut compared = 0;
+    for n in 0..a.size().div_ceil(MIB as u64) {
+        use asif::ChunkState::{Uninitialized, Unmapped};
+        let states = [&a, &b].map(|i| i.chunk_state(n).unwrap());
+        if states.iter().all(|s| matches!(s, Uninitialized | Unmapped)) {
+            continue;
+        }
+        compared += 1;
+        let at = n * MIB as u64;
+        let len = a.read_at(&mut x, at).unwrap();
+        assert_eq!(b.read_at(&mut y, at).unwrap(), len);
+        assert!(x[..len] == y[..len], "chunk {n}");
+    }
+    assert!(compared > 10, "{compared}");
+}
+
+#[test]
+fn from_raw_of_apples_conversion_equals_klein() {
+    let (Some(img), Some(gz)) = (sample("klein.asif"), sample("klein.raw.gz")) else {
+        return;
+    };
+    let d = tmp();
+    let (raw, ours) = (d.path().join("klein.raw"), d.path().join("klein.asif"));
+    let mut source = flate2::read::GzDecoder::new(fs::File::open(gz).unwrap());
+    std::io::copy(&mut source, &mut fs::File::create(&raw).unwrap()).unwrap();
+    let r = from_raw(&raw, &ours, &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_sound(&ours);
+    assert_same_content(&ours, &img);
+    // Not a byte more than Apple needs for the same content, apart from the header and tables.
+    let [ours, apple] = [&ours, &img].map(|p| fs::metadata(p).unwrap().len());
+    assert!(ours <= apple + 4 * MIB as u64, "{ours} {apple}");
+}
+
+#[test]
+fn a_huge_sparse_image_survives_the_way_to_raw_and_back() {
+    let Some(img) = sample("gross.asif") else {
+        return;
+    };
+    let d = tmp();
+    let (raw, ours) = (d.path().join("gross.raw"), d.path().join("gross.asif"));
+    let r = to_raw(&img, &raw, &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let begin = Instant::now();
+    let r = from_raw(&raw, &ours, &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    // Reading 500 GB would take much longer.
+    assert!(begin.elapsed() < Duration::from_secs(30));
+    assert_sound(&ours);
+    assert_same_content(&ours, &img);
+    assert!(allocated(&ours) < 60 << 20);
+}
+
+#[test]
+fn from_raw_refuses_unsuitable_sources() {
+    let d = tmp();
+    let img = d.path().join("a.asif");
+    let empty = write_image(d.path(), "empty.raw", b"");
+    let odd = write_image(d.path(), "odd.raw", &[1; 1000]);
+    let huge = write_image(d.path(), "huge.raw", b"");
+    let missing = d.path().join("missing.raw");
+    let pipe = d.path().join("pipe");
+    assert!(tool("mkfifo", &[pipe.as_ref()]).code == 0);
+    let mut cases: Vec<(&Path, &str)> = vec![
+        (&empty, "must not be 0"),
+        (&odd, "multiple of 512"),
+        (&missing, "No such file"),
+        (d.path(), "neither a regular file nor a block device"),
+        (
+            Path::new("/dev/zero"),
+            "neither a regular file nor a block device",
+        ),
+        // Must not wait for somebody who writes.
+        (&pipe, "neither a regular file nor a block device"),
+    ];
+    let file = fs::OpenOptions::new().write(true).open(&huge).unwrap();
+    if file.set_len(1 << 52).is_ok() {
+        cases.push((&huge, "at most 4503599626321920 bytes"));
+    } else {
+        common::skip("the temporary directory does not allow files of 4 PiB");
+    }
+    for (source, reason) in cases {
+        let r = from_raw(source, &img, &[]);
+        assert_eq!(r.code, 1, "{source:?}: {}", r.err);
+        assert!(r.err.contains(reason), "{source:?}: {}", r.err);
+        assert!(r.err.contains(source.to_str().unwrap()), "{}", r.err);
+    }
+    let all = ["empty.raw", "huge.raw", "odd.raw", "pipe"];
+    assert_eq!(names(d.path()), all);
+}
+
+#[test]
+fn from_raw_never_replaces_its_source_or_an_existing_file() {
+    let d = tmp();
+    let content = pseudo_random(1, 5120);
+    let raw = write_image(d.path(), "a.raw", &content);
+    let (sym, hard) = (d.path().join("sym"), d.path().join("hard"));
+    symlink(&raw, &sym).unwrap();
+    fs::hard_link(&raw, &hard).unwrap();
+    for target in [&raw, &sym, &hard] {
+        for source in [&raw, &sym] {
+            let r = from_raw(source, target, &["--force"]);
+            assert_eq!(r.code, 1);
+            assert!(r.err.contains("same file as the source"), "{}", r.err);
+        }
+    }
+    let old = write_image(d.path(), "old", b"precious");
+    let r = from_raw(&raw, &old, &[]);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("--force"), "{}", r.err);
+    assert_eq!(fs::read(&old).unwrap(), b"precious");
+    assert!(fs::read(&raw).unwrap() == content);
+    assert_eq!(names(d.path()), ["a.raw", "hard", "old", "sym"]);
+}
+
+/// Start `from-raw` with a source that takes a while and send `signal` in the middle.
+fn interrupt_from_raw(shell: &str, signal: &str) -> (Option<i32>, String, Vec<String>) {
+    let d = tmp();
+    // Stored zeros are the slowest: each of them is looked at.
+    let raw = write_image(d.path(), "a.raw", &vec![0; 192 * MIB]);
+    let out = d.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let child = Command::new("sh")
+        .args(["-c", shell, env!("CARGO_BIN_EXE_asif")])
+        .arg("from-raw")
+        .arg(&raw)
+        .arg(out.join("t.asif"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while names(&out).is_empty() {
+        assert!(Instant::now() < deadline, "no temporary file appeared");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(names(&out)[0].starts_with(".asif-"), "{:?}", names(&out));
+    let pid = child.id().to_string();
+    let mut kill = Command::new("kill");
+    let sent = kill.args([&format!("-{signal}"), &pid]).status();
+    assert!(sent.unwrap().success());
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    (o.status.code(), err, names(&out))
+}
+
+#[test]
+fn from_raw_interrupted_by_a_signal_leaves_nothing() {
+    let ignored = fs::read_to_string("/proc/self/status").unwrap();
+    let ignored = ignored.lines().find(|l| l.starts_with("SigIgn")).unwrap();
+    let hup_ignored = !"02468ace".contains(ignored.chars().last().unwrap());
+    for (signal, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+        if signal == "HUP" && hup_ignored {
+            common::skip("the tests run with SIGHUP ignored");
+            continue;
+        }
+        let (status, err, left) = interrupt_from_raw("exec \"$0\" \"$@\"", signal);
+        assert_eq!(status, Some(code), "{signal}: {err}");
+        assert!(err.contains("t.asif: interrupted"), "{signal}: {err}");
+        assert_eq!(left, Vec::<String>::new(), "{signal}");
+    }
+}
+
+/// As under `nohup`.
+#[test]
+fn a_hangup_that_is_ignored_stays_ignored() {
+    let (status, err, left) = interrupt_from_raw("trap '' HUP; exec \"$0\" \"$@\"", "HUP");
+    assert_eq!(status, Some(0), "{err}");
+    assert_eq!(left, ["t.asif"]);
+}
+
+#[test]
+fn a_full_disk_is_reported_and_leaves_no_half_image() {
+    let d = tmp();
+    write_image(d.path(), "a.raw", &pseudo_random(1, 3 * MIB));
+    fs::create_dir(d.path().join("small")).unwrap();
+    let script = r#"
+        mount -t tmpfs -o size=2m none small
+        "$asif" from-raw a.raw small/a.asif; echo "code $?"; ls -A small
+        "$asif" create --size 1m small/b.asif; echo "code $?"; ls -A small
+    "#;
+    let Some((out, err)) = in_namespace(d.path(), script) else {
+        return;
+    };
+    assert_eq!(out, "code 1\ncode 0\nb.asif\n", "{err}");
+    let first = err.lines().next().unwrap();
+    assert!(first.contains("small/a.asif: cannot write"), "{err}");
+    assert!(first.contains("No space left on device"), "{err}");
+}
+
+#[test]
+fn new_images_work_for_non_ascii_and_spaced_paths() {
+    let d = tmp();
+    let dir = d.path().join("na\u{ef}ve caf\u{e9}");
+    fs::create_dir(&dir).unwrap();
+    let raw = write_image(&dir, "my disk.raw", &pseudo_random(1, 1024));
+    let (a, b) = (dir.join("a \u{fc}.asif"), dir.join("b \u{fc}.asif"));
+    assert_eq!(from_raw(&raw, &a, &[]).code, 0);
+    assert_sound(&a);
+    if installed("mkfs.apfs") {
+        let r = create(&b, &["--size", "1m", "--apfs", "A"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        judge_apfs(&dir, &b);
+    }
+    // Relative to the current directory, which the external program does not have.
+    let o = Command::new(env!("CARGO_BIN_EXE_asif"))
+        .current_dir(&dir)
+        .args(["create", "--size", "1m", "c.asif"])
+        .output()
+        .unwrap();
+    assert_eq!(run_of(o).code, 0);
+    if installed("mkfs.apfs") {
+        let o = Command::new(env!("CARGO_BIN_EXE_asif"))
+            .current_dir(&dir)
+            .args(["create", "--size", "1m", "--apfs", "A", "d.asif"])
+            .output()
+            .unwrap();
+        let r = run_of(o);
+        assert_eq!(r.code, 0, "{}", r.err);
+        judge_apfs(&dir, &dir.join("d.asif"));
+    }
 }

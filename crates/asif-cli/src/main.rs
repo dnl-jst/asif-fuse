@@ -3,11 +3,14 @@
 
 mod attach;
 mod check;
+mod create;
+mod from_raw;
 mod fs;
 mod gpt;
 mod info;
 mod mount;
 mod mounts;
+mod output;
 mod serve;
 mod state;
 mod system;
@@ -59,6 +62,31 @@ enum Command {
         /// The raw file to create
         target: PathBuf,
         /// Replace the target if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a new image, empty or with an APFS volume
+    Create {
+        /// Size in bytes; k, m, g or t behind the number stand for powers of 1024
+        #[arg(long = "size", value_name = "SIZE", value_parser = create::parse_size)]
+        sectors: u64,
+        /// Partition the image and create an APFS volume called NAME (needs mkfs.apfs from
+        /// apfsprogs)
+        #[arg(long = "apfs", value_name = "NAME", value_parser = create::parse_volume_name)]
+        volume: Option<String>,
+        /// Replace the image if it already exists
+        #[arg(long)]
+        force: bool,
+        /// The ASIF image to create
+        image: PathBuf,
+    },
+    /// Convert a raw disk image or a block device to a new image; zeros take no room in it
+    FromRaw {
+        /// The raw file or block device to read
+        source: PathBuf,
+        /// The ASIF image to create
+        image: PathBuf,
+        /// Replace the image if it already exists
         #[arg(long)]
         force: bool,
     },
@@ -144,6 +172,17 @@ fn main() -> ExitCode {
             target,
             force,
         } => to_raw::run(source, target, *force),
+        Command::Create {
+            sectors,
+            volume,
+            force,
+            image,
+        } => create::run(*sectors, volume.as_deref(), image, *force),
+        Command::FromRaw {
+            source,
+            image,
+            force,
+        } => from_raw::run(source, image, *force),
         Command::Attach {
             writable,
             foreground,

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod create;
 mod entry;
 mod error;
 mod geometry;
@@ -11,6 +12,7 @@ mod storage;
 mod write;
 
 pub use check::Report;
+pub use create::{CreateOptions, create};
 pub use entry::{ChunkState, sector_state};
 pub use error::Error;
 pub use geometry::{Geometry, Slot};

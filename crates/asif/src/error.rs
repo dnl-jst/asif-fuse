@@ -11,6 +11,8 @@ pub enum Error {
     Unsupported(String),
     /// The image is internally inconsistent.
     Corrupt(String),
+    /// A new image cannot be created as requested.
+    InvalidOptions(String),
     /// A write was attempted on a read-only image.
     ReadOnly,
     /// The image is locked by another process.
@@ -28,6 +30,7 @@ impl fmt::Display for Error {
             Error::NotAsif => f.write_str("not an ASIF image"),
             Error::Unsupported(m) => write!(f, "unsupported ASIF image: {m}"),
             Error::Corrupt(m) => write!(f, "corrupt ASIF image: {m}"),
+            Error::InvalidOptions(m) => write!(f, "cannot create an ASIF image: {m}"),
             Error::ReadOnly => f.write_str("image is read-only"),
             Error::Locked => f.write_str("image is locked by another process"),
             Error::OutOfRange => f.write_str("access out of range"),
@@ -66,6 +69,10 @@ mod tests {
         assert_eq!(
             Error::Unsupported("y".into()).to_string(),
             "unsupported ASIF image: y"
+        );
+        assert_eq!(
+            Error::InvalidOptions("z".into()).to_string(),
+            "cannot create an ASIF image: z"
         );
         assert_eq!(Error::ReadOnly.to_string(), "image is read-only");
         assert_eq!(

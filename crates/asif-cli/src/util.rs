@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Display};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -46,6 +47,35 @@ pub fn emit(text: impl AsRef<[u8]>) -> Result<()> {
             io::ErrorKind::BrokenPipe => Failure::BrokenPipe,
             _ => Failure::Message(format!("cannot write to standard output: {e}")),
         })
+}
+
+/// The parts of `data` that consist of blocks with anything but zeros, as large as possible. The
+/// last block may be shorter.
+pub fn nonzero_runs(data: &[u8], block: usize) -> impl Iterator<Item = Range<usize>> {
+    let is_zero = |range: &Range<usize>| data[range.clone()].iter().all(|&b| b == 0);
+    let mut blocks = (0..data.len())
+        .step_by(block)
+        .map(move |start| start..data.len().min(start + block));
+    std::iter::from_fn(move || {
+        let first = blocks.find(|b| !is_zero(b))?;
+        let last = blocks.by_ref().take_while(|b| !is_zero(b)).last();
+        Some(first.start..last.map_or(first.end, |b| b.end))
+    })
+}
+
+/// A random UUID (version 4) from the kernel, in the usual order of the digits.
+pub fn random_uuid() -> Result<[u8; 16]> {
+    use rustix::rand::{GetRandomFlags, getrandom};
+    let mut id = [0; 16];
+    // So few bytes are always delivered at once, if at all.
+    let n = getrandom(&mut id, GetRandomFlags::empty())
+        .map_err(|e| Failure::Message(format!("cannot get random numbers: {e}")))?;
+    if n != id.len() {
+        return Err(Failure::Message("got too few random numbers".into()));
+    }
+    id[6] = id[6] & 0x0F | 0x40;
+    id[8] = id[8] & 0x3F | 0x80;
+    Ok(id)
 }
 
 /// Report `message` on standard error as `asif: <message>`; a closed stderr is ignored
@@ -117,6 +147,31 @@ mod tests {
             begin.elapsed() < Duration::from_secs(5),
             "waited for the limit"
         );
+    }
+
+    #[test]
+    fn runs_cover_everything_but_zero_blocks() {
+        let runs = |data: &[u8]| {
+            let runs = nonzero_runs(data, 4).map(|r| (r.start, r.end));
+            runs.collect::<Vec<_>>()
+        };
+        assert_eq!(runs(&[]), []);
+        assert_eq!(runs(&[0; 10]), []);
+        assert_eq!(runs(&[1; 10]), [(0, 10)]);
+        // A single byte counts for its block, also in a shorter last one.
+        let data = [
+            0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        assert_eq!(runs(&data), [(0, 8), (12, 16), (20, 22)]);
+    }
+
+    #[test]
+    fn random_identifiers_have_version_4() {
+        let ids: Vec<_> = (0..100).map(|_| random_uuid().unwrap()).collect();
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!((id[6] >> 4, id[8] >> 6), (4, 2), "{id:?}");
+            assert!(!ids[..n].contains(id));
+        }
     }
 
     #[test]

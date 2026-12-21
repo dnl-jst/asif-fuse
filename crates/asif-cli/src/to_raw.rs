@@ -1,19 +1,16 @@
 //! `asif to-raw`: convert an image to a sparse raw file.
 
-use std::fs::{self, File, Permissions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use asif::{ChunkState, Error, Image, Storage};
-use signal_hook::consts::{SIGINT, SIGTERM};
-use tempfile::{Builder, NamedTempFile};
 
 use crate::attach::open_failure;
-use crate::util::{Failure, print_error};
+use crate::output::NewFile;
+use crate::util::{Failure, nonzero_runs};
 
 /// Failure of [`write_raw`], told apart so the message can name the right file.
 #[derive(Debug)]
@@ -56,133 +53,24 @@ pub fn write_raw<S: Storage>(
                 "short read in chunk {chunk}"
             ))));
         }
-        write_nonzero_runs(out, data, start, block_size as usize).map_err(RawError::Write)?;
+        for run in nonzero_runs(data, block_size as usize) {
+            let at = start + run.start as u64;
+            out.write_all_at(&data[run], at).map_err(RawError::Write)?;
+        }
     }
     out.set_len(size).map_err(RawError::Write)
-}
-
-/// Write `data` (located at `start` in the output) except for blocks that are entirely zero;
-/// neighbouring non-zero blocks are written with one call.
-fn write_nonzero_runs(out: &File, data: &[u8], start: u64, block: usize) -> io::Result<()> {
-    let mut run_start = None;
-    let mut pos = 0;
-    for b in data.chunks(block) {
-        let zero = b.iter().all(|&x| x == 0);
-        match (zero, run_start) {
-            (false, None) => run_start = Some(pos),
-            (true, Some(s)) => {
-                out.write_all_at(&data[s..pos], start + s as u64)?;
-                run_start = None;
-            }
-            _ => {}
-        }
-        pos += b.len();
-    }
-    if let Some(s) = run_start {
-        out.write_all_at(&data[s..], start + s as u64)?;
-    }
-    Ok(())
-}
-
-/// Move the finished temporary file to `target`. Without `force` an existing target is never
-/// replaced, even one that appeared after the caller last looked.
-pub fn commit(tmp: NamedTempFile, target: &Path, force: bool) -> io::Result<()> {
-    let result = if force {
-        tmp.persist(target)
-    } else {
-        tmp.persist_noclobber(target)
-    };
-    // On failure the error owns the temporary file and removes it when dropped.
-    result.map(drop).map_err(|e| e.error)
 }
 
 pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failure> {
     let file = File::open(source).map_err(|e| Failure::at(source, e))?;
     let source_meta = file.metadata().map_err(|e| Failure::at(source, e))?;
     let image = Image::from_file(file).map_err(|e| open_failure(source, e))?;
-    check_target(target, &source_meta, force)?;
-
-    // Registered before the temporary file exists, so a signal can never leave it behind.
-    let signal = Arc::new(AtomicUsize::new(0));
-    for s in [SIGINT, SIGTERM] {
-        signal_hook::flag::register_usize(s, Arc::clone(&signal), s as usize)
-            .map_err(|e| Failure::Message(format!("cannot install a signal handler: {e}")))?;
-    }
-
-    let dir = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    // Created with 0o666 minus the umask, so the result needs no permission fix-up.
-    let tmp = Builder::new()
-        .prefix(".asif-to-raw-")
-        .permissions(Permissions::from_mode(0o666))
-        .tempfile_in(dir)
-        .map_err(|e| Failure::at(dir, format!("cannot create a temporary file: {e}")))?;
-
-    match write_raw(&image, tmp.as_file(), || received(&signal).is_some()) {
-        Ok(()) => {}
-        Err(RawError::Read(e)) => return Err(Failure::at(source, e)),
-        Err(RawError::Write(e)) => return Err(Failure::at(target, format!("cannot write: {e}"))),
-        Err(RawError::Interrupted) => return Ok(interrupted(tmp, target, &signal)),
-    }
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| Failure::at(target, format!("cannot sync: {e}")))?;
-    if received(&signal).is_some() {
-        return Ok(interrupted(tmp, target, &signal));
-    }
-    commit(tmp, target, force).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => already_exists(target),
-        _ => Failure::at(target, format!("cannot move the result into place: {e}")),
-    })?;
-    // Make the new directory entry durable as well.
-    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
-        Failure::at(
-            target,
-            format!("was written completely, but syncing the directory failed: {e}"),
-        )
-    })?;
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Number of the termination signal that arrived, if any.
-fn received(signal: &AtomicUsize) -> Option<usize> {
-    Some(signal.load(Ordering::Relaxed)).filter(|&s| s != 0)
-}
-
-/// Remove the unfinished file and end like a shell reports a signal: 128 plus its number.
-fn interrupted(tmp: NamedTempFile, target: &Path, signal: &AtomicUsize) -> ExitCode {
-    drop(tmp);
-    print_error(&format!("{}: interrupted, not written", target.display()));
-    let number = received(signal).unwrap_or_default();
-    ExitCode::from(u8::try_from(128 + number).unwrap_or(1))
-}
-
-fn already_exists(target: &Path) -> Failure {
-    Failure::at(target, "already exists (use --force to replace it)")
-}
-
-/// Refuse targets that must not be written; the final move re-checks atomically.
-fn check_target(target: &Path, source: &fs::Metadata, force: bool) -> Result<(), Failure> {
-    // Follows symlinks: a link to the source or to a device counts as that file.
-    match fs::metadata(target) {
-        Ok(m) => {
-            if m.dev() == source.dev() && m.ino() == source.ino() {
-                return Err(Failure::at(target, "is the same file as the source"));
-            }
-            if !m.is_file() {
-                return Err(Failure::at(target, "exists and is not a regular file"));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Failure::at(target, e)),
-    }
-    match fs::symlink_metadata(target) {
-        Ok(_) if !force => Err(already_exists(target)),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Failure::at(target, e)),
+    let new = NewFile::new(target, Some(&source_meta), force)?;
+    match write_raw(&image, new.file(), || new.is_interrupted()) {
+        Ok(()) => new.finish(),
+        Err(RawError::Read(e)) => Err(Failure::at(source, e)),
+        Err(RawError::Write(e)) => Err(Failure::at(target, format!("cannot write: {e}"))),
+        Err(RawError::Interrupted) => Ok(new.interrupted()),
     }
 }
 
@@ -193,6 +81,7 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const CS: usize = 32768;
 
@@ -267,45 +156,5 @@ mod tests {
         let e = write_raw(&image, &out, || asked.fetch_add(1, Ordering::Relaxed) == 4);
         assert!(matches!(e, Err(RawError::Interrupted)), "{e:?}");
         assert_eq!(out.metadata().unwrap().len(), CS as u64);
-    }
-
-    fn tmp_in(dir: &Path) -> NamedTempFile {
-        let mut t = NamedTempFile::new_in(dir).unwrap();
-        io::Write::write_all(&mut t, b"new").unwrap();
-        t
-    }
-
-    #[test]
-    fn commit_without_force_never_replaces_an_existing_target() {
-        let d = tempfile::tempdir().unwrap();
-        let target = d.path().join("t");
-        std::fs::write(&target, b"old").unwrap();
-        let e = commit(tmp_in(d.path()), &target, false).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&target).unwrap(), b"old");
-        assert_eq!(
-            std::fs::read_dir(d.path()).unwrap().count(),
-            1,
-            "temp file removed"
-        );
-    }
-
-    #[test]
-    fn commit_without_force_creates_a_missing_target() {
-        let d = tempfile::tempdir().unwrap();
-        let target = d.path().join("t");
-        commit(tmp_in(d.path()), &target, false).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn commit_with_force_replaces_the_target() {
-        let d = tempfile::tempdir().unwrap();
-        let target = d.path().join("t");
-        std::fs::write(&target, b"old").unwrap();
-        commit(tmp_in(d.path()), &target, true).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 }

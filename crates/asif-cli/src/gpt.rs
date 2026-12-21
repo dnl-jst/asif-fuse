@@ -1,5 +1,5 @@
 //! Finding the APFS file system in an image: GUID partition table (UEFI specification, chapter
-//! 5.3) or a bare APFS container. The content is untrusted.
+//! 5.3) or a bare APFS container. The content is untrusted. Also creates the table for new images.
 
 use asif::{Image, Storage};
 
@@ -19,6 +19,17 @@ const ENTRY_SIZE: usize = 128;
 const MAX_ENTRY_SIZE: usize = 4096;
 /// Largest accepted number of entries. 128 are usual.
 const MAX_ENTRIES: usize = 1024;
+
+/// What Apple writes, and therefore we do: 128 entries in 32 blocks for each copy.
+const NEW_ENTRIES: usize = 128;
+const NEW_BLOCK: usize = 512;
+const TABLE_BLOCKS: u64 = (NEW_ENTRIES * ENTRY_SIZE / NEW_BLOCK) as u64;
+/// Blocks per block of APFS. Apple aligns the partition to these on both sides.
+const APFS_BLOCK: u64 = 8;
+/// First block of the only partition of a new table.
+const NEW_FIRST_LBA: u64 = 40;
+/// Blocks at the end of a disk that the backup copy takes.
+const BACKUP_BLOCKS: u64 = TABLE_BLOCKS + 1;
 
 /// A used entry of the partition table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,11 +98,7 @@ fn list(parts: &[Partition]) -> String {
         return "\n  the partition table is empty".into();
     }
     let line = |p: &Partition| {
-        // Stored little endian: the first group of 4 bytes and the next two of 2 bytes.
-        let mut guid = p.type_guid;
-        guid[..4].reverse();
-        guid[4..6].reverse();
-        guid[6..8].reverse();
+        let guid = swap_guid(p.type_guid);
         let name = if p.type_guid == APFS_TYPE {
             " (APFS)"
         } else {
@@ -106,6 +113,15 @@ fn list(parts: &[Partition]) -> String {
         )
     };
     parts.iter().map(line).collect()
+}
+
+/// Convert between the usual order of the digits of a UUID and the stored one, where the first
+/// group of 4 bytes and the next two of 2 bytes are little endian.
+fn swap_guid(mut guid: [u8; 16]) -> [u8; 16] {
+    guid[..4].reverse();
+    guid[4..6].reverse();
+    guid[6..8].reverse();
+    guid
 }
 
 /// Whether an APFS container superblock is at the very beginning.
@@ -239,6 +255,88 @@ fn read_copy<S: Storage>(
         });
     }
     Ok(parts)
+}
+
+/// The partition that [`write_gpt`] creates on a disk with `blocks` blocks: as large as possible.
+/// `None` if the disk is too small.
+pub fn new_partition(blocks: u64) -> Option<Partition> {
+    let end = blocks.checked_sub(BACKUP_BLOCKS)? / APFS_BLOCK * APFS_BLOCK;
+    (end > NEW_FIRST_LBA).then(|| Partition {
+        number: 1,
+        type_guid: APFS_TYPE,
+        first_lba: NEW_FIRST_LBA,
+        last_lba: end - 1,
+    })
+}
+
+/// Size of the smallest disk on which [`new_partition`] has at least `len` bytes.
+pub const fn disk_size_for(len: u64) -> u64 {
+    let blocks = len.div_ceil(APFS_BLOCK * NEW_BLOCK as u64) * APFS_BLOCK;
+    (NEW_FIRST_LBA + blocks + BACKUP_BLOCKS) * NEW_BLOCK as u64
+}
+
+/// Write a protective MBR and both copies of a table with one APFS partition, as Apple does it.
+/// The UUIDs of the disk and the partition are in the usual order.
+pub fn write_gpt<S: Storage>(img: &Image<S>, disk: [u8; 16], part: [u8; 16]) -> Result<Partition> {
+    let block = img.header().block_size;
+    if usize::from(block) != NEW_BLOCK {
+        return Err(Failure::Message(format!(
+            "cannot create a partition table on a disk with blocks of {block} bytes"
+        )));
+    }
+    let blocks = img.size() / NEW_BLOCK as u64;
+    let partition = new_partition(blocks).ok_or_else(|| {
+        Failure::Message(format!(
+            "a disk of {} bytes is too small for a partition table",
+            img.size()
+        ))
+    })?;
+
+    let mut mbr = [0u8; NEW_BLOCK];
+    // The addresses of cylinder, head and sector are the largest possible ones.
+    mbr[446..458].copy_from_slice(&[0, 0xFE, 0xFF, 0xFF, 0xEE, 0xFE, 0xFF, 0xFF, 1, 0, 0, 0]);
+    let covered = u32::try_from(blocks - 1).unwrap_or(u32::MAX);
+    mbr[458..462].copy_from_slice(&covered.to_le_bytes());
+    mbr[510..].copy_from_slice(&[0x55, 0xAA]);
+
+    let mut table = vec![0u8; NEW_ENTRIES * ENTRY_SIZE];
+    table[..16].copy_from_slice(&partition.type_guid);
+    table[16..32].copy_from_slice(&swap_guid(part));
+    table[32..40].copy_from_slice(&partition.first_lba.to_le_bytes());
+    table[40..48].copy_from_slice(&partition.last_lba.to_le_bytes());
+
+    let last = blocks - 1;
+    let header = |own: u64, other: u64, table_lba: u64| {
+        let mut h = [0u8; NEW_BLOCK];
+        let mut put = |at: usize, field: &[u8]| h[at..at + field.len()].copy_from_slice(field);
+        put(0, SIGNATURE);
+        put(8, &0x10000u32.to_le_bytes()); // revision 1.0
+        put(12, &(HEADER_SIZE as u32).to_le_bytes());
+        put(24, &own.to_le_bytes());
+        put(32, &other.to_le_bytes());
+        put(40, &(2 + TABLE_BLOCKS).to_le_bytes()); // first usable block
+        put(48, &(last - BACKUP_BLOCKS).to_le_bytes()); // last usable block
+        put(56, &swap_guid(disk));
+        put(72, &table_lba.to_le_bytes());
+        put(80, &(NEW_ENTRIES as u32).to_le_bytes());
+        put(84, &(ENTRY_SIZE as u32).to_le_bytes());
+        put(88, &crc32fast::hash(&table).to_le_bytes());
+        // Computed while its own field is zero.
+        let crc = crc32fast::hash(&h[..HEADER_SIZE]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+    let backup_table = last - TABLE_BLOCKS;
+    let write = |data: &[u8], lba: u64| {
+        img.write_at(data, lba * NEW_BLOCK as u64)
+            .map_err(|e| Failure::Message(format!("cannot write the partition table: {e}")))
+    };
+    write(&table, backup_table)?;
+    write(&header(last, 1, backup_table), last)?;
+    write(&table, 2)?;
+    write(&header(1, last, 2), 1)?;
+    write(&mbr, 0)?;
+    Ok(partition)
 }
 
 fn read_exact<S: Storage>(
@@ -617,6 +715,169 @@ mod tests {
         );
         let e = fails(&all, Some(4));
         assert!(e.contains("no partition 4\n  partition 1: "), "{e}");
+    }
+
+    // ------------------------------------------------------------ writing
+
+    /// Identifiers in the usual order of digits.
+    const DISK: [u8; 16] = [
+        0xBC, 0x63, 0xAF, 0x5E, 0x3B, 0x8D, 0x45, 0xEF, 0x9F, 0x3E, 0x42, 0x14, 0x93, 0xAE, 0x7E,
+        0x23,
+    ];
+    const PART: [u8; 16] = [
+        0x9F, 0xD9, 0x21, 0x6A, 0xD3, 0x87, 0x41, 0x1A, 0x9D, 0x26, 0xC5, 0x64, 0xB2, 0x6E, 0x06,
+        0x85,
+    ];
+
+    fn new_image(sector_count: u64) -> Image<MemStorage> {
+        let options = asif::CreateOptions {
+            sector_count,
+            uuid: [1; 16],
+            stable_uuid: [2; 16],
+        };
+        asif::create(MemStorage::default(), &options).unwrap()
+    }
+
+    fn blocks<S: Storage>(img: &Image<S>, first: u64, count: usize) -> Vec<u8> {
+        let mut data = vec![0; count * BLOCK];
+        read_exact(img, &mut data, first * BLOCK as u64).unwrap();
+        data
+    }
+
+    /// With the same identifiers, everything around the partition is as Apple has written it.
+    fn compare_with_apple(name: &str) {
+        let Some(path) = sample(name) else { return };
+        let apple = Image::open(&path).unwrap();
+        let swap = |stored: &[u8]| swap_guid(stored.try_into().unwrap());
+        let (disk, part) = (
+            swap(&blocks(&apple, 1, 1)[56..72]),
+            swap(&blocks(&apple, 2, 1)[16..32]),
+        );
+        let count = apple.header().sector_count;
+        let ours = new_image(count);
+        let written = write_gpt(&ours, disk, part).unwrap();
+        assert_eq!(read_gpt(&apple).unwrap(), std::slice::from_ref(&written));
+        assert!(blocks(&ours, 0, 40) == blocks(&apple, 0, 40));
+        let end = written.last_lba + 1;
+        let rest = (count - end) as usize;
+        assert!(blocks(&ours, end, rest) == blocks(&apple, end, rest));
+    }
+
+    #[test]
+    fn a_new_table_is_identical_to_the_one_in_klein() {
+        compare_with_apple("klein.asif");
+    }
+
+    #[test]
+    fn a_new_table_is_identical_to_the_one_in_gross() {
+        compare_with_apple("gross.asif");
+    }
+
+    #[test]
+    fn a_new_table_can_be_read_from_both_copies() {
+        for count in [81, 82, 1097, 2048, 4096, 500_000, 500_001, 500_007] {
+            let img = new_image(count);
+            let written = write_gpt(&img, DISK, PART).unwrap();
+            assert_eq!((written.number, written.type_guid), (1, APFS_TYPE));
+            assert_eq!(written.first_lba, 40);
+            // Whole APFS blocks, and as many as fit before the backup copy.
+            let end = written.last_lba + 1;
+            assert_eq!(end % 8, 0, "{count}");
+            assert!(end + 33 <= count && end + 33 + 8 > count, "{count}: {end}");
+            let want = std::slice::from_ref(&written);
+            assert_eq!(read_gpt(&img).unwrap(), want, "{count}");
+            assert_eq!(locate(&img, None).unwrap(), Location::Partition(1));
+            img.write_at(&[0; 512], 512).unwrap();
+            assert_eq!(read_gpt(&img).unwrap(), want, "{count}: backup copy");
+        }
+    }
+
+    /// Not covered by the samples: all fields again, with values that do not come from them.
+    #[test]
+    fn the_fields_of_a_new_table() {
+        let img = new_image(4096);
+        write_gpt(&img, DISK, PART).unwrap();
+        let mbr = blocks(&img, 0, 1);
+        assert!(mbr[..446].iter().all(|&b| b == 0));
+        let entry = [0, 0xFE, 0xFF, 0xFF, 0xEE, 0xFE, 0xFF, 0xFF, 1, 0, 0, 0];
+        assert_eq!(mbr[446..458], entry);
+        assert_eq!(le32(&mbr, 458), 4095);
+        assert!(mbr[462..510].iter().all(|&b| b == 0));
+        assert_eq!(mbr[510..], [0x55, 0xAA]);
+        for (own, other, table) in [(1, 4095, 2), (4095, 1, 4063)] {
+            let h = blocks(&img, own, 1);
+            let fields = [24, 32, 40, 48, 72].map(|at| le64(&h, at));
+            assert_eq!(fields, [own, other, 34, 4062, table]);
+            assert_eq!(
+                [8, 12, 20, 80, 84].map(|at| le32(&h, at)),
+                [0x10000, 92, 0, 128, 128]
+            );
+            assert_eq!(h[56..64], [0x5E, 0xAF, 0x63, 0xBC, 0x8D, 0x3B, 0xEF, 0x45]);
+            assert_eq!(h[64..72], DISK[8..]);
+            let e = blocks(&img, table, 1);
+            assert_eq!(e[16..24], [0x6A, 0x21, 0xD9, 0x9F, 0x87, 0xD3, 0x1A, 0x41]);
+            assert_eq!(e[24..32], PART[8..]);
+            assert!(
+                e[48..].iter().all(|&b| b == 0),
+                "neither attributes nor a name"
+            );
+        }
+    }
+
+    #[test]
+    fn the_protective_mbr_of_a_huge_disk_covers_what_it_can() {
+        for (count, want) in [
+            (1 << 32, u32::MAX),
+            ((1 << 32) + 1, u32::MAX),
+            (1 << 40, u32::MAX),
+        ] {
+            let img = new_image(count);
+            let part = write_gpt(&img, DISK, PART).unwrap();
+            assert_eq!(le32(&blocks(&img, 0, 1), 458), want, "{count}");
+            assert_eq!(read_gpt(&img).unwrap(), [part]);
+        }
+    }
+
+    #[test]
+    fn disks_without_room_for_a_partition_are_refused() {
+        for count in [1, 34, 67, 80] {
+            let img = new_image(count);
+            let e = write_gpt(&img, DISK, PART).unwrap_err().to_string();
+            assert!(
+                e.contains("too small for a partition table"),
+                "{count}: {e}"
+            );
+            assert!(!img.is_dirty(), "{count}");
+        }
+        assert!(write_gpt(&new_image(81), DISK, PART).is_ok());
+    }
+
+    #[test]
+    fn the_size_of_a_disk_follows_from_that_of_its_partition() {
+        for (len, want) in [(1, 81), (4096, 81), (4097, 89), (1 << 19, 1097)] {
+            assert_eq!(disk_size_for(len), want * 512, "{len}");
+            let p = new_partition(want).unwrap();
+            assert!((p.last_lba - p.first_lba + 1) * 512 >= len);
+            let smaller = new_partition(want - 1);
+            assert!(smaller.is_none_or(|p| (p.last_lba - p.first_lba + 1) * 512 < len));
+        }
+        assert_eq!(new_partition(0), None);
+    }
+
+    #[test]
+    fn only_disks_with_512_byte_blocks_get_a_table() {
+        let b = ImageBuilder::with_geometry(1 << 20, 4096).dir_versions(1, 2);
+        let img = Image::from_storage_writable(b.build_storage()).unwrap();
+        let e = write_gpt(&img, DISK, PART).unwrap_err().to_string();
+        assert!(e.contains("blocks of 4096 bytes"), "{e}");
+    }
+
+    #[test]
+    fn failures_to_write_a_table_are_reported() {
+        let img = Image::from_storage(ImageBuilder::new().build_storage()).unwrap();
+        let e = write_gpt(&img, DISK, PART).unwrap_err().to_string();
+        assert!(e.contains("cannot write the partition table"), "{e}");
+        assert!(e.contains("read-only"), "{e}");
     }
 
     proptest! {

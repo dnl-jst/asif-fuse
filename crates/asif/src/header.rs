@@ -86,6 +86,24 @@ impl Header {
             metadata_chunk: be64(b, 0x48),
         })
     }
+
+    /// The reverse of [`parse`](Self::parse).
+    pub(crate) fn encode(&self) -> [u8; 512] {
+        let mut b = [0; 512];
+        let mut put = |at: usize, field: &[u8]| b[at..at + field.len()].copy_from_slice(field);
+        put(0, MAGIC);
+        put(0x04, &1u32.to_be_bytes());
+        put(0x08, &HEADER_SIZE.to_be_bytes());
+        put(0x10, &self.directory_offsets[0].to_be_bytes());
+        put(0x18, &self.directory_offsets[1].to_be_bytes());
+        put(0x20, &self.uuid);
+        put(0x30, &self.sector_count.to_be_bytes());
+        put(0x38, &self.max_sector_count.to_be_bytes());
+        put(0x40, &self.chunk_size.to_be_bytes());
+        put(0x44, &self.block_size.to_be_bytes());
+        put(0x48, &self.metadata_chunk.to_be_bytes());
+        b
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +139,7 @@ mod tests {
         assert_eq!(h.metadata_chunk, 0xFFFF_FFFF);
         assert_eq!(h.directory_offsets, [0x200, 0x41400]);
         assert_eq!(h.uuid, [0u8; 16]);
+        assert_eq!(h.encode(), KLEIN);
     }
 
     #[test]

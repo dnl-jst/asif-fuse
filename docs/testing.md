@@ -134,3 +134,22 @@ What that means on a Mac (expected from the documented behaviour of macOS, not t
 - Files with owner 99 seem to belong to whoever looks at them. That does not change by editing them on Linux.
 - New files from Linux carry the Linux user id, often 1000, and those that root creates carry 0. The first user of a Mac has 501, so such files belong to an unknown user there. With the usual permissions they can be read, but not changed, and a file with mode 0600 cannot be read.
 - Disk images are often mounted with "Ignore ownership on this volume". Then everything belongs to the user, whatever is stored.
+
+## New images
+
+The layout of new images is compared byte by byte with both sample images as part of `cargo test`: the header, the directory copy that Apple has not replaced since, the metadata and their table and bitmap, and the partition table. `cargo test` also runs `sfdisk --verify` on the partition table and `apfsck` on volumes of `mkfs.apfs`, if these programs are installed.
+
+**Pending**: the following tests in `tests/mount_root.rs` need root and have not been run yet. `sudo scripts/root-tests.sh root-tests.log` includes them.
+
+| Test | Checks | Result |
+|---|---|---|
+| `a_new_apfs_volume_can_be_used` | `asif create --size 300m --apfs`, mounted writable twice, files compared after each mount, `asif check`, `apfsck`, counts of free blocks | pending |
+| `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | pending |
+| `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target | pending |
+
+**Pending**: no Mac has opened a new image yet. Until then `asif create` and `asif from-raw` say so.
+
+The image that Apple's tools create is only known as far as the two samples show it, and both were used after their creation. What cannot be seen in them:
+
+- the first directory copy before its first use. It is version 2 now, and the other one version 1, so version 0 without entries is assumed;
+- the length of a file that was never used. Four complete chunks are assumed.

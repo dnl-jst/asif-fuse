@@ -24,7 +24,7 @@ use crate::fs::{DISK_INODE, DISK_NAME};
 use crate::gpt::{self, Location};
 use crate::mounts::MountEntry;
 use crate::state::{self, Process, Session, StateDir};
-use crate::system::{Held, Host, Output, System};
+use crate::system::{Held, Host, System, run};
 use crate::util::{Failure, Result, print_error};
 
 /// How long the kernel may take to show a partition or to release a loop device.
@@ -722,53 +722,11 @@ fn mount_table(sys: &impl System) -> Result<Vec<MountEntry>> {
         .map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))
 }
 
-/// Run a program with its arguments; anything but success is a failure with its messages.
-fn run<S: AsRef<OsStr>>(sys: &impl System, command: &[S], limit: Duration) -> Result<Output> {
-    let args: Vec<OsString> = command.iter().map(|a| a.as_ref().to_owned()).collect();
-    let name = args[0].to_string_lossy().into_owned();
-    let output = sys.run(&name, &args[1..], limit).map_err(|e| {
-        Failure::Message(match e.kind() {
-            ErrorKind::NotFound => {
-                format!(
-                    "`{name}` is not installed; it is part of {}",
-                    package(&name)
-                )
-            }
-            _ => format!("`{name}` failed: {e}"),
-        })
-    })?;
-    if output.success {
-        return Ok(output);
-    }
-    let text = [&output.stderr[..], &output.stdout[..]].map(|t| {
-        let text = String::from_utf8_lossy(t);
-        text.trim().to_owned()
-    });
-    let text: Vec<String> = text.into_iter().filter(|t| !t.is_empty()).collect();
-    let text = if text.is_empty() {
-        "no message".into()
-    } else {
-        text.join("\n")
-    };
-    let status = output.status;
-    Err(Failure::Message(format!(
-        "`{name}` failed ({status}): {text}"
-    )))
-}
-
-/// The package that usually contains the program `name`.
-fn package(name: &str) -> &str {
-    match name {
-        "modprobe" => "kmod",
-        "apfs-fuse" => "apfs-fuse",
-        _ => "util-linux",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mounts;
+    use crate::system::Output;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;

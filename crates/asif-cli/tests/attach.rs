@@ -2151,8 +2151,42 @@ fn e2fs(program: &str, args: &[&OsStr]) -> Option<Run> {
 fn an_ext4_file_system_lives_in_the_disk() {
     let f = fixture!();
     let (bytes, _) = large_image();
-    let img = f.image("a.asif", &bytes);
-    f.attach_writable(&img);
+    ext4_round_trip(&f, &f.image("a.asif", &bytes));
+}
+
+#[test]
+fn an_image_made_by_create_can_be_attached_and_used() {
+    let f = fixture!();
+    let img = f.root.join("new.asif");
+    // Ends inside a chunk.
+    let r = f.asif(&["create", "--size=20971008", img.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    f.attach_ok(&img);
+    assert_equal(&fs::read(f.disk()).unwrap(), &vec![0; 20_971_008]);
+    // Not even --force replaces it now, and the message says where it is.
+    let r = f.asif(&["create", "--size=1m", "--force", img.to_str().unwrap()]);
+    assert_eq!(r.code, 1);
+    let place = format!("is attached at {}", f.mnt.display());
+    assert!(r.err.contains(&place), "{}", r.err);
+    f.unmount_ok();
+    ext4_round_trip(&f, &img);
+
+    // What was written comes back as another new image with the same content.
+    let raw = f.root.join("raw");
+    let again = f.root.join("again.asif");
+    for args in [
+        ["to-raw".as_ref(), &*img, &*raw],
+        ["from-raw".as_ref(), &*raw, &*again],
+    ] {
+        assert_eq!(f.asif(&args).code, 0);
+    }
+    f.assert_content(&again, &fs::read(&raw).unwrap());
+}
+
+/// Create an ext4 file system with a file in the empty `img` and look at it after attaching the
+/// image again.
+fn ext4_round_trip(f: &Fixture, img: &Path) {
+    f.attach_writable(img);
     let files = f.root.join("files");
     fs::create_dir(&files).unwrap();
     let content = pseudo_random(4, 3_000_017);
@@ -2165,10 +2199,10 @@ fn an_ext4_file_system_lives_in_the_disk() {
     };
     assert_eq!(r.code, 0, "{}", r.err);
     f.unmount_ok();
-    let r = f.asif(&["check".as_ref(), img.as_path()]);
+    let r = f.asif(&["check".as_ref(), img]);
     assert_eq!(r.code, 0, "{}", r.out);
 
-    f.attach_ok(&img);
+    f.attach_ok(img);
     let fsck = ["-f", "-n"].map(OsStr::new);
     let r = e2fs("fsck.ext4", &[&fsck[..], &[disk.as_os_str()]].concat()).unwrap();
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);

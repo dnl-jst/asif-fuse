@@ -192,7 +192,7 @@ impl Fixture {
 
     fn unmount_ok(&self) -> String {
         let r = self.unmount();
-        assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+        assert_eq!((r.code, unexpected(&r.err)), (Some(0), vec![]));
         self.assert_nothing_left();
         r.out
     }
@@ -271,6 +271,21 @@ impl Fixture {
         c.args(["-k", "5", "100", "unshare", "--mount", "sh", "-c", text]);
         run(self.isolate(&mut c))
     }
+}
+
+/// The messages of `asif unmount` without the one that only says that the disk is slow.
+fn unexpected(messages: &str) -> Vec<&str> {
+    let slow = "still saving the last changes, which can take a while on a slow disk";
+    messages.lines().filter(|l| !l.contains(slow)).collect()
+}
+
+#[test]
+fn only_the_message_about_a_slow_disk_is_expected() {
+    let slow = "asif: a.asif: still saving the last changes, which can take a while on a slow disk";
+    let bad = "asif: a.asif: the last changes may be lost";
+    assert_eq!(unexpected(""), Vec::<&str>::new());
+    assert_eq!(unexpected(&format!("{slow}\n")), Vec::<&str>::new());
+    assert_eq!(unexpected(&format!("{slow}\n{bad}\n")), [bad]);
 }
 
 /// Sample image and its checksum list.
@@ -1572,4 +1587,126 @@ fn a_driver_that_falls_back_to_reading_is_refused() {
     );
     f.assert_nothing_left();
     f.verify_image(&original, &copy);
+}
+
+// ---------------------------------------------------------------- new images
+
+/// Create an image with an empty APFS volume. `None` after reporting a skip without mkfs.apfs.
+fn new_volume(dir: &Path, size: &str) -> Option<PathBuf> {
+    let dirs = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+    if !dirs.iter().any(|d| Path::new(d).join("mkfs.apfs").exists()) {
+        common::skip("mkfs.apfs is not installed");
+        return None;
+    }
+    let image = dir.join("new.asif");
+    let mut c = Command::new(ASIF);
+    c.args(["create", "--size", size, "--apfs", "New Volume"]);
+    let r = run(c.arg(&image));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    Some(image)
+}
+
+/// The check behind `verify_image` also works for volumes of mkfs.apfs.
+#[test]
+fn free_space_of_a_new_volume_is_consistent() {
+    for size in ["1m", "300m", "200g"] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(image) = new_volume(dir.path(), size) else {
+            return;
+        };
+        let found = free_space(&image).unwrap();
+        assert!(found.free_blocks > 100, "{size}: {found:?}");
+    }
+}
+
+fn use_new_volume(size: &str) {
+    let Some(f) = Fixture::for_writing() else {
+        return;
+    };
+    let Some(image) = new_volume(&f.root, size) else {
+        return;
+    };
+    let original = f.root.join("original.asif");
+    fs::copy(&image, &original).unwrap();
+    let log = KernelLog::start();
+    f.mount_writable(&[], &image);
+    let names = fs::read_dir(&f.mnt).unwrap();
+    assert_eq!(names.count(), 0, "a new volume is empty");
+    let written = write_many_files(&f.mnt, 0);
+    written.verify(&f.mnt);
+    assert_eq!(f.unmount_ok(), "");
+    f.verify_image(&original, &image);
+
+    // Once more, as the first mount is special for a volume that was never used.
+    f.mount_writable(&[], &image);
+    written.verify(&f.mnt);
+    let mut later = Written::default();
+    later.put(&f.mnt, "later/file.bin", pseudo_random(9, 3 * MIB + 17));
+    f.unmount_ok();
+    f.verify_image(&original, &image);
+
+    // The checksums of another program, over everything.
+    f.mount_ok(&[], &image);
+    written.verify(&f.mnt);
+    written.verify_names(&f.mnt, "new");
+    later.verify(&f.mnt);
+    later.verify_names(&f.mnt, "later");
+    let sum = |path: &Path| {
+        let r = run(Command::new("sha256sum").arg(path));
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        r.out[..64].to_owned()
+    };
+    let copy = f.root.join("20MB.bin");
+    fs::write(&copy, pseudo_random(1001, 20 * MIB)).unwrap();
+    assert_eq!(sum(&f.mnt.join("new/20MB.bin")), sum(&copy));
+    f.unmount_ok();
+    log.finish();
+}
+
+#[test]
+#[ignore = "needs root"]
+fn a_new_apfs_volume_can_be_used() {
+    use_new_volume("300m");
+}
+
+/// Uses more than one table of the image.
+#[test]
+#[ignore = "needs root"]
+fn a_large_new_apfs_volume_can_be_used() {
+    use_new_volume("200g");
+}
+
+#[test]
+#[ignore = "needs root"]
+fn block_devices_are_sources_but_never_targets() {
+    let f = Fixture::new();
+    let mut content = pseudo_random(1, 3 * MIB + 512);
+    content[MIB..2 * MIB].fill(0);
+    let source = f.root.join("source.raw");
+    fs::write(&source, &content).unwrap();
+    let mut c = Command::new("losetup");
+    let r = run(c.args(["--find", "--show", "--read-only"]).arg(&source));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let node = PathBuf::from(r.out.trim());
+
+    let (image, raw) = (f.root.join("a.asif"), f.root.join("a.raw"));
+    let r = run(&mut f.command(&[Path::new("from-raw"), &node, &image]));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    f.assert_no_problems(&image);
+    let r = run(&mut f.command(&[Path::new("to-raw"), &image, &raw]));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(fs::read(&raw).unwrap() == content);
+
+    for args in [
+        [Path::new("create"), Path::new("--size=1m")],
+        [Path::new("from-raw"), &raw],
+    ] {
+        let r = run(&mut f.command(&[args[0], Path::new("--force"), args[1], &node]));
+        assert_eq!(r.code, Some(1));
+        assert!(r.err.contains("not a regular file"), "{}", r.err);
+    }
+    assert!(fs::read(&source).unwrap() == content);
+    let r = run(Command::new("losetup").arg("-d").arg(&node));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    wait_until("the device is released", || f.loops().is_empty());
 }

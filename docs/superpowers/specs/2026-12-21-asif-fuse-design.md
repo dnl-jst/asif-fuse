@@ -67,6 +67,20 @@ Cargo workspace with two packages **[Proposal]**:
 
 `info` and `mount` were shown to the user; `check`, `to-raw`, `attach`, `unmount` are **[Proposal]**.
 
+### Creating images
+
+Like Apple's own, a new image has chunks of 1 MiB, sectors of 512 bytes and a maximum size of 2^43 sectors in its header. It
+consists of four chunks: header and directories, the table for the metadata, the metadata, and their bitmap. Only the sector
+count depends on the size. The metadata is the last logical chunk of the maximum size, so an image can have at most 4 PiB
+minus 1 MiB. Both UUIDs are random.
+
+`--apfs` writes a GPT with one partition from LBA 40 to the last multiple of 4 KiB before the backup table, as `diskutil` does.
+`mkfs.apfs` creates the volume in a temporary sparse file next to the image, so no root is needed. It accepts containers from
+512 KiB, hence images from 561664 bytes.
+
+New files are written under a temporary name and appear only when they are complete. `--force` replaces an existing file, but
+never one that is locked, such as an attached image.
+
 ### Flow of `mount`
 
 1. Start the FUSE file system with `disk.raw` in a private runtime folder.

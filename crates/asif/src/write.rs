@@ -123,7 +123,8 @@ impl TailBitmap {
     }
 }
 
-fn mark_allocated(slice: &mut [u8], sectors: Range<u64>) {
+/// Set the bitmap states of `sectors` to allocated; `slice` begins with sector 0.
+pub(crate) fn mark_allocated(slice: &mut [u8], sectors: Range<u64>) {
     for s in sectors {
         let (byte, shift) = ((s / 4) as usize, 2 * (s % 4));
         slice[byte] = slice[byte] & !(3 << shift) | 1 << shift;

@@ -1,8 +1,8 @@
-//! Everything outside this process that `asif mount` works with: external programs, the kernel's
+//! Everything outside this process that the commands work with: external programs, the kernel's
 //! view of devices and mounts, the server and the recorded state. [`crate::mount`] only uses the
 //! [`System`] trait, so its sequence of steps can be tested without root.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -295,6 +295,58 @@ fn collect(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
         let _ = tx.send(text);
     });
     rx
+}
+
+/// Run a program with its arguments; anything but success is a failure with its messages.
+pub fn run<S: AsRef<OsStr>>(sys: &impl System, command: &[S], limit: Duration) -> Result<Output> {
+    let args: Vec<OsString> = command.iter().map(|a| a.as_ref().to_owned()).collect();
+    let name = args[0].to_string_lossy().into_owned();
+    let output = sys.run(&name, &args[1..], limit).map_err(|e| {
+        Failure::Message(match e.kind() {
+            ErrorKind::NotFound => not_installed(&name),
+            _ => format!("`{name}` failed: {e}"),
+        })
+    })?;
+    if output.success {
+        return Ok(output);
+    }
+    let text = [&output.stderr[..], &output.stdout[..]].map(|t| {
+        let text = String::from_utf8_lossy(t);
+        text.trim().to_owned()
+    });
+    let text: Vec<String> = text.into_iter().filter(|t| !t.is_empty()).collect();
+    let text = if text.is_empty() {
+        "no message".into()
+    } else {
+        text.join("\n")
+    };
+    let status = output.status;
+    Err(Failure::Message(format!(
+        "`{name}` failed ({status}): {text}"
+    )))
+}
+
+/// Fail like [`run`] if the program `name` is not installed, before anything depends on it.
+pub fn require_program(sys: &impl System, name: &str) -> Result<()> {
+    if sys.has_program(name) {
+        return Ok(());
+    }
+    Err(Failure::Message(not_installed(name)))
+}
+
+fn not_installed(name: &str) -> String {
+    let package = package(name);
+    format!("`{name}` is not installed; it is part of {package}")
+}
+
+/// The package that usually contains the program `name`.
+fn package(name: &str) -> &str {
+    match name {
+        "modprobe" => "kmod",
+        "apfs-fuse" => "apfs-fuse",
+        "mkfs.apfs" => "apfsprogs",
+        _ => "util-linux",
+    }
 }
 
 #[cfg(test)]
