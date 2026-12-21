@@ -16,7 +16,7 @@ struct Table {
     entries: Vec<u64>,
 }
 
-/// Mutable image state. Task 7 (writing) mutates it under the same lock.
+/// Mutable image state, guarded by one lock (write support will mutate it under the same lock).
 struct State {
     /// Index (0 or 1) of the active directory copy.
     active: usize,
@@ -109,6 +109,11 @@ impl<S: Storage> Image<S> {
     }
 
     /// The decoded state of logical chunk `chunk`.
+    ///
+    /// Accepts every chunk number whose table exists in the directory address space, that is
+    /// `chunk < table_count * chunks_per_table`. This can exceed the logical size: chunks past
+    /// the end of the image (up to the maximum size) are addressable and report their stored
+    /// state. Larger numbers fail with [`Error::OutOfRange`].
     pub fn chunk_state(&self, chunk: u64) -> Result<ChunkState, Error> {
         let (slot, table) = self.locate(chunk)?;
         match table {

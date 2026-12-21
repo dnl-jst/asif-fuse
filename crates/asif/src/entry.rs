@@ -1,5 +1,7 @@
 //! Table entries, sector states and table validation.
 
+use std::fmt::Display;
+
 use crate::{Error, Geometry, Storage};
 
 /// Bits 0..55 of an entry: the physical chunk number.
@@ -63,7 +65,7 @@ pub fn sector_state(byte: u8, index_in_byte: u8) -> u8 {
 }
 
 /// Decode a directory or bitmap entry: `None` for 0, otherwise the physical chunk number.
-pub(crate) fn decode_ref(raw: u64, what: &str) -> Result<Option<u64>, Error> {
+pub(crate) fn decode_ref(raw: u64, what: impl Display) -> Result<Option<u64>, Error> {
     if raw & HIGH_MASK != 0 {
         return Err(Error::Corrupt(format!(
             "high bits set in {what} entry {raw:#018x}"
@@ -77,7 +79,7 @@ pub(crate) fn check_chunk_start(
     phys: u64,
     geom: &Geometry,
     file_len: u64,
-    what: &str,
+    what: impl Display,
 ) -> Result<(), Error> {
     match phys.checked_mul(geom.chunk_size) {
         Some(start) if start < file_len => Ok(()),
@@ -131,7 +133,8 @@ pub(crate) fn read_raw_table<S: Storage + ?Sized>(
     read_raw_u64s(storage, off, table_entry_count(geom)?, file_len, "table")
 }
 
-/// Validate every entry of a raw table (see the module rules in the design notes).
+/// Validate every entry of a raw table: entry encoding, references inside the file, and a
+/// bitmap chunk wherever a partial chunk needs one.
 pub(crate) fn validate_table(
     entries: &[u64],
     geom: &Geometry,
@@ -144,20 +147,21 @@ pub(crate) fn validate_table(
         let (data, bitmap) = group.split_at(n);
         let mut needs_bitmap = false;
         for (k, &raw) in data.iter().enumerate() {
-            let ctx = format!("table {table} group {g} entry {k}");
-            let state = ChunkState::decode(raw).map_err(|e| with_context(e, &ctx))?;
+            // `format_args!` is lazy: nothing is allocated unless an error is reported.
+            let ctx = format_args!("table {table} group {g} entry {k}");
+            let state = ChunkState::decode(raw).map_err(|e| with_context(e, ctx))?;
             match state {
-                ChunkState::Full(p) => check_chunk_start(p, geom, file_len, &ctx)?,
+                ChunkState::Full(p) => check_chunk_start(p, geom, file_len, ctx)?,
                 ChunkState::Partial(p) => {
                     needs_bitmap = true;
-                    check_chunk_start(p, geom, file_len, &ctx)?;
+                    check_chunk_start(p, geom, file_len, ctx)?;
                 }
                 ChunkState::Uninitialized | ChunkState::Unmapped => {}
             }
         }
-        let ctx = format!("table {table} group {g} bitmap");
-        match decode_ref(bitmap[0], &ctx)? {
-            Some(p) => check_chunk_start(p, geom, file_len, &ctx)?,
+        let ctx = format_args!("table {table} group {g} bitmap");
+        match decode_ref(bitmap[0], ctx)? {
+            Some(p) => check_chunk_start(p, geom, file_len, ctx)?,
             None if needs_bitmap => {
                 return Err(Error::Corrupt(format!(
                     "{ctx}: missing although a partial chunk needs it"
@@ -169,7 +173,7 @@ pub(crate) fn validate_table(
     Ok(())
 }
 
-fn with_context(e: Error, ctx: &str) -> Error {
+fn with_context(e: Error, ctx: impl Display) -> Error {
     match e {
         Error::Corrupt(m) => Error::Corrupt(format!("{ctx}: {m}")),
         other => other,

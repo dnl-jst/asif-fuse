@@ -145,8 +145,9 @@ pub struct ImageBuilder {
     dirs: [BTreeMap<usize, u64>; 2],
     /// table index -> (physical chunk, entries)
     tables: BTreeMap<usize, (u64, Vec<u64>)>,
-    /// (logical group index) -> bitmap chunk physical number
-    chunks: Vec<Vec<u8>>, // chunks[0] is the header chunk, grown on demand
+    /// Contents of all physical chunks by number; `chunks[0]` is the header chunk. New chunks
+    /// are appended on demand.
+    chunks: Vec<Vec<u8>>,
     truncate_to: Option<u64>,
     last_partial_len: Option<u64>,
 }

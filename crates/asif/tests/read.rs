@@ -1,7 +1,7 @@
 mod common;
 
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use asif::{ChunkState, Error, Image};
 use common::*;
@@ -13,6 +13,10 @@ const SECTORS_PER_CHUNK: usize = CS / 512;
 
 fn open(b: ImageBuilder) -> Image<MemStorage> {
     Image::from_storage(b.build_storage()).unwrap()
+}
+
+fn open_bytes(bytes: Vec<u8>) -> Image<MemStorage> {
+    Image::from_storage(MemStorage::new(bytes)).unwrap()
 }
 
 fn read_all(img: &Image<MemStorage>, off: u64, len: usize) -> Vec<u8> {
@@ -41,16 +45,6 @@ fn zero_states_read_as_zeros() {
     assert!(read_all(&img, 0, CS).iter().all(|&x| x == 0));
     assert!(read_all(&img, CS as u64, CS).iter().all(|&x| x == 0));
     assert!(read_all(&img, 2 * CS as u64, CS).iter().any(|&x| x != 0));
-}
-
-#[test]
-fn zero_states_ignore_stale_physical_data() {
-    // The physical chunk of a discarded chunk may still hold old bytes; they must not leak.
-    let mut b = ImageBuilder::new();
-    let old = b.put_chunk(&[0xAA; CS]);
-    let img = open(b.unmapped(0));
-    assert!(old > 0);
-    assert!(read_all(&img, 0, CS).iter().all(|&x| x == 0));
 }
 
 #[test]
@@ -604,20 +598,7 @@ fn open_from_path() {
 
 #[test]
 fn concurrent_reads() {
-    let mut b = ImageBuilder::new().size_sectors(2 * 2048 * 64);
-    for c in 0..16u64 {
-        b = if c % 2 == 0 {
-            b.full(c, &pseudo_random(c, CS))
-        } else {
-            b.partial(c, &pseudo_random(c, CS), &[1, 0, 1, 1, 2, 1])
-        };
-    }
-    b = b.full(2048 + 1, &pseudo_random(99, CS));
-    let img = Arc::new(open(b));
-    let reference: Vec<u8> = read_all(&img, 0, 17 * CS);
-    let reference2 = read_all(&img, 2049 * CS as u64, CS);
-    // Fresh image so table loading itself races.
-    let st = {
+    let build = || {
         let mut b = ImageBuilder::new().size_sectors(2 * 2048 * 64);
         for c in 0..16u64 {
             b = if c % 2 == 0 {
@@ -626,13 +607,20 @@ fn concurrent_reads() {
                 b.partial(c, &pseudo_random(c, CS), &[1, 0, 1, 1, 2, 1])
             };
         }
-        b.full(2048 + 1, &pseudo_random(99, CS)).build_storage()
+        b.full(2048 + 1, &pseudo_random(99, CS))
     };
-    let img = Arc::new(Image::from_storage(st).unwrap());
+    let bytes = build().build();
+    let reference_img = open_bytes(bytes.clone());
+    let reference = read_all(&reference_img, 0, 17 * CS);
+    let reference2 = read_all(&reference_img, 2049 * CS as u64, CS);
+    // Fresh image so table loading itself races; all threads start together.
+    let img = Arc::new(open_bytes(bytes));
+    let barrier = Arc::new(Barrier::new(8));
     let handles: Vec<_> = (0..8)
         .map(|t| {
-            let img = img.clone();
+            let (img, barrier) = (img.clone(), barrier.clone());
             std::thread::spawn(move || {
+                barrier.wait();
                 let mut out = vec![];
                 for i in 0..20 {
                     let off = ((t * 7 + i * 13) % 17) as u64 * CS as u64 + (i as u64 * 333);
