@@ -68,11 +68,11 @@ The script builds as the calling user, needs the sample images next to the repos
 | Replaced loop device: left alone by `unmount` | OK |
 | `asif attach` as root | OK |
 
-Not covered by this run: the apfs-fuse backend (not installed), util-linux before 2.40, other kernels, writing.
+Not covered by this run: the apfs-fuse backend (not installed), util-linux before 2.40, other kernels. Writing: see the next section.
 
 ## Read-write mounts through asif-fuse
 
-**Pending: the root tests for writing have not been run yet.** Neither have the nine tests above since the server and the unmount code were changed for writing. Nothing in this section is a result unless it says so.
+Run on 2026-12-21 at commit f07a274, on the same system as above: 21 of 21 tests passed (the nine above and twelve for writing), none skipped, nothing left behind. The tests took 24 s. No Mac has read an image written this way yet.
 
 Tested without root, as part of `cargo test`:
 
@@ -84,19 +84,19 @@ Tested without root, as part of `cargo test`:
 
 | Check | Result |
 |---|---|
-| New files on copies of `klein.asif` and `gross.asif`: 200 small files, 20 MB, 110 MB (`klein` only), sparse, odd and decomposed names, deep directories, renamed and deleted files; compared after another mount, with all 506 original checksums | pending |
-| Existing files overwritten, truncated, extended, renamed, deleted | pending |
-| Owners in the image with and without `--keep-owner` | pending |
-| `fsync`, then the server is killed: `unmount` reports it, the file is complete | pending |
-| Server killed in the middle of writing: the file system is sound, synced files are complete | pending |
-| Full disk below the image: programs and `unmount` get errors, synced files are complete | pending |
-| Loop device passes flushes and discards on; `fstrim` | pending |
-| Server exempt from write-back (`PR_SET_IO_FLUSHER`) | pending |
-| File system in use or detached with `umount -l`: the server stays | pending |
-| Killed `asif mount`: `unmount` saves | pending |
-| Driver that falls back to reading: refused | pending |
+| New files on copies of `klein.asif` and `gross.asif`: 200 small files, 20 MB, 110 MB (`klein` only), sparse, odd and decomposed names, deep directories, renamed and deleted files; compared after another mount, with all 506 original checksums | OK |
+| Existing files overwritten, truncated, extended, renamed, deleted | OK |
+| Owners in the image with and without `--keep-owner` | OK |
+| `fsync`, then the server is killed: `unmount` reports it, the file is complete | OK |
+| Server killed in the middle of writing: the file system is sound, synced files are complete | OK |
+| Full disk below the image: programs and `unmount` get errors, synced files are complete | OK |
+| Loop device passes flushes and discards on | OK |
+| Server exempt from write-back (`PR_SET_IO_FLUSHER`) | OK |
+| File system in use or detached with `umount -l`: the server stays | OK |
+| Killed `asif mount`: `unmount` saves | OK |
+| Driver that falls back to reading: refused | OK |
 
-After each of them `asif check` must find no problem, and `apfsck` nothing that it does not find in the original.
+After each of them `asif check` must find no problem, and `apfsck` nothing that it does not find in the original. Both held. After a killed server or a full disk, `apfsck -c` also reports "the filesystem was not unmounted cleanly", which is true and expected.
 
 `apfsck` stops at its first error, and the untouched `gross.asif` already has one: "Allocation zone: invalid range.", which belongs to the space manager. For copies of `gross.asif` this comparison is therefore incomplete, and the log says `INCOMPLETE`. It still covers the trees of files, extents and object maps: deliberate damage there was found in both samples alike. It does not cover the queues of freed blocks and the allocation bitmaps. `klein.asif` passes completely. The options `-c` and `-w` are only compared where the original passes, and only shown. `-u` is not used, as `apfsck` does not support the document ids of either sample.
 
@@ -106,7 +106,7 @@ To narrow this gap, the tests read the free space data themselves: for every chu
 
 ### How changes reach the image
 
-The following comes from reading the source of linux-apfs-rw 0.3.22, not from a test.
+The following comes from reading the source of linux-apfs-rw 0.3.22. The root tests with a killed server and with a full disk agree with it.
 
 The driver never sends a flush to its disk, not for `fsync`, `sync` or `umount`. It writes all blocks of a transaction, waits for the answers, and then writes a new container superblock. The server keeps the allocation of new chunks in memory until the next save, at most 5 seconds. Without further measures a killed server could leave a new superblock whose data is missing. So the server saves everything before it writes a block with the magic number of a container superblock, and once more after it. Thus `fsync` in APFS means that the image is saved.
 
@@ -114,13 +114,13 @@ If a write of the driver fails, for example because the disk below the image is 
 
 Keep enough space free on the disk that holds the image: it grows while files are written, and APFS does not know when there is no more room.
 
-The driver has no support for `fstrim`. Deleted files therefore do not make the image smaller.
+The driver has no support for `fstrim` ("the discard operation is not supported"). Deleted files therefore do not make the image smaller.
 
 `asif mount` sets `PR_SET_IO_FLUSHER` for the server of a writable mount. When memory is short, the kernel could otherwise make the server wait for memory that only becomes free once the server has written the changes of the APFS file system. The flag is meant for exactly such programs. It needs `CAP_SYS_RESOURCE`, which root has; if it cannot be set, `asif mount` prints a warning and the server works without it.
 
 ### Owners
 
-This also comes from the source; the root test `owners_that_end_up_in_the_image` prints and checks it (pending). On the image, numbers are stored, and macOS uses 99 for files whose owner does not matter.
+This also comes from the source, and the root test `owners_that_end_up_in_the_image` confirmed it. On the image, numbers are stored, and macOS uses 99 for files whose owner does not matter.
 
 | | Default (owner is the user of sudo) | `--keep-owner` |
 |---|---|---|
