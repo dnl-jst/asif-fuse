@@ -173,7 +173,7 @@ pub(crate) fn validate_table(
     Ok(())
 }
 
-fn with_context(e: Error, ctx: impl Display) -> Error {
+pub(crate) fn with_context(e: Error, ctx: impl Display) -> Error {
     match e {
         Error::Corrupt(m) => Error::Corrupt(format!("{ctx}: {m}")),
         other => other,

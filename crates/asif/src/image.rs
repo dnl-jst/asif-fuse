@@ -17,23 +17,23 @@ struct Table {
 }
 
 /// Mutable image state, guarded by one lock (write support will mutate it under the same lock).
-struct State {
+pub(crate) struct State {
     /// Index (0 or 1) of the active directory copy.
-    active: usize,
+    pub(crate) active: usize,
     /// Sequence number of the active directory.
     version: u64,
     /// Entries of the active directory (validated at open).
-    directory: Vec<u64>,
+    pub(crate) directory: Vec<u64>,
     /// Lazily loaded tables, one slot per directory entry.
     tables: Vec<Option<Arc<Table>>>,
 }
 
 /// A readable ASIF image.
 pub struct Image<S: Storage = FileStorage> {
-    storage: S,
-    header: Header,
-    geometry: Geometry,
-    state: RwLock<State>,
+    pub(crate) storage: S,
+    pub(crate) header: Header,
+    pub(crate) geometry: Geometry,
+    pub(crate) state: RwLock<State>,
 }
 
 impl Image<FileStorage> {
@@ -44,7 +44,7 @@ impl Image<FileStorage> {
     }
 }
 
-fn poisoned<T>(_: T) -> Error {
+pub(crate) fn poisoned<T>(_: T) -> Error {
     Error::Poisoned
 }
 
