@@ -60,16 +60,20 @@ impl Storage for FileStorage {
         if len == 0 {
             return Ok(());
         }
-        match fallocate(
+        punch_result(fallocate(
             &self.0,
             FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
             off,
             len,
-        ) {
-            Ok(()) => Ok(()),
-            Err(Errno::OPNOTSUPP) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        ))
+    }
+}
+
+/// Map the result of a hole-punch call: "not supported" counts as success.
+fn punch_result(r: Result<(), Errno>) -> io::Result<()> {
+    match r {
+        Ok(()) | Err(Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -130,20 +134,39 @@ mod tests {
         let data = vec![0xAB; 1 << 20];
         s.write_all_at(&data, 0).unwrap();
         s.sync_data().unwrap();
+        // Probe support first so an unsupported filesystem is reported, not silently passed.
+        if let Err(Errno::OPNOTSUPP) = fallocate(
+            &s.0,
+            FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+            0,
+            1,
+        ) {
+            eprintln!(
+                "skipped: hole punching unsupported on {}",
+                p.parent().unwrap().display()
+            );
+            std::fs::remove_file(p).unwrap();
+            return;
+        }
         s.punch_hole(4096, 8192).unwrap();
         assert_eq!(s.len().unwrap(), 1 << 20);
         let mut b = vec![0u8; 1 << 20];
         s.read_exact_at(&mut b, 0).unwrap();
-        // Filesystems without hole punching leave the data in place; both are accepted,
-        // but where it is supported the range must read as zeroes and nothing else changes.
-        let punched = b[4096..4096 + 8192].iter().all(|&x| x == 0);
-        if punched {
-            assert!(b[..4096].iter().all(|&x| x == 0xAB));
-            assert!(b[4096 + 8192..].iter().all(|&x| x == 0xAB));
-            let md = std::fs::metadata(&p).unwrap();
-            assert!(md.blocks() * 512 < 1 << 20);
-        }
+        // The probe above zeroed byte 0.
+        assert_eq!(b[0], 0);
+        assert!(b[1..4096].iter().all(|&x| x == 0xAB));
+        assert!(b[4096..4096 + 8192].iter().all(|&x| x == 0));
+        assert!(b[4096 + 8192..].iter().all(|&x| x == 0xAB));
+        assert!(std::fs::metadata(&p).unwrap().blocks() * 512 < 1 << 20);
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn punch_result_maps_errno() {
+        assert!(punch_result(Ok(())).is_ok());
+        assert!(punch_result(Err(Errno::OPNOTSUPP)).is_ok());
+        let e = punch_result(Err(Errno::IO)).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(rustix::io::Errno::IO.raw_os_error()));
     }
 
     #[test]
