@@ -121,13 +121,13 @@ pub struct MountIdentity {
 }
 
 impl MountIdentity {
-    /// Identify `entry`, which must be the visible mount on its directory.
-    pub fn of(entry: MountEntry) -> Self {
-        MountIdentity {
-            unique_id: unique_id(&entry.point),
-            entry,
-            connection: None,
-        }
+    /// Identify the visible mount on exactly `target`, if it is a mount point.
+    pub fn at(target: &Path) -> io::Result<Option<Self>> {
+        identify(|| unique_id(target), || topmost(target))
+    }
+
+    pub fn entry(&self) -> &MountEntry {
+        &self.entry
     }
 
     /// For the server of the mount: also remember its connection to the kernel.
@@ -155,10 +155,12 @@ impl MountIdentity {
         if let Some(id) = self.unique_id {
             return unique_id(&self.entry.point) == Some(id);
         }
-        // The numbers in the entry are only taken as long as the file system exists. A server
-        // knows that from its connection. Commands only keep an identity while they hold the
-        // claim on the directory, so no other `asif attach` can interfere.
-        (self.connection.is_none() || self.is_connected()) && self.is_top()
+        // Other mounts can only get the numbers in the entry once the file system is gone. A
+        // server learns that from its connection; it must ask after comparing the numbers, as
+        // they prove nothing if the file system ended before that. Commands have no connection.
+        // They hold the claim on the directory, which keeps out other `asif` commands of the
+        // same user only: root and a user have separate state and do not exclude each other.
+        self.is_top() && (self.connection.is_none() || self.is_connected())
     }
 
     /// Whether this mount exists under another one. Only meaningful while it exists at all.
@@ -196,7 +198,9 @@ impl MountIdentity {
         self.remove(flags, &["-u", "-z", "--"])
     }
 
-    /// Looks again before every attempt, since the mount may have been replaced meanwhile.
+    /// Looks again before every attempt, since the mount may have been replaced meanwhile. The
+    /// kernel only unmounts by path, so a small window remains: between the look and the system
+    /// call for root, and for everybody else until the helper has started and makes that call.
     fn remove(&self, flags: UnmountFlags, helper_args: &[&str]) -> Result<(), String> {
         if !self.is_visible() {
             return Err("cannot unmount: the mount is no longer visible here".into());
@@ -209,6 +213,26 @@ impl MountIdentity {
             Err(e) => Err(reason(e == Errno::BUSY, &io::Error::from(e).to_string())),
         }
     }
+}
+
+/// Combine the table entry and the unique ID of the visible mount on a directory. They are read
+/// separately, so they only belong together if the ID is the same before and after the entry.
+fn identify(
+    mut id: impl FnMut() -> Option<u64>,
+    mut entry: impl FnMut() -> io::Result<Option<MountEntry>>,
+) -> io::Result<Option<MountIdentity>> {
+    for _ in 0..10 {
+        let unique_id = id();
+        let entry = entry()?;
+        if id() == unique_id {
+            return Ok(entry.map(|entry| MountIdentity {
+                entry,
+                unique_id,
+                connection: None,
+            }));
+        }
+    }
+    Err(io::Error::other("the mount on a directory keeps changing"))
 }
 
 /// Whether `entry` is among `mounts` of one directory, but not the visible one.
@@ -333,7 +357,8 @@ broken line
         let device = session.as_fd().try_clone_to_owned().unwrap();
         let session = session.spawn().unwrap();
         let guard = crate::testing::AbortOnDrop::new(&path);
-        let ours = MountIdentity::of(topmost(&path).unwrap().unwrap()).with_connection(device);
+        let ours = MountIdentity::at(&path).unwrap().unwrap();
+        let ours = ours.with_connection(device);
         let known = ours.unique_id.is_some();
         // As on a kernel without unique IDs.
         let old_kernel = MountIdentity {
@@ -368,6 +393,26 @@ broken line
         if !known {
             crate::common::skip("this kernel has no unique mount IDs");
         }
+    }
+
+    #[test]
+    fn an_entry_only_counts_with_the_same_unique_id_before_and_after() {
+        let entry = &parse(TABLE)[1];
+        let read = |ids: &[Option<u64>], entry: Option<&MountEntry>| {
+            let mut ids = ids.iter().copied().cycle();
+            identify(|| ids.next().unwrap(), || Ok(entry.cloned()))
+        };
+        let found = read(&[Some(7), Some(7)], Some(entry)).unwrap().unwrap();
+        assert_eq!((&found.entry, found.unique_id), (entry, Some(7)));
+        // Replaced during the first attempt.
+        let found = read(&[Some(7), Some(8), Some(8), Some(8)], Some(entry));
+        assert_eq!(found.unwrap().unwrap().unique_id, Some(8));
+        let e = read(&[Some(7), Some(8)], Some(entry)).unwrap_err();
+        assert!(e.to_string().contains("keeps changing"), "{e}");
+        // Old kernels have no unique IDs.
+        let found = read(&[None], Some(entry)).unwrap().unwrap();
+        assert_eq!(found.unique_id, None);
+        assert!(read(&[Some(7)], None).unwrap().is_none());
     }
 
     #[test]

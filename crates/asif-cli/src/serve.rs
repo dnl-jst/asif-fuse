@@ -17,7 +17,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::fs::{DiskFs, mount_config};
-use crate::mounts::{self, MountIdentity};
+use crate::mounts::MountIdentity;
 use crate::state::{Process, Session, StateDir, Status, start_time};
 use crate::util::{Failure, Result, print_error};
 
@@ -300,11 +300,11 @@ impl Server {
         process: Process,
         events: Receiver<Event>,
     ) -> Result<Self> {
-        let topmost = || {
-            mounts::topmost(dir)
+        let visible = || {
+            MountIdentity::at(dir)
                 .map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))
         };
-        let before = topmost()?;
+        let before = visible()?;
         let (session, connection) = fuser::Session::new(fs, dir, &mount_config())
             .and_then(|session| {
                 let connection = session.as_fd().try_clone_to_owned()?;
@@ -316,11 +316,14 @@ impl Server {
             })?;
         // Everything later relies on finding the mount under this path. If this fails, dropping
         // the session unmounts it where it really is.
-        let Some(entry) = topmost()?.filter(|m| m.is_ours() && Some(m) != before.as_ref()) else {
+        let is_new = |m: &MountIdentity| {
+            m.entry().is_ours() && Some(m.entry()) != before.as_ref().map(MountIdentity::entry)
+        };
+        let Some(mount) = visible()?.filter(is_new) else {
             let reason = "the mount did not appear at this directory; is it a canonical path?";
             return Err(Failure::at(dir, reason));
         };
-        let mount = MountIdentity::of(entry).with_connection(connection);
+        let mount = mount.with_connection(connection);
         // Never drop or join it: fuser would then unmount by path, whatever is mounted there.
         std::mem::forget(session);
         Ok(Server {
@@ -411,6 +414,7 @@ mod tests {
     use super::*;
     use crate::common::ImageBuilder;
     use crate::fs::THREADS;
+    use crate::mounts;
     use crate::testing::{AbortOnDrop, fuse_available};
     use fuser::{INodeNo, ReplyEntry, Request};
     use std::ffi::OsStr;

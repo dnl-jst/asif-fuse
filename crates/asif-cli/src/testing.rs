@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::common::skip;
-use crate::mounts::{self, MountIdentity};
+use crate::mounts::MountIdentity;
 
 /// False after reporting a skip if FUSE cannot be used; `ASIF_REQUIRE_FUSE=1` makes that fail.
 pub fn fuse_available() -> bool {
@@ -49,12 +49,12 @@ pub struct AbortOnDrop {
 impl AbortOnDrop {
     /// `dir` is the canonical path of a mount of ours.
     pub fn new(dir: &Path) -> Self {
-        let mount = mounts::topmost(dir).unwrap().expect("not mounted");
-        assert!(mount.is_ours());
-        let minor = mount.device.split_once(':').unwrap().1;
+        let mount = MountIdentity::at(dir).unwrap().expect("not mounted");
+        assert!(mount.entry().is_ours());
+        let minor = mount.entry().device.split_once(':').unwrap().1;
         AbortOnDrop {
             control: format!("/sys/fs/fuse/connections/{minor}/abort").into(),
-            mount: MountIdentity::of(mount),
+            mount,
         }
     }
 }

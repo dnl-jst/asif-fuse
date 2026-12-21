@@ -183,8 +183,9 @@ fn mount_at(dir: &Path) -> Result<Option<MountEntry>> {
 
 /// The visible mount on `dir`, if an `asif` server made it.
 fn our_mount(dir: &Path) -> Result<Option<MountIdentity>> {
-    let entry = mount_at(dir)?.filter(MountEntry::is_ours);
-    Ok(entry.map(MountIdentity::of))
+    let mount = MountIdentity::at(dir)
+        .map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))?;
+    Ok(mount.filter(|m| m.entry().is_ours()))
 }
 
 /// The path that identifies a session. Also works for a directory that was deleted or whose
