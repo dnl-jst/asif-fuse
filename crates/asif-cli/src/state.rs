@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, Dir, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
@@ -123,6 +124,15 @@ pub fn remove(s: &Session) -> Result<()> {
     StateDir::open_default()?.remove(s)
 }
 
+/// Keep other `asif` commands away from `target` until the result is dropped. Waits up to
+/// `timeout` for them to finish. Works whatever is mounted on `target`.
+pub fn claim(target: &Path, timeout: Duration) -> Result<Claim> {
+    let name = format!("{}.lock", record_stem(target));
+    StateDir::open_default()?
+        .claim(&name, timeout)?
+        .ok_or_else(|| Failure::at(target, "is in use by another `asif` command"))
+}
+
 /// Delete the record of `target` if it cannot be understood.
 pub fn remove_damaged(target: &Path) -> Result<()> {
     StateDir::open_default()?.remove_damaged(target)
@@ -134,6 +144,23 @@ pub fn remove_damaged(target: &Path) -> Result<()> {
 pub struct StateDir {
     dir: OwnedFd,
     path: PathBuf,
+}
+
+/// An exclusive claim, based on a lock file. A file that a crash left behind is not locked and
+/// gets reused.
+#[derive(Debug)]
+pub struct Claim {
+    dir: OwnedFd,
+    name: String,
+    /// Holds the lock.
+    _file: OwnedFd,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // Still locked, so nobody else can have claimed this file.
+        let _ = rustix::fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
+    }
 }
 
 impl StateDir {
@@ -234,6 +261,45 @@ impl StateDir {
     pub fn save_status(&self, p: Process, status: &Status) -> Result<()> {
         let _lock = self.lock()?;
         self.write(&p.status_name(), status)
+    }
+
+    /// Claim what `stop` asks of the server `p`; `None` if others still do after `timeout`.
+    pub fn claim_process(&self, p: Process, timeout: Duration) -> Result<Option<Claim>> {
+        self.claim(&format!("{}-{}.lock", p.pid, p.start_time), timeout)
+    }
+
+    fn claim(&self, name: &str, timeout: Duration) -> Result<Option<Claim>> {
+        let failed = |e: Errno| self.file_failure(name, e.into());
+        let deadline = Instant::now() + timeout;
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        loop {
+            let file = rustix::fs::openat(&self.dir, name, flags, Mode::RUSR | Mode::WUSR)
+                .map_err(failed)?;
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    // The previous owner may have deleted the file after we opened it.
+                    let mine = rustix::fs::fstat(&file).map_err(failed)?;
+                    let named = rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW);
+                    if named.is_ok_and(|n| n.st_ino == mine.st_ino) {
+                        return Ok(Some(Claim {
+                            dir: self
+                                .dir
+                                .try_clone()
+                                .map_err(|e| self.file_failure(name, e))?,
+                            name: name.into(),
+                            _file: file,
+                        }));
+                    }
+                    continue;
+                }
+                Err(Errno::WOULDBLOCK | Errno::INTR) => {}
+                Err(e) => return Err(failed(e)),
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Serialise changes until the result is dropped. Everybody holds this only for a moment.
@@ -354,6 +420,10 @@ fn check_directory(owner: u32, mode: u32, me: u32) -> std::result::Result<(), St
 /// File name for the session of `target`: paths can be too long for a file name, so use a hash
 /// (64-bit FNV-1a, which is stable across versions). [`StateDir::load`] compares the path.
 fn record_name(target: &Path) -> String {
+    format!("{}.json", record_stem(target))
+}
+
+fn record_stem(target: &Path) -> String {
     let hash = target
         .as_os_str()
         .as_bytes()
@@ -361,7 +431,7 @@ fn record_name(target: &Path) -> String {
         .fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
-    format!("{hash:016x}.json")
+    format!("{hash:016x}")
 }
 
 /// Paths in JSON: text where possible, a list of bytes otherwise.
@@ -551,6 +621,36 @@ mod tests {
         assert!(s.load(&other.target).is_ok());
         assert!(s.load(&reused.target).is_ok());
         assert_eq!(files(&d), 2);
+    }
+
+    #[test]
+    fn claims_exclude_each_other_and_leave_nothing() {
+        let (d, s) = dir();
+        let short = Duration::from_millis(100);
+        let first = s.claim("a.lock", short).unwrap().unwrap();
+        assert!(s.claim("a.lock", short).unwrap().is_none());
+        assert!(s.claim("b.lock", short).unwrap().is_some());
+        drop(first);
+        assert_eq!(files(&d), 0);
+
+        // Many at once: never two owners, although the file is deleted again and again.
+        let owners = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let s = StateDir::open(&d.path().join("state")).unwrap();
+                    for _ in 0..20 {
+                        let claim = s.claim("a.lock", Duration::from_secs(20)).unwrap();
+                        use std::sync::atomic::Ordering::SeqCst;
+                        assert_eq!(owners.fetch_add(1, SeqCst), 0);
+                        std::thread::yield_now();
+                        assert_eq!(owners.fetch_sub(1, SeqCst), 1);
+                        drop(claim.unwrap());
+                    }
+                });
+            }
+        });
+        assert_eq!(files(&d), 0);
     }
 
     #[test]

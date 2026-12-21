@@ -14,7 +14,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::{ImageBuilder, pseudo_random};
@@ -126,28 +127,98 @@ struct Fixture {
     root: PathBuf,
     mnt: PathBuf,
     dir: Option<tempfile::TempDir>,
+    watchdog: Watchdog,
+}
+
+/// Longest time a test may take. Direct access to a mount cannot be given a timeout, so if a
+/// server stops answering, only ending it lets the test go on.
+const TEST_LIMIT: Duration = Duration::from_secs(90);
+
+/// All asif processes that work with the fixture at `root`, stopped and foreground ones too.
+fn asif_processes_below(root: &Path) -> Vec<u32> {
+    let needle = root.as_os_str().as_bytes();
+    let mentions = |p: String| {
+        let text = fs::read(p).unwrap_or_default();
+        text.windows(needle.len()).any(|w| w == needle)
+    };
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|pid: &u32| {
+            fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|exe| exe == Path::new(env!("CARGO_BIN_EXE_asif")))
+                && (mentions(format!("/proc/{pid}/cmdline"))
+                    || mentions(format!("/proc/{pid}/environ")))
+        })
+        .collect()
+}
+
+fn detach_mounts_below(root: &Path) {
+    for m in mounts_below(root).iter().rev() {
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z", "--"])
+            .arg(&m.point)
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn kill_processes_below(root: &Path) {
+    for pid in asif_processes_below(root) {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+}
+
+/// Ends all processes and mounts of a fixture if it outlives its limit. Never touches the
+/// mounts itself, so it cannot hang with them.
+struct Watchdog {
+    /// Dropping it ends the thread.
+    alive: Option<mpsc::Sender<()>>,
+    /// Returns whether the limit was reached.
+    thread: Option<JoinHandle<bool>>,
+}
+
+impl Watchdog {
+    fn new(root: PathBuf, limit: Duration) -> Self {
+        let (alive, ended) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let mut wait = limit;
+            // The test may start further processes before it notices, so go on until it ends.
+            while ended.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+                kill_processes_below(&root);
+                detach_mounts_below(&root);
+                wait = Duration::from_millis(100);
+            }
+            wait != limit
+        });
+        Watchdog {
+            alive: Some(alive),
+            thread: Some(thread),
+        }
+    }
+
+    fn has_bitten(&mut self) -> bool {
+        drop(self.alive.take());
+        self.thread.take().is_some_and(|t| t.join().unwrap())
+    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for m in mounts_below(&self.root).iter().rev() {
-            let _ = Command::new("fusermount3")
-                .args(["-u", "-z", "--"])
-                .arg(&m.point)
-                .status();
-        }
+        detach_mounts_below(&self.root);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !servers_below(&self.root).is_empty() && Instant::now() < deadline {
+        while !asif_processes_below(&self.root).is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        for pid in servers_below(&self.root) {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-        }
+        kill_processes_below(&self.root);
         if mounts_below(&self.root).is_empty() {
             drop(self.dir.take());
         } else if let Some(d) = self.dir.take() {
             // Never delete through a mount.
             let _ = d.keep();
+        }
+        if self.watchdog.has_bitten() && !std::thread::panicking() {
+            panic!("the watchdog had to end this test");
         }
     }
 }
@@ -156,16 +227,16 @@ impl Fixture {
     /// `None` after reporting a skip if FUSE cannot be used here.
     fn new() -> Option<Self> {
         let guard = NAMESPACES.read().unwrap_or_else(PoisonError::into_inner);
-        Self::with(Turn::Shared(guard))
+        Self::with(Turn::Shared(guard), TEST_LIMIT)
     }
 
     /// Like [`new`](Self::new), but no other test runs at the same time.
     fn alone() -> Option<Self> {
         let guard = NAMESPACES.write().unwrap_or_else(PoisonError::into_inner);
-        Self::with(Turn::Alone(guard))
+        Self::with(Turn::Alone(guard), TEST_LIMIT)
     }
 
-    fn with(turn: Turn) -> Option<Self> {
+    fn with(turn: Turn, limit: Duration) -> Option<Self> {
         let device = OpenOptions::new().read(true).write(true).open("/dev/fuse");
         let helper = Command::new("fusermount3").arg("-V").output();
         let reason = match (device, helper) {
@@ -182,6 +253,7 @@ impl Fixture {
                     .unwrap();
                 return Some(Fixture {
                     _turn: turn,
+                    watchdog: Watchdog::new(root.clone(), limit),
                     root,
                     mnt,
                     dir: Some(dir),
@@ -206,6 +278,26 @@ impl Fixture {
             Err(e) if e.kind() == ErrorKind::NotFound => vec![],
             Err(e) => panic!("{e}"),
         }
+    }
+
+    /// Where asif keeps the lock that `attach` and `unmount` take for `mnt`.
+    fn lock_file(&self) -> PathBuf {
+        let hash = self.mnt.as_os_str().as_bytes().iter();
+        let hash = hash.fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        self.state_dir().join(format!("{hash:016x}.lock"))
+    }
+
+    /// Attached and recorded, and the attach command has finished with the state.
+    fn is_ready(&self) -> bool {
+        let files = self.state_files();
+        let has = |suffix| {
+            files
+                .iter()
+                .any(|f| f.extension() == Some(OsStr::new(suffix)))
+        };
+        has("json") && !has("lock") && mounts_below(&self.root).len() == 1
     }
 
     fn image(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -592,14 +684,67 @@ fn simultaneous_attaches_on_one_target_leave_one_mount() {
 fn target_claimed_by_another_attach_is_refused() {
     let f = fixture!();
     let img = f.image("a.asif", &small_image());
-    let claim = File::open(&f.mnt).unwrap();
+    // A dead mount must not be touched either: the other command may be about to replace it.
+    signal(f.attach_ok(&img), "KILL");
+    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let dead = mounts_below(&f.root);
+    assert_eq!(dead.len(), 1);
+    let claim = File::create(f.lock_file()).unwrap();
     claim.lock().unwrap();
     let r = f.attach(&img);
     assert_eq!(r.code, 1);
     assert!(r.err.contains("in use by another"), "{}", r.err);
-    f.assert_nothing_left();
+    assert_eq!(mounts_below(&f.root), dead);
+    // The file is a leftover once nobody holds the lock.
     drop(claim);
-    f.attach_ok(&img);
+    let r = f.attach(&img);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(f.state_files().len(), 1);
+    f.assert_attached();
+}
+
+#[test]
+fn a_pipe_as_target_is_refused_without_waiting_for_it() {
+    let f = fixture!();
+    let img = f.image("a.asif", &small_image());
+    let pipe = f.root.join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let r = f.asif(&["attach".as_ref(), img.as_path(), &pipe]);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("pipe: is not a directory"), "{}", r.err);
+    f.assert_nothing_left();
+}
+
+#[test]
+fn attach_reports_and_removes_what_a_dead_server_left() {
+    let f = fixture!();
+    let img = f.image("a.asif", &small_image());
+    let leave_failure = |detach: bool| {
+        let pid = f.attach_ok(&img);
+        let state = fs::read_to_string(f.state_files().remove(0)).unwrap();
+        let start = state.split_once("\"start_time\":").unwrap().1;
+        let start = start.split(',').next().unwrap();
+        signal(pid, "KILL");
+        wait_until("the server dies", || servers_below(&f.root).is_empty());
+        if detach {
+            fusermount(&["-u"], &f.mnt);
+        }
+        let status = f.state_dir().join(format!("{pid}-{start}.status"));
+        fs::write(status, "{\"Failed\":\"final words\"}").unwrap();
+        pid
+    };
+    for detach in [false, true] {
+        let old = leave_failure(detach);
+        let r = f.attach(&img);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.err.contains(&format!("process {old} ")), "{}", r.err);
+        assert!(r.err.contains("mnt: final words"), "{}", r.err);
+        assert_eq!(f.state_files().len(), 1, "the old status is gone");
+        f.assert_attached();
+        assert_eq!(f.unmount().code, 0);
+        f.assert_nothing_left();
+    }
 }
 
 // ---------------------------------------------------------------- unmount
@@ -738,7 +883,7 @@ fn killed_server_is_cleaned_up_by_unmount() {
     let r = f.unmount();
     assert_eq!((r.code, r.err.as_str()), (0, ""));
     assert!(r.out.contains("was no longer running"), "{}", r.out);
-    assert!(r.out.contains("removed the dead mount"), "{}", r.out);
+    assert!(r.out.contains("detached the dead mount"), "{}", r.out);
     f.assert_nothing_left();
     drop(open);
     f.attach_ok(&img);
@@ -753,7 +898,7 @@ fn killed_server_does_not_block_a_new_attach() {
     wait_until("the server dies", || servers_below(&f.root).is_empty());
     let r = f.attach(&img);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert!(r.err.contains("removed a dead mount"), "{}", r.err);
+    assert!(r.err.contains("no longer running; unmounted"), "{}", r.err);
     assert_eq!(mounts_below(&f.root).len(), 1);
     f.assert_attached();
     assert_eq!(f.unmount().code, 0);
@@ -810,7 +955,9 @@ fn state_without_server_and_mount_is_cleaned_up() {
     f.assert_nothing_left();
 
     leave_stale_state();
-    f.attach_ok(&img);
+    let r = f.attach(&img);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("the mount was already gone"), "{}", r.err);
     assert_eq!(f.state_files().len(), 1);
     f.assert_attached();
 
@@ -876,6 +1023,119 @@ fn use_in_another_mount_namespace_is_reported() {
     assert_eq!(f.server(), pid);
     drop(holder);
     f.wait_nothing_left();
+}
+
+#[test]
+fn an_ending_server_leaves_a_newer_mount_alone() {
+    // Alone, because every other mount could take the device number.
+    let Some(f) = Fixture::alone() else { return };
+    let img = f.image("a.asif", &small_image());
+    for _ in 0..10 {
+        let old = f.attach_ok(&img);
+        let device = fs::metadata(&f.mnt).unwrap().dev();
+        // Stopped, it notices the end of its mount only after the number is in use again.
+        signal(old, "STOP");
+        fusermount(&["-u"], &f.mnt);
+        let r = f.attach(&img);
+        assert_eq!((r.code, r.err.as_str()), (0, ""));
+        let same = fs::metadata(&f.mnt).unwrap().dev() == device;
+        signal(old, "CONT");
+        wait_until("the old server ends", || {
+            !servers_below(&f.root).contains(&old)
+        });
+        f.assert_attached();
+        let r = f.unmount();
+        assert_eq!((r.code, r.err.as_str()), (0, ""));
+        f.assert_nothing_left();
+        if same {
+            return;
+        }
+    }
+    common::skip("the kernel never reused the device number of the mount");
+}
+
+#[test]
+fn server_refuses_a_directory_that_does_not_show_its_mount() {
+    let f = fixture!();
+    let img = f.image("a.asif", &small_image());
+    let link = f.root.join("link");
+    symlink(&f.mnt, &link).unwrap();
+    let r = f.asif(&["__serve".as_ref(), img.as_path(), &link]);
+    assert_eq!(r.code, 1);
+    assert!(!r.out.contains("ready"), "{}", r.out);
+    assert!(
+        r.err.contains("link: the mount did not appear"),
+        "{}",
+        r.err
+    );
+    f.assert_nothing_left();
+}
+
+#[test]
+fn attach_does_not_wait_for_a_stopped_server() {
+    let f = fixture!();
+    let img = f.image("a.asif", &small_image());
+    let pid = f.attach_ok(&img);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    signal(pid, "STOP");
+    let r = f.attach(&img);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("already attached here"), "{}", r.err);
+    signal(pid, "CONT");
+    f.assert_attached();
+}
+
+#[test]
+fn unmount_waits_for_another_command_on_the_same_directory() {
+    let f = fixture!();
+    let pid = f.attach_ok(&f.image("a.asif", &small_image()));
+    let claim = File::create(f.lock_file()).unwrap();
+    claim.lock().unwrap();
+    std::thread::scope(|s| {
+        let unmount = s.spawn(|| f.unmount());
+        std::thread::sleep(Duration::from_millis(500));
+        let early = unmount.is_finished() || servers_below(&f.root) != [pid];
+        drop(claim);
+        let r = unmount.join().unwrap();
+        assert!(!early, "it did not wait");
+        assert_eq!((r.code, r.err.as_str()), (0, ""));
+    });
+    f.assert_nothing_left();
+}
+
+#[test]
+fn unmount_works_without_record_while_the_server_is_stopped() {
+    let f = fixture!();
+    let pid = f.attach_ok(&f.image("a.asif", &small_image()));
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    signal(pid, "STOP");
+    let r = f.unmount();
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    assert_eq!(mounts_below(&f.root), vec![]);
+    signal(pid, "CONT");
+    f.wait_nothing_left();
+}
+
+#[test]
+fn watchdog_ends_a_test_whose_server_does_not_answer() {
+    let guard = NAMESPACES.read().unwrap_or_else(PoisonError::into_inner);
+    let limit = Duration::from_secs(2);
+    let Some(f) = Fixture::with(Turn::Shared(guard), limit) else {
+        return;
+    };
+    let root = f.root.clone();
+    let pid = f.attach_ok(&f.image("a.asif", &small_image()));
+    signal(pid, "STOP");
+    let begin = Instant::now();
+    // Blocks until the watchdog ends the server.
+    fs::read(f.mnt.join("disk.raw")).unwrap_err();
+    assert!(begin.elapsed() < Duration::from_secs(20));
+    let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(f))).unwrap_err();
+    let text = end.downcast_ref::<&str>().unwrap();
+    assert!(text.contains("watchdog had to end"), "{text}");
+    assert_eq!(mounts_below(&root), vec![]);
+    assert_eq!(asif_processes_below(&root), Vec::<u32>::new());
+    assert!(!root.exists());
 }
 
 // ---------------------------------------------------------------- state
@@ -986,7 +1246,7 @@ fn a_failure_reported_by_an_ended_server_is_passed_on_once() {
     let r = f.unmount();
     assert_eq!(r.code, 1);
     assert!(r.err.contains("mnt: final words"), "{}", r.err);
-    assert!(r.out.contains("removed the dead mount"), "{}", r.out);
+    assert!(r.out.contains("no longer running; unmounted"), "{}", r.out);
     f.assert_nothing_left();
 }
 
@@ -1074,9 +1334,7 @@ fn foreground(f: &Fixture, img: &Path) -> KillOnDrop {
     let mut c = f.command(&args);
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = KillOnDrop(c.spawn().unwrap());
-    wait_until("the foreground attach is ready", || {
-        f.state_files().len() == 1 && mounts_below(&f.root).len() == 1
-    });
+    wait_until("the foreground attach is ready", || f.is_ready());
     child
 }
 

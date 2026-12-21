@@ -5,8 +5,10 @@ use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, CWD, StatxFlags};
 use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
 
@@ -16,9 +18,14 @@ const FSTYPE: &[u8] = b"fuse.asif";
 /// How long [`unmount`] keeps trying.
 const BUSY_GRACE: Duration = Duration::from_millis(500);
 
+/// How long [`is_dead`] waits for an answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// One line of the mount table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
+    /// Mount ID; the kernel reuses it after the mount is gone.
+    id: String,
     /// `major:minor`; unique among the existing mounts of different file systems.
     pub device: String,
     /// The directory that the file system is mounted on.
@@ -44,11 +51,13 @@ fn parse(table: &[u8]) -> Vec<MountEntry> {
 
 fn parse_line(line: &[u8]) -> Option<MountEntry> {
     let mut fields = line.split(|&b| b == b' ');
-    let device = fields.nth(2)?;
+    let id = fields.next()?;
+    let device = fields.nth(1)?;
     let point = fields.nth(1)?;
     // Mount options and any number of optional fields end with a single dash.
     fields.find(|f| *f == b"-")?;
     Some(MountEntry {
+        id: String::from_utf8(id.to_vec()).ok()?,
         device: String::from_utf8(device.to_vec()).ok()?,
         point: OsString::from_vec(unescape(point)).into(),
         fstype: fields.next()?.to_vec(),
@@ -90,9 +99,58 @@ pub fn topmost(target: &Path) -> io::Result<Option<MountEntry>> {
 }
 
 /// Whether the FUSE mount at `path` has lost its server. Asks the file system itself, because
-/// cached attributes outlive the server.
+/// cached attributes outlive the server. One that does not answer in time is not dead.
 pub fn is_dead(path: &Path) -> bool {
-    matches!(rustix::fs::statfs(path), Err(Errno::NOTCONN))
+    let (tx, rx) = mpsc::channel();
+    let path = path.to_owned();
+    std::thread::spawn(move || tx.send(rustix::fs::statfs(&path).err()));
+    rx.recv_timeout(ANSWER_TIMEOUT) == Ok(Some(Errno::NOTCONN))
+}
+
+/// Recognises one particular mount, also after it is gone and others took its numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountIdentity {
+    /// Only unique while the file system exists.
+    device: String,
+    /// Never used twice, but unknown to kernels before 6.8.
+    unique_id: Option<u64>,
+}
+
+impl MountIdentity {
+    /// Identify `entry`, which must be the visible mount on its directory.
+    pub fn of(entry: &MountEntry) -> Self {
+        MountIdentity {
+            device: entry.device.clone(),
+            unique_id: unique_id(&entry.point),
+        }
+    }
+
+    /// Whether `entry` shows our file system. Only valid while its server is connected.
+    pub fn matches_live(&self, entry: &MountEntry) -> bool {
+        entry.device == self.device
+    }
+
+    /// Whether the visible mount on `dir` is what the ended session of this mount left behind.
+    /// By now the device number may belong to somebody else's mount.
+    pub fn is_left_over_at(&self, dir: &Path) -> bool {
+        if !topmost(dir).is_ok_and(|top| top.is_some_and(|m| self.matches_live(&m))) {
+            return false;
+        }
+        match (self.unique_id, unique_id(dir)) {
+            (Some(ours), Some(found)) => ours == found,
+            // A mount that is dead harms nobody by going away, whoever made it.
+            _ => is_dead(dir),
+        }
+    }
+}
+
+/// The unique ID of the visible mount on `path`, from cached data: never asks its server.
+fn unique_id(path: &Path) -> Option<u64> {
+    // STATX_MNT_ID_UNIQUE, which rustix does not name.
+    let wanted = StatxFlags::from_bits_retain(0x4000);
+    let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_DONT_SYNC;
+    let found = rustix::fs::statx(CWD, path, flags, wanted).ok()?;
+    (found.stx_mask & wanted.bits() != 0).then_some(found.stx_mnt_id)
 }
 
 /// Unmount `path`, but only if nothing uses it. The error is a reason for the user.
@@ -209,6 +267,48 @@ broken line
     fn ordinary_directories_are_not_dead() {
         assert!(!is_dead(Path::new("/")));
         assert!(!is_dead(Path::new("/does/not/exist")));
+    }
+
+    #[test]
+    fn a_left_over_mount_is_told_apart_from_one_that_took_its_numbers() {
+        if !crate::testing::fuse_available() {
+            return;
+        }
+        struct Empty;
+        impl fuser::Filesystem for Empty {}
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().canonicalize().unwrap();
+        let session = fuser::Session::new(Empty, &path, &crate::fs::mount_config()).unwrap();
+        let session = session.spawn().unwrap();
+        let guard = crate::testing::AbortOnDrop::new(&path);
+        let ours = MountIdentity::of(&topmost(&path).unwrap().unwrap());
+        // As on a kernel without unique IDs.
+        let old_kernel = MountIdentity {
+            unique_id: None,
+            ..ours.clone()
+        };
+        let other_mount = MountIdentity {
+            unique_id: Some(ours.unique_id.unwrap_or(0) + 1),
+            ..ours.clone()
+        };
+        let other_device = MountIdentity {
+            device: "0:0".into(),
+            ..ours.clone()
+        };
+        let check =
+            || [&ours, &old_kernel, &other_mount, &other_device].map(|m| m.is_left_over_at(&path));
+        let known = ours.unique_id.is_some();
+        let live = check();
+        guard.abort();
+        let dead = check();
+        drop(guard);
+        drop(session);
+        // Without unique IDs only a dead mount counts.
+        assert_eq!(live, [known, false, false, false]);
+        assert_eq!(dead, [true, true, !known, false]);
+        if !known {
+            crate::common::skip("this kernel has no unique mount IDs");
+        }
     }
 
     #[test]

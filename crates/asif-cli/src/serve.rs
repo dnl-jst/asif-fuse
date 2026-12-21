@@ -17,7 +17,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::fs::{DiskFs, mount_config};
-use crate::mounts;
+use crate::mounts::{self, MountEntry, MountIdentity};
 use crate::state::{Process, Session, StateDir, Status, start_time};
 use crate::util::{Failure, Result, print_error};
 
@@ -101,6 +101,11 @@ pub fn stop(s: &Session) -> Result<()> {
 }
 
 fn stop_within(state: &StateDir, s: &Session, timeout: Duration) -> Result<()> {
+    // One request at a time, so the next answer is the answer to ours.
+    let Some(_claim) = state.claim_process(s.process(), timeout)? else {
+        let reason = "another request to stop the server is still waiting for its answer";
+        return Err(Failure::at(&s.target, reason));
+    };
     if let Some(pidfd) = open_server(s)? {
         let refusals = |status| match status {
             Some(Status::Busy { request, reason }) => (request, reason),
@@ -239,8 +244,8 @@ enum Event {
 struct Server {
     events: Receiver<Event>,
     dir: PathBuf,
-    /// Device number of our mount, to never touch somebody else's.
-    device: Option<String>,
+    /// To never touch somebody else's mount.
+    mount: MountIdentity,
     state: StateDir,
     process: Process,
 }
@@ -284,22 +289,29 @@ impl Server {
         process: Process,
         (tx, events): (Sender<Event>, Receiver<Event>),
     ) -> Result<Self> {
+        let topmost = || {
+            mounts::topmost(dir)
+                .map_err(|e| Failure::Message(format!("cannot read the mount table: {e}")))
+        };
+        let before = topmost()?;
         let session = fuser::Session::new(fs, dir, &mount_config())
             .and_then(fuser::Session::spawn)
             .map_err(|e| {
                 let reason = format!("cannot mount through FUSE: {}", e.to_string().trim());
                 Failure::at(dir, reason)
             })?;
-        let device = mounts::topmost(dir)
-            .ok()
-            .flatten()
-            .filter(mounts::MountEntry::is_ours)
-            .map(|m| m.device);
+        // Everything later relies on finding the mount under this path. If this fails, dropping
+        // the session unmounts it where it really is.
+        let Some(entry) = topmost()?.filter(|m| m.is_ours() && Some(m) != before.as_ref()) else {
+            let reason = "the mount did not appear at this directory; is it a canonical path?";
+            return Err(Failure::at(dir, reason));
+        };
+        let mount = MountIdentity::of(&entry);
         std::thread::spawn(move || tx.send(Event::Released(session.join())));
         Ok(Server {
             events,
             dir: dir.into(),
-            device,
+            mount,
             state,
             process,
         })
@@ -332,7 +344,7 @@ impl Server {
                 .save_status(self.process, &Status::Busy { request, reason });
         };
         // An aborted connection ends the session, but leaves a dead mount.
-        if self.is_visible() {
+        if self.mount.is_left_over_at(&self.dir) {
             let _ = mounts::detach(&self.dir);
         }
         match result {
@@ -353,7 +365,7 @@ impl Server {
     /// Unmount if nothing uses the file system. The error is a reason for the user.
     fn unmount(&self) -> std::result::Result<(), String> {
         let mounted = mounts::at(&self.dir).map_err(|e| format!("cannot unmount: {e}"))?;
-        let ours = |m: &mounts::MountEntry| Some(&m.device) == self.device.as_ref();
+        let ours = |m: &MountEntry| self.mount.matches_live(m);
         if mounted.last().is_some_and(ours) {
             mounts::unmount(&self.dir)
         } else if mounted.iter().any(ours) {
@@ -379,15 +391,10 @@ impl Server {
         }
     }
 
-    /// Whether our mount is what the directory shows.
-    fn is_visible(&self) -> bool {
-        self.device.is_some()
-            && mounts::topmost(&self.dir).is_ok_and(|top| top.map(|m| m.device) == self.device)
-    }
-
     /// Give up right after mounting, when nobody has learned about the mount yet.
     fn abandon(self) {
-        if self.is_visible() {
+        let ours = |m: MountEntry| self.mount.matches_live(&m);
+        if mounts::topmost(&self.dir).is_ok_and(|top| top.is_some_and(ours)) {
             let _ = mounts::detach(&self.dir);
         }
     }
@@ -483,6 +490,34 @@ mod tests {
             });
             let e = stop_within(&state, &s, Duration::from_secs(20)).unwrap_err();
             assert!(e.to_string().contains("reason 2"), "{e}");
+        });
+    }
+
+    #[test]
+    fn simultaneous_stops_do_not_share_an_answer() {
+        let (d, state) = state();
+        let (_child, s) = process(IGNORES_TERM);
+        let busy = |request| Status::Busy {
+            request,
+            reason: format!("reason {request}"),
+        };
+        let stop = || {
+            let state = StateDir::open(&d.path().join("state")).unwrap();
+            let e = stop_within(&state, &s, Duration::from_secs(20)).unwrap_err();
+            e.to_string()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(stop);
+            std::thread::sleep(SOON);
+            let second = scope.spawn(stop);
+            std::thread::sleep(SOON);
+            state.save_status(s.process(), &busy(1)).unwrap();
+            let first = first.join().unwrap();
+            assert!(first.contains("reason 1"), "{first}");
+            std::thread::sleep(SOON);
+            state.save_status(s.process(), &busy(2)).unwrap();
+            let second = second.join().unwrap();
+            assert!(second.contains("reason 2"), "{second}");
         });
     }
 

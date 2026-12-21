@@ -1,17 +1,19 @@
 //! `asif attach` and `asif unmount`: show an image as `DIR/disk.raw` and take it away again.
 
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-use rustix::fs::FlockOperation;
-use rustix::io::Errno;
+use std::time::Duration;
 
 use crate::fs::DISK_NAME;
 use crate::state::{self, Session};
 use crate::util::{Failure, Result, emit, print_error};
 use crate::{mounts, serve};
+
+/// How long `unmount` waits for another command on the same directory. Longer than one that
+/// stops a server can take.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn attach(image: &Path, dir: &Path, foreground: bool) -> Result<ExitCode> {
     // The server has another working directory, so it needs absolute paths.
@@ -19,7 +21,8 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool) -> Result<ExitCode> {
     let image = absolute.canonicalize();
     let image = image.map_err(|e| Failure::at(&absolute, e))?;
     let target = canonical_target(dir)?;
-    let claim = claim_target(&target)?;
+    let claim = state::claim(&target, Duration::ZERO)?;
+    prepare_target(&target)?;
 
     if foreground {
         return serve::run_foreground(&image, &target, || {
@@ -60,51 +63,65 @@ fn announce(target: &Path) {
     let _ = emit(line.as_bytes());
 }
 
-/// Make sure that `target` is a free, empty directory, and keep other `asif attach` processes
-/// away from it while the returned handle is open.
-fn claim_target(target: &Path) -> Result<File> {
-    if is_ours(target)? {
-        let running = state::load(target).is_ok_and(|s| serve::is_running(&s).unwrap_or(false));
-        if running || !mounts::is_dead(target) {
-            let reason = "an image is already attached here; run `asif unmount` first";
-            return Err(Failure::at(target, reason));
+/// Make sure that `target` is a free, empty directory. Cleans up what a dead server left there.
+fn prepare_target(target: &Path) -> Result<()> {
+    let note = |what: &str| print_error(&format!("{}: {what}", target.display()));
+    let attached = || {
+        let reason = "an image is already attached here; run `asif unmount` first";
+        Err(Failure::at(target, reason))
+    };
+    match state::load(target) {
+        Ok(s) if serve::is_running(&s)? => {
+            if is_ours(target)? {
+                return attached();
+            }
+            // Detached from the directory, but still in use: it ends on its own.
         }
-        mounts::detach(target).map_err(|e| Failure::at(target, e))?;
-        print_error(&format!(
-            "{}: removed a dead mount whose server was no longer running",
-            target.display()
-        ));
+        Ok(s) => {
+            if is_ours(&s.fuse_dir)? && !mounts::is_dead(&s.fuse_dir) {
+                return attached();
+            }
+            if let Err(last_words) = clean_up(&s, note)? {
+                print_error(&last_words.to_string());
+            }
+        }
+        // No usable record; saving the new one replaces it.
+        Err(_) if is_ours(target)? => {
+            if !mounts::is_dead(target) {
+                return attached();
+            }
+            let what = release_mount(target)?;
+            note(&format!("no session was recorded; {what}"));
+        }
+        Err(_) => {}
     }
-    let handle = File::open(target).map_err(|e| Failure::at(target, e))?;
-    // Not every file system supports locks; without one the checks below still apply.
-    let lock = rustix::fs::flock(&handle, FlockOperation::NonBlockingLockExclusive);
-    if lock == Err(Errno::WOULDBLOCK) {
-        let reason = "is in use by another `asif attach`";
-        return Err(Failure::at(target, reason));
-    }
-    // Checked under the lock, so a mount made meanwhile is noticed.
     if mount_at(target)?.is_some() {
         return Err(Failure::at(target, "is already a mount point"));
     }
-    if !fs::metadata(target).is_ok_and(|m| m.is_dir()) {
+    let meta = fs::metadata(target).map_err(|e| Failure::at(target, e))?;
+    if !meta.is_dir() {
         return Err(Failure::at(target, "is not a directory"));
     }
     let mut entries = fs::read_dir(target).map_err(|e| Failure::at(target, e))?;
     if entries.next().is_some() {
         return Err(Failure::at(target, "is not empty"));
     }
-    Ok(handle)
+    Ok(())
 }
 
 pub fn unmount(dir: &Path) -> Result<ExitCode> {
     let target = canonical_target(dir)?;
+    let _claim = state::claim(&target, CLAIM_TIMEOUT)?;
+    let note = |what: &str| {
+        let _ = emit(format!("{}: {what}\n", target.display()));
+    };
     let session = match state::load(&target) {
         Ok(s) => s,
         // The record may be lost although the image is attached.
         Err(Failure::NoSession(_)) if is_ours(&target)? => {
             let what = release_mount(&target)?;
             state::remove_damaged(&target)?;
-            report(&target, &format!("no session was recorded; {what}"));
+            note(&format!("no session was recorded; {what}"));
             return Ok(ExitCode::SUCCESS);
         }
         Err(e) => {
@@ -112,45 +129,49 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
             return Err(e);
         }
     };
-    if serve::is_running(&session)? {
-        let stopped = serve::stop(&session);
-        if stopped.is_err() && serve::is_running(&session)? {
-            return stopped.map(|()| ExitCode::SUCCESS);
-        }
-        // Only left if the server died instead of ending in order.
-        if is_ours(&session.fuse_dir)? && mounts::is_dead(&session.fuse_dir) {
-            release_mount(&session.fuse_dir)?;
-        }
-        state::remove(&session)?;
+    if !serve::is_running(&session)? {
+        return clean_up(&session, note)?.map(|()| ExitCode::SUCCESS);
+    }
+    let stopped = serve::stop(&session);
+    if stopped.is_err() && serve::is_running(&session)? {
         return stopped.map(|()| ExitCode::SUCCESS);
     }
-    let last_words = serve::stop(&session);
-    let what = if is_ours(&session.fuse_dir)? {
-        release_mount(&session.fuse_dir)?
+    // Only left if the server died instead of ending in order.
+    if is_ours(&session.fuse_dir)? && mounts::is_dead(&session.fuse_dir) {
+        release_mount(&session.fuse_dir)?;
+    }
+    state::remove(&session)?;
+    stopped.map(|()| ExitCode::SUCCESS)
+}
+
+/// Remove what the server of `s`, which no longer runs, left behind, and tell `note` about it.
+/// The inner result is the failure that the server reported at its end.
+fn clean_up(s: &Session, note: impl Fn(&str)) -> Result<Result<()>> {
+    let last_words = serve::stop(s);
+    let what = if is_ours(&s.fuse_dir)? {
+        release_mount(&s.fuse_dir)?
     } else {
         "the mount was already gone"
     };
-    state::remove(&session)?;
-    let pid = session.pid;
-    report(
-        &target,
-        &format!("the server process {pid} was no longer running; {what}"),
-    );
-    last_words.map(|()| ExitCode::SUCCESS)
-}
-
-fn report(target: &Path, what: &str) {
-    let _ = emit(format!("{}: {what}\n", target.display()));
+    note(&format!(
+        "the server process {} was no longer running; {what}",
+        s.pid
+    ));
+    state::remove(s)?;
+    Ok(last_words)
 }
 
 /// Remove an asif mount without the help of its server and say what was done.
 fn release_mount(dir: &Path) -> Result<&'static str> {
-    if mounts::is_dead(dir) {
-        mounts::detach(dir).map_err(|e| Failure::at(dir, e))?;
-        Ok("removed the dead mount")
-    } else {
-        mounts::unmount(dir).map_err(|e| Failure::at(dir, e))?;
-        Ok("unmounted")
+    // Asking whether it is dead comes second, as a question without an answer would itself keep
+    // the mount in use.
+    match mounts::unmount(dir) {
+        Ok(()) => Ok("unmounted"),
+        Err(_) if mounts::is_dead(dir) => {
+            mounts::detach(dir).map_err(|e| Failure::at(dir, e))?;
+            Ok("detached the dead mount, which was still in use")
+        }
+        Err(e) => Err(Failure::at(dir, e)),
     }
 }
 
