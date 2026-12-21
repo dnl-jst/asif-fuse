@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use asif::{Error, Image, Storage};
 use rustix::io::Errno;
 
-use crate::create::{new_image, note_unverified, sector_count};
+use crate::create::{SECTOR, new_image, note_unverified, sector_count};
 use crate::output::NewFile;
-use crate::util::{Failure, nonzero_runs};
+use crate::util::{Failure, nonzero_runs, print_error};
 
 /// Failure of [`copy_raw`], told apart so the message can name the right file.
 #[derive(Debug)]
@@ -30,6 +30,13 @@ pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failur
     let sectors = sector_count(size).map_err(|e| Failure::at(source, e))?;
     let meta = file.metadata().map_err(|e| Failure::at(source, e))?;
     let new = NewFile::new(target, Some(&meta), force)?;
+    if meta.file_type().is_block_device() {
+        let sector = rustix::fs::ioctl_blksszget(&file)
+            .map_err(|e| Failure::at(source, format!("cannot get the sector size: {e}")))?;
+        if let Some(warning) = sector_warning(sector) {
+            print_error(&format!("{}: {warning}", source.display()));
+        }
+    }
 
     let image = new_image(&new, target, sectors)?;
     match copy_raw(&file, size, &image, 0, || new.is_interrupted()) {
@@ -72,6 +79,18 @@ fn open_source(source: &Path) -> Result<File, Failure> {
     }
 }
 
+/// What to say about a block device with sectors of `size` bytes. It is no reason to refuse it:
+/// every byte is copied, and a device without a partition table, such as a single partition or an
+/// encrypted volume, does not depend on the size of its sectors.
+fn sector_warning(size: u32) -> Option<String> {
+    (u64::from(size) != SECTOR).then(|| {
+        format!(
+            "warning: the device has sectors of {size} bytes, but images have {SECTOR}. If it \
+             contains a partition table, no system will find the partitions in the image"
+        )
+    })
+}
+
 /// Size of a regular file or a block device. For the latter the metadata does not tell.
 fn size_of(mut file: &File) -> io::Result<u64> {
     file.seek(SeekFrom::End(0))
@@ -104,6 +123,10 @@ pub fn copy_raw<S: Storage>(
             let Some((from, to)) = next_data(source, pos, size) else {
                 break;
             };
+            // Something was appended behind a hole at the end.
+            if from >= size {
+                return Err(CopyError::SizeChanged);
+            }
             pos = pos.max(from / block * block);
             data_end = to;
         }
@@ -128,8 +151,9 @@ pub fn copy_raw<S: Storage>(
     Ok(())
 }
 
-/// The next range at or after `pos` that may hold data; `None` if there are only holes. Sources
-/// that do not know about holes consist of data.
+/// The next range at or after `pos` that may hold data; `None` if there are only holes. It ends
+/// at `size` at the latest, but can begin behind it if the source has grown. Sources that do not
+/// know about holes consist of data.
 fn next_data(source: &File, pos: u64, size: u64) -> Option<(u64, u64)> {
     use rustix::fs::{SeekFrom, seek};
     let from = match seek(source, SeekFrom::Data(pos)) {
@@ -139,7 +163,7 @@ fn next_data(source: &File, pos: u64, size: u64) -> Option<(u64, u64)> {
         Err(_) => return Some((pos, size)),
     };
     let to = seek(source, SeekFrom::Hole(from)).unwrap_or(size);
-    Some((from, to))
+    Some((from, to.min(size)))
 }
 
 #[cfg(test)]
@@ -223,15 +247,18 @@ mod tests {
     #[test]
     fn a_source_that_changes_its_size_is_an_error() {
         let size = 3 * CS as u64;
-        let changes: [(u64, bool); 5] = [
-            (size - 512, false),
-            (CS as u64, false),
-            (0, false),
-            (size + 512, false),
-            // Nothing but holes from the start.
-            (size + 512, true),
+        // New size, whether there are only holes from the start, whether data is appended.
+        let changes: [(u64, bool, bool); 7] = [
+            (size - 512, false, false),
+            (CS as u64, false, false),
+            (0, false, false),
+            (size + 512, false, false),
+            (size + 512, true, false),
+            // The next data is found beyond the end.
+            (size, true, true),
+            (size + 8 * CS as u64, true, true),
         ];
-        for (new_size, sparse) in changes {
+        for (new_size, sparse, append) in changes {
             let file = source(if sparse { &[] } else { &[7; 3 * CS] });
             file.set_len(size).unwrap();
             let asked = Cell::new(0);
@@ -240,14 +267,32 @@ mod tests {
                 asked.set(asked.get() + 1);
                 if asked.get() == if sparse { 1 } else { 2 } {
                     file.set_len(new_size).unwrap();
+                    if append {
+                        file.write_all_at(&[7; 5000], new_size).unwrap();
+                    }
                 }
                 false
             };
             let result = copy_raw(&file, size, &image(3 * CS), 0, stop);
             assert!(
                 matches!(result, Err(CopyError::SizeChanged)),
-                "{new_size}: {result:?}"
+                "{new_size} {sparse} {append}: {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ranges_of_data_end_at_the_size() {
+        let file = source(&[7; 3 * CS]);
+        assert_eq!(next_data(&file, 0, CS as u64), Some((0, CS as u64)));
+    }
+
+    #[test]
+    fn devices_with_large_sectors_get_a_warning() {
+        assert_eq!(sector_warning(512), None);
+        let text = sector_warning(4096).unwrap();
+        for part in ["sectors of 4096 bytes", "512", "partition table"] {
+            assert!(text.contains(part), "{text}");
         }
     }
 

@@ -76,10 +76,15 @@ minus 1 MiB. Both UUIDs are random.
 
 `--apfs` writes a GPT with one partition from LBA 40 to the last multiple of 4 KiB before the backup table, as `diskutil` does.
 `mkfs.apfs` creates the volume in a temporary sparse file next to the image, so no root is needed. It accepts containers from
-512 KiB, hence images from 561664 bytes.
+512 KiB, hence images from 561664 bytes. It makes the calling user the owner of the volume's first two directories. `asif`
+changes that to 99:99, for which macOS shows whoever looks, and refuses any volume whose structures are not as expected.
 
 New files are written under a temporary name and appear only when they are complete. `--force` replaces an existing file, but
-never one that is locked, such as an attached image.
+never one that is locked, such as an attached image, and never the source of the data. The new file is exchanged with the old
+one, which is checked once more before it is removed. File systems that cannot exchange files leave a short moment between the
+last check and the replacement.
+
+`from-raw` also reads block devices. If their sectors do not have 512 bytes, it warns that a partition table will not fit.
 
 ### Flow of `mount`
 

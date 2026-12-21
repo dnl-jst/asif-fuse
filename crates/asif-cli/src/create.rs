@@ -12,10 +12,15 @@ use crate::gpt;
 use crate::output::NewFile;
 use crate::system::{self, Host};
 use crate::util::{Failure, Result, human_size, print_error, random_uuid};
+use crate::volume;
 
-const SECTOR: u64 = 512;
+pub const SECTOR: u64 = 512;
 const MAX_SIZE: u64 = CreateOptions::MAX_SECTOR_COUNT * SECTOR;
 const MKFS: &str = "mkfs.apfs";
+/// Owner of a new volume. macOS shows 99 as whoever looks at the file, so everybody can use the
+/// volume, and nothing about this computer is stored. Files that were created on a disk image on
+/// a Mac have it as well.
+const OWNER: volume::Owner = (99, 99);
 
 /// The smallest container that mkfs.apfs of apfsprogs 0.2.1 creates: 128 blocks. It calls
 /// anything below "such tiny containers".
@@ -162,12 +167,19 @@ fn add_volume(image: &Image, name: &str, new: &NewFile, target: &Path) -> Result
         name.as_ref(),
         raw.path().as_os_str(),
     ];
-    let result = system::run(&Host::new(), &command, MKFS_LIMIT);
-    // Ctrl-C also ends the program, which is not its failure.
+    let result = system::run_until(&command, MKFS_LIMIT, &|| new.is_interrupted());
+    // Whether the signal has reached the program as well or we have ended it.
     if new.is_interrupted() {
         return Ok(false);
     }
     result?;
+    let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
+    volume::change_owner(raw.as_file(), (uid.as_raw(), gid.as_raw()), OWNER).map_err(|e| {
+        Failure::at(
+            target,
+            format!("cannot set the owner of the volume that {MKFS} has created: {e}"),
+        )
+    })?;
     match copy_raw(raw.as_file(), size, image, start, || new.is_interrupted()) {
         Ok(()) => Ok(true),
         Err(CopyError::Interrupted) => Ok(false),

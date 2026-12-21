@@ -8,6 +8,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use tempfile::{Builder, NamedTempFile};
 
@@ -19,8 +21,10 @@ pub struct NewFile<'a> {
     target: &'a Path,
     force: bool,
     tmp: NamedTempFile,
-    /// The file that will be replaced, locked so that nobody starts to use it meanwhile.
-    replaced: Option<File>,
+    /// The file with the data, which must never be replaced.
+    source: Option<FileId>,
+    /// Files that may be replaced, locked so that nobody starts to use them meanwhile.
+    held: Vec<File>,
     /// Number of the termination signal that arrived, or 0.
     signal: Arc<AtomicUsize>,
 }
@@ -31,8 +35,13 @@ impl<'a> NewFile<'a> {
     ///
     /// From now on termination signals only show up in [`is_interrupted`](Self::is_interrupted).
     pub fn new(target: &'a Path, source: Option<&Metadata>, force: bool) -> Result<Self> {
-        check_target(target, source, force)?;
-        let replaced = if force { reserve(target)? } else { None };
+        let source = source.map(id);
+        check_target(target, target, source, force)?;
+        let held = if force {
+            reserve(target, target)?
+        } else {
+            None
+        };
 
         // Registered before the temporary file exists, so a signal can never leave it behind.
         let signal = Arc::new(AtomicUsize::new(0));
@@ -55,7 +64,8 @@ impl<'a> NewFile<'a> {
             target,
             force,
             tmp,
-            replaced,
+            source,
+            held: held.into_iter().collect(),
             signal,
         })
     }
@@ -92,24 +102,27 @@ impl<'a> NewFile<'a> {
 
     /// Save the complete file and give it its name. Not successful if a signal came before.
     pub fn finish(self) -> Result<ExitCode> {
-        let target = self.target;
+        self.finish_with(exchange)
+    }
+
+    fn finish_with(
+        mut self,
+        exchange: impl Fn(&Path, &Path) -> rustix::io::Result<()>,
+    ) -> Result<ExitCode> {
+        let (target, force) = (self.target, self.force);
         self.file()
             .sync_all()
             .map_err(|e| Failure::at(target, format!("cannot sync: {e}")))?;
         if self.is_interrupted() {
             return Ok(self.interrupted());
         }
-        // Somebody may have put another file there meanwhile, and be using it.
-        let _also_replaced = if self.force && !is_at(self.replaced.as_ref(), target) {
-            check_target(target, None, true)?;
-            reserve(target)?
+        if force {
+            // Somebody may have put another file there meanwhile, and be using it.
+            self.check_replaced(target)?;
+            self.replace(exchange)?;
         } else {
-            None
-        };
-        commit(self.tmp, target, self.force).map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => already_exists(target),
-            _ => Failure::at(target, format!("cannot move the result into place: {e}")),
-        })?;
+            create(self.tmp, target)?;
+        }
         // Make the new directory entry durable as well.
         let dir = File::open(directory(target));
         dir.and_then(|d| d.sync_all()).map_err(|e| {
@@ -119,6 +132,62 @@ impl<'a> NewFile<'a> {
             )
         })?;
         Ok(ExitCode::SUCCESS)
+    }
+
+    /// Check that the file at `path`, which is the target or was it until now, may be replaced.
+    fn check_replaced(&mut self, path: &Path) -> Result<()> {
+        check_target(path, self.target, self.source, true)?;
+        let now = fs::metadata(path).ok().as_ref().map(id);
+        let mut held = self.held.iter().filter_map(|f| f.metadata().ok());
+        if now.is_none() || held.any(|m| Some(id(&m)) == now) {
+            return Ok(());
+        }
+        self.held.extend(reserve(path, self.target)?);
+        Ok(())
+    }
+
+    /// Put the new file in the place of the target, if there is one, and remove that.
+    ///
+    /// The two are exchanged first, so that what was really there can be checked before it is
+    /// gone. If it must not be replaced, it goes back. A crash in between can leave it under the
+    /// temporary name.
+    fn replace(mut self, exchange: impl Fn(&Path, &Path) -> rustix::io::Result<()>) -> Result<()> {
+        let target = self.target;
+        let failed = |e| Failure::at(target, format!("cannot move the result into place: {e}"));
+        match exchange(self.tmp.path(), target) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => return create(self.tmp, target),
+            // The file system cannot do it. What gets to the target between the check in `finish`
+            // and here is lost.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                return self
+                    .tmp
+                    .persist(target)
+                    .map(drop)
+                    .map_err(|e| failed(e.error));
+            }
+            Err(e) => return Err(failed(e.into())),
+        }
+        let old = self.tmp.path().to_owned();
+        let Err(refused) = self.check_replaced(&old) else {
+            // Now the temporary name is that of the old file, which goes with it.
+            return self.tmp.close().map_err(|e| {
+                let reason = "was written completely, but the file that it replaces is still at";
+                Failure::at(target, format!("{reason} {}: {e}", old.display()))
+            });
+        };
+        let own = self.file().metadata().as_ref().map(id).ok();
+        let back = exchange(&old, target);
+        let there = fs::symlink_metadata(&old).as_ref().map(id).ok();
+        if back.is_err() || own.is_none() || there != own {
+            // By no means may dropping the temporary file delete what is not ours.
+            let _ = self.tmp.keep();
+            let old = old.display();
+            return Err(Failure::Message(format!(
+                "{refused}. While moving it back something went wrong; look for it at {old}"
+            )));
+        }
+        Err(refused)
     }
 }
 
@@ -138,73 +207,73 @@ fn is_ignored(signal: i32) -> bool {
     mask.is_some_and(|m| m >> (signal - 1) & 1 == 1)
 }
 
-/// Move the finished temporary file to `target`. Without `force` an existing target is never
-/// replaced, even one that appeared after the caller last looked.
-fn commit(tmp: NamedTempFile, target: &Path, force: bool) -> io::Result<()> {
-    let result = if force {
-        tmp.persist(target)
-    } else {
-        tmp.persist_noclobber(target)
-    };
+fn exchange(a: &Path, b: &Path) -> rustix::io::Result<()> {
+    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)
+}
+
+/// Move the finished temporary file to `target`, which must not exist, not even if it has
+/// appeared since the caller last looked.
+fn create(tmp: NamedTempFile, target: &Path) -> Result<()> {
     // On failure the error owns the temporary file and removes it when dropped.
-    result.map(drop).map_err(|e| e.error)
+    let result = tmp.persist_noclobber(target).map(drop);
+    result.map_err(|e| match e.error.kind() {
+        io::ErrorKind::AlreadyExists => already_exists(target),
+        _ => Failure::at(
+            target,
+            format!("cannot move the result into place: {}", e.error),
+        ),
+    })
+}
+
+/// Device and inode: the same for all names of a file.
+type FileId = (u64, u64);
+
+fn id(m: &Metadata) -> FileId {
+    (m.dev(), m.ino())
 }
 
 fn already_exists(target: &Path) -> Failure {
     Failure::at(target, "already exists (use --force to replace it)")
 }
 
-/// Refuse targets that must not be written; the final move re-checks atomically.
-fn check_target(target: &Path, source: Option<&Metadata>, force: bool) -> Result<()> {
+/// Refuse to write to `path` if something there must not be replaced. Messages say `name`.
+fn check_target(path: &Path, name: &Path, source: Option<FileId>, force: bool) -> Result<()> {
     // Follows symlinks: a link to the source or to a device counts as that file.
-    match fs::metadata(target) {
+    match fs::metadata(path) {
         Ok(m) => {
-            if source.is_some_and(|s| is_same(s, &m)) {
-                return Err(Failure::at(target, "is the same file as the source"));
+            if source == Some(id(&m)) {
+                return Err(Failure::at(name, "is the same file as the source"));
             }
             if !m.is_file() {
-                return Err(Failure::at(target, "exists and is not a regular file"));
+                return Err(Failure::at(name, "exists and is not a regular file"));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Failure::at(target, e)),
+        Err(e) => return Err(Failure::at(name, e)),
     }
-    match fs::symlink_metadata(target) {
-        Ok(_) if !force => Err(already_exists(target)),
+    match fs::symlink_metadata(path) {
+        Ok(_) if !force => Err(already_exists(name)),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Failure::at(target, e)),
+        Err(e) => Err(Failure::at(name, e)),
     }
 }
 
-fn is_same(a: &Metadata, b: &Metadata) -> bool {
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-/// Lock the existing file `target` before it is replaced. Fails if it is an attached image: its
-/// server would go on with a file that nobody can reach any more.
-fn reserve(target: &Path) -> Result<Option<File>> {
-    let file = match File::open(target) {
+/// Lock the existing file at `path` before it is replaced. Fails if it is an attached image: its
+/// server would go on with a file that nobody can reach any more. Messages say `name`.
+fn reserve(path: &Path, name: &Path) -> Result<Option<File>> {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             let reason = format!("cannot find out whether it is in use: {e}");
-            return Err(Failure::at(target, reason));
+            return Err(Failure::at(name, reason));
         }
     };
     match file.try_lock() {
-        Err(TryLockError::WouldBlock) => Err(open_failure(target, asif::Error::Locked)),
+        Err(TryLockError::WouldBlock) => Err(open_failure(name, asif::Error::Locked)),
         // Where files cannot be locked, nobody has done so.
         Ok(()) | Err(TryLockError::Error(_)) => Ok(Some(file)),
-    }
-}
-
-/// Whether `target` still is `file`, or still does not exist if that is `None`.
-fn is_at(file: Option<&File>, target: &Path) -> bool {
-    match (file, fs::metadata(target)) {
-        (Some(file), Ok(now)) => file.metadata().is_ok_and(|m| is_same(&m, &now)),
-        (None, Err(e)) => e.kind() == io::ErrorKind::NotFound,
-        _ => false,
     }
 }
 
@@ -213,44 +282,161 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn tmp_in(dir: &Path) -> NamedTempFile {
-        let mut t = NamedTempFile::new_in(dir).unwrap();
-        t.write_all(b"new").unwrap();
-        t
+    /// A new file with content for `target`; returns after all checks but the last.
+    fn written<'a>(target: &'a Path, source: Option<&Metadata>, force: bool) -> NewFile<'a> {
+        let new = NewFile::new(target, source, force).unwrap();
+        new.file().write_all(b"new").unwrap();
+        new
     }
 
     #[test]
-    fn commit_without_force_never_replaces_an_existing_target() {
+    fn create_never_replaces_an_existing_target() {
         let d = tempfile::tempdir().unwrap();
         let target = d.path().join("t");
+        let new = written(&target, None, false);
         fs::write(&target, b"old").unwrap();
-        let e = commit(tmp_in(d.path()), &target, false).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        let e = create(new.tmp, &target).unwrap_err().to_string();
+        assert!(e.contains("already exists"), "{e}");
         assert_eq!(fs::read(&target).unwrap(), b"old");
-        assert_eq!(
-            fs::read_dir(d.path()).unwrap().count(),
-            1,
-            "temp file removed"
-        );
-    }
-
-    #[test]
-    fn commit_without_force_creates_a_missing_target() {
-        let d = tempfile::tempdir().unwrap();
-        let target = d.path().join("t");
-        commit(tmp_in(d.path()), &target, false).unwrap();
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+        fs::remove_file(&target).unwrap();
+        create(written(&target, None, false).tmp, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn commit_with_force_replaces_the_target() {
+    fn replace_puts_the_new_file_in_place_of_any_other() {
         let d = tempfile::tempdir().unwrap();
-        let target = d.path().join("t");
-        fs::write(&target, b"old").unwrap();
-        commit(tmp_in(d.path()), &target, true).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+        let (target, other) = (d.path().join("t"), d.path().join("o"));
+        fs::write(&other, b"other").unwrap();
+        for old in ["nothing", "file", "symlink", "dangling"] {
+            match old {
+                "nothing" => {}
+                "file" => fs::write(&target, b"old").unwrap(),
+                "symlink" => std::os::unix::fs::symlink(&other, &target).unwrap(),
+                _ => std::os::unix::fs::symlink("nowhere", &target).unwrap(),
+            }
+            written(&target, None, true).replace(exchange).unwrap();
+            assert!(fs::symlink_metadata(&target).unwrap().is_file(), "{old}");
+            assert_eq!(fs::read(&target).unwrap(), b"new", "{old}");
+            assert_eq!(fs::read(&other).unwrap(), b"other", "{old}");
+            assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2, "{old}");
+            fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
+    fn replace_works_where_files_cannot_be_exchanged() {
+        for error in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
+            let d = tempfile::tempdir().unwrap();
+            let target = d.path().join("t");
+            fs::write(&target, b"old").unwrap();
+            let new = written(&target, None, true);
+            new.replace(|_, _| Err(error)).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// Without the exchange, everything depends on the check before it.
+    #[test]
+    fn the_source_is_not_replaced_where_files_cannot_be_exchanged() {
+        for way in WAYS {
+            let d = tempfile::tempdir().unwrap();
+            let (target, source) = (d.path().join("t"), d.path().join("s"));
+            fs::write(&source, b"source").unwrap();
+            let meta = fs::metadata(&source).unwrap();
+            let new = written(&target, Some(&meta), true);
+            put_source_at(&target, &source, way);
+            let e = new.finish_with(|_, _| Err(Errno::INVAL)).unwrap_err();
+            assert!(e.to_string().contains("same file as the source"), "{e}");
+            assert_eq!(fs::read(&target).unwrap(), b"source", "{way}");
+        }
+    }
+
+    /// Neither the source nor a third file that comes in between is ever deleted.
+    #[test]
+    fn replace_keeps_what_cannot_be_moved_back() {
+        for third in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (target, source) = (d.path().join("t"), d.path().join("s"));
+            fs::write(&source, b"source").unwrap();
+            let meta = fs::metadata(&source).unwrap();
+            let new = written(&target, Some(&meta), true);
+            fs::rename(&source, &target).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let e = new.replace(|a, b| {
+                calls.set(calls.get() + 1);
+                match (calls.get(), third) {
+                    (1, _) => return exchange(a, b),
+                    (_, false) => return Err(Errno::IO),
+                    _ => {}
+                }
+                fs::write(d.path().join("x"), b"third").unwrap();
+                fs::rename(d.path().join("x"), b).unwrap();
+                exchange(a, b)
+            });
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("same file as the source"), "{e}");
+            assert!(e.contains("look for it at"), "{e}");
+            let files = fs::read_dir(d.path()).unwrap();
+            let mut found: Vec<_> = files
+                .map(|f| fs::read(f.unwrap().path()).unwrap())
+                .collect();
+            found.sort();
+            let other: &[u8] = if third { b"third" } else { b"new" };
+            let mut want = [&b"source"[..], other];
+            want.sort();
+            assert_eq!(found, want);
+        }
+    }
+
+    /// What gets to the target after the last check goes back there.
+    #[test]
+    fn replace_gives_back_what_must_not_be_replaced() {
+        for what in ["move", "hard link", "symlink", "in use", "directory"] {
+            let d = tempfile::tempdir().unwrap();
+            let (target, source) = (d.path().join("t"), d.path().join("s"));
+            fs::write(&source, b"source").unwrap();
+            let meta = fs::metadata(&source).unwrap();
+            let new = written(&target, Some(&meta), true);
+            let mut user = None;
+            let reason = match what {
+                "in use" => {
+                    fs::write(&target, b"source").unwrap();
+                    let file = File::open(&target).unwrap();
+                    file.try_lock_shared().unwrap();
+                    user = Some(file);
+                    "locked by another process"
+                }
+                "directory" => {
+                    fs::create_dir(&target).unwrap();
+                    fs::write(target.join("x"), b"").unwrap();
+                    "not a regular file"
+                }
+                way => {
+                    put_source_at(&target, &source, way);
+                    "is the same file as the source"
+                }
+            };
+            let before = fs::symlink_metadata(&target).unwrap();
+            if exchange(&target, &target) == Err(Errno::INVAL) {
+                crate::common::skip("the temporary directory cannot exchange files");
+                return;
+            }
+            let e = new.replace(exchange).unwrap_err().to_string();
+            assert!(e.contains(reason), "{what}: {e}");
+            assert!(e.starts_with(target.to_str().unwrap()), "{what}: {e}");
+            let after = fs::symlink_metadata(&target).unwrap();
+            assert_eq!(id(&after), id(&before), "{what}");
+            if what != "directory" {
+                assert_eq!(fs::read(&target).unwrap(), b"source", "{what}");
+            }
+            let left = fs::read_dir(d.path()).unwrap().count();
+            assert_eq!(left, if what == "move" { 1 } else { 2 }, "{what}");
+            drop(user);
+        }
     }
 
     /// Before anything is copied, which can take long.
@@ -272,6 +458,8 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "still locked");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        // Unlike closing it, this also ends copies of the lock.
+        file.unlock().unwrap();
     }
 
     fn finish_error(new: NewFile<'_>) -> String {
@@ -316,6 +504,38 @@ mod tests {
             fs::remove_file(&target).unwrap();
         }
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    /// How the source of the data can get to the target while it is copied.
+    const WAYS: [&str; 3] = ["move", "hard link", "symlink"];
+
+    fn put_source_at(target: &Path, source: &Path, way: &str) {
+        match way {
+            "move" => fs::rename(source, target),
+            "hard link" => fs::hard_link(source, target),
+            _ => std::os::unix::fs::symlink(source, target),
+        }
+        .unwrap();
+    }
+
+    #[test]
+    fn the_source_is_not_replaced_even_if_it_gets_there_meanwhile() {
+        for way in WAYS {
+            let d = tempfile::tempdir().unwrap();
+            let (target, source) = (d.path().join("t"), d.path().join("s"));
+            fs::write(&source, b"source").unwrap();
+            let meta = fs::metadata(&source).unwrap();
+            let new = NewFile::new(&target, Some(&meta), true).unwrap();
+            put_source_at(&target, &source, way);
+            let e = finish_error(new);
+            assert!(
+                e.contains("t: is the same file as the source"),
+                "{way}: {e}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"source", "{way}");
+            let left = fs::read_dir(d.path()).unwrap().count();
+            assert_eq!(left, if way == "move" { 1 } else { 2 }, "{way}");
+        }
     }
 
     #[test]

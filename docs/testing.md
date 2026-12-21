@@ -139,13 +139,22 @@ What that means on a Mac (expected from the documented behaviour of macOS, not t
 
 The layout of new images is compared byte by byte with both sample images as part of `cargo test`: the header, the directory copy that Apple has not replaced since, the metadata and their table and bitmap, and the partition table. `cargo test` also runs `sfdisk --verify` on the partition table and `apfsck` on volumes of `mkfs.apfs`, if these programs are installed.
 
+### What `mkfs.apfs` stores about the computer
+
+Found by comparing two volumes with the same UUIDs that different users had created under different host names, with apfsprogs 0.2.1. Only the following differs:
+
+- the user and group who call it, as the owner of the two directories that a volume begins with, `root` and `private-dir`. `asif create` changes both to 99:99 before the volume gets into the image, so that everybody can write to it. In the sample images, the files and folders that were created on the Mac have 99:99, but these two directories have 0:0;
+- the time of creation. It stays.
+
+It also stores its own name, `mkapfs by eafer ()`, which stays, and random UUIDs. Host name, user name and paths are not in it.
+
 **Pending**: the following tests in `tests/mount_root.rs` need root and have not been run yet. `sudo scripts/root-tests.sh root-tests.log` includes them.
 
 | Test | Checks | Result |
 |---|---|---|
-| `a_new_apfs_volume_can_be_used` | `asif create --size 300m --apfs`, mounted writable twice, files compared after each mount, `asif check`, `apfsck`, counts of free blocks | pending |
+| `a_new_apfs_volume_can_be_used` | `asif create --size 300m --apfs`, mounted writable twice, files compared after each mount, `asif check`, `apfsck`, counts of free blocks, owners with and without `--keep-owner` | pending |
 | `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | pending |
-| `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target | pending |
+| `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target; a warning for sectors of 4096 bytes | pending |
 
 **Pending**: no Mac has opened a new image yet. Until then `asif create` and `asif from-raw` say so.
 

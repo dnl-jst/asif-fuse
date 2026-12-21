@@ -100,6 +100,8 @@ fn wait_until_free(file: &Path) {
         assert!(Instant::now() < deadline, "still locked");
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Unlike closing it, this also ends copies of the lock.
+    file.unlock().unwrap();
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -1064,6 +1066,105 @@ fn judge_apfs(dir: &Path, image: &Path) -> Vec<u8> {
     }
     fs::remove_file(dir.join("judge.raw")).unwrap();
     content
+}
+
+/// Identifier, uid and gid of every inode in a new APFS container, by way of the superblock, the
+/// object map, the volume, its object map and the catalog.
+fn stored_owners(container: &[u8]) -> Vec<(u64, u32, u32)> {
+    let le = |at: usize, len: usize| {
+        let bytes = container[at..at + len].iter().rev();
+        bytes.fold(0u64, |n, &b| n << 8 | u64::from(b))
+    };
+    // The only entry of an object map: its value ends before the 40 bytes at the end.
+    let resolve = |map: u64| {
+        let tree = le(map as usize * 4096 + 48, 8) as usize;
+        le(tree * 4096 + 4096 - 48, 8)
+    };
+    let volume = resolve(le(160, 8)) as usize * 4096;
+    assert_eq!(&container[volume + 32..volume + 36], b"APSB");
+    let node = resolve(le(volume + 128, 8)) as usize * 4096;
+    let toc = node + 56 + le(node + 40, 2) as usize;
+    let keys = toc + le(node + 42, 2) as usize;
+    let mut found = vec![];
+    for entry in (0..le(node + 36, 4) as usize).map(|n| toc + 8 * n) {
+        let key = le(keys + le(entry, 2) as usize, 8);
+        if key >> 60 == 3 {
+            let value = node + 4096 - 40 - le(entry + 4, 2) as usize;
+            let [uid, gid] = [72, 76].map(|at| le(value + at, 4) as u32);
+            found.push((key << 4 >> 4, uid, gid));
+        }
+    }
+    found
+}
+
+/// The owner that macOS shows as whoever looks at a file.
+const NOBODY_IN_PARTICULAR: [(u64, u32, u32); 2] = [(2, 99, 99), (3, 99, 99)];
+
+#[test]
+fn new_volumes_do_not_belong_to_the_user_who_created_them() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    let (user, root) = (d.path().join("user.asif"), d.path().join("root.asif"));
+    let r = create(&user, &["--size", "3m", "--apfs", "A"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let content = judge_apfs(d.path(), &user);
+    assert_eq!(stored_owners(&content), NOBODY_IN_PARTICULAR);
+    let script = "\"$asif\" create --size 3m --apfs A root.asif";
+    if in_namespace(d.path(), script).is_some() {
+        let content = judge_apfs(d.path(), &root);
+        assert_eq!(stored_owners(&content), NOBODY_IN_PARTICULAR);
+    }
+}
+
+#[test]
+fn a_volume_that_is_not_understood_leaves_no_image() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    fs::create_dir(d.path().join("out")).unwrap();
+    // Does nothing, but successfully.
+    let script = r#"
+        printf '#!/bin/sh\n' > fake; chmod 755 fake
+        mount --bind fake "$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v mkfs.apfs)"
+        "$asif" create --size 1m --apfs A out/a.asif; echo "code $?"; ls -A out
+    "#;
+    let Some((out, err)) = in_namespace(d.path(), script) else {
+        return;
+    };
+    assert_eq!(out, "code 1\n", "{err}");
+    assert!(err.contains("out/a.asif: cannot set the owner"), "{err}");
+    assert!(err.contains("container superblock"), "{err}");
+}
+
+#[test]
+fn a_signal_ends_a_slow_mkfs_apfs_at_once() {
+    if !installed("mkfs.apfs") {
+        return;
+    }
+    let d = tmp();
+    fs::create_dir(d.path().join("out")).unwrap();
+    // Only asif gets the signal, not the program.
+    let script = r#"
+        printf '%s\n' '#!/bin/sh' "echo \$\$ > $PWD/pid" "kill -\$(cat $PWD/signal) \$PPID" 'exec sleep 20' > fake
+        chmod 755 fake
+        mount --bind fake "$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v mkfs.apfs)"
+        for signal in TERM HUP; do
+            echo $signal > signal
+            (trap - HUP; exec "$asif" create --size 1m --apfs A out/a.asif); echo "code $?"
+            ls -A out; kill -0 "$(cat pid)" 2>/dev/null && echo "still running"
+        done
+        :
+    "#;
+    let begin = Instant::now();
+    let Some((out, err)) = in_namespace(d.path(), script) else {
+        return;
+    };
+    let took = begin.elapsed();
+    assert_eq!(out, "code 143\ncode 129\n", "{err}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
 }
 
 fn contains(data: &[u8], text: &[u8]) -> bool {

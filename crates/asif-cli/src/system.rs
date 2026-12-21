@@ -129,7 +129,7 @@ impl System for Host {
 
     fn run(&self, name: &str, args: &[OsString], limit: Duration) -> io::Result<Output> {
         let path = find_program(name).ok_or(ErrorKind::NotFound)?;
-        run_program(&path, args, limit)
+        run_program(&path, args, limit, &|| false)
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -246,7 +246,13 @@ fn find_program(name: &str) -> Option<PathBuf> {
         })
 }
 
-fn run_program(path: &Path, args: &[OsString], limit: Duration) -> io::Result<Output> {
+/// Run a program to its end, but at most for `limit` and until `stop` returns true.
+fn run_program(
+    path: &Path,
+    args: &[OsString],
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Output> {
     let mut child = Command::new(path)
         .args(args)
         // Root's programs must not follow settings of the calling user.
@@ -266,12 +272,17 @@ fn run_program(path: &Path, args: &[OsString], limit: Duration) -> io::Result<Ou
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= deadline {
+        let stopped = stop();
+        if stopped || Instant::now() >= deadline {
             let _ = child.kill();
             // It only ends once the kernel lets go of it, so nobody waits for that here.
             std::thread::spawn(move || child.wait());
-            let reason = format!("did not finish within {limit:?}");
-            return Err(io::Error::new(ErrorKind::TimedOut, reason));
+            return Err(if stopped {
+                io::Error::new(ErrorKind::Interrupted, "was stopped")
+            } else {
+                let reason = format!("did not finish within {limit:?}");
+                io::Error::new(ErrorKind::TimedOut, reason)
+            });
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -299,11 +310,36 @@ fn collect(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
 
 /// Run a program with its arguments; anything but success is a failure with its messages.
 pub fn run<S: AsRef<OsStr>>(sys: &impl System, command: &[S], limit: Duration) -> Result<Output> {
-    let args: Vec<OsString> = command.iter().map(|a| a.as_ref().to_owned()).collect();
-    let name = args[0].to_string_lossy().into_owned();
-    let output = sys.run(&name, &args[1..], limit).map_err(|e| {
+    let (name, args) = split(command);
+    judge(&name, sys.run(&name, &args, limit))
+}
+
+/// Like [`run`], but the program is killed as soon as `stop` returns true.
+pub fn run_until<S: AsRef<OsStr>>(
+    command: &[S],
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<Output> {
+    let (name, args) = split(command);
+    let path = find_program(&name).ok_or_else(|| ErrorKind::NotFound.into());
+    judge(
+        &name,
+        path.and_then(|path| run_program(&path, &args, limit, stop)),
+    )
+}
+
+fn split<S: AsRef<OsStr>>(command: &[S]) -> (String, Vec<OsString>) {
+    let args = command[1..].iter().map(|a| a.as_ref().to_owned());
+    (
+        command[0].as_ref().to_string_lossy().into_owned(),
+        args.collect(),
+    )
+}
+
+fn judge(name: &str, result: io::Result<Output>) -> Result<Output> {
+    let output = result.map_err(|e| {
         Failure::Message(match e.kind() {
-            ErrorKind::NotFound => not_installed(&name),
+            ErrorKind::NotFound => not_installed(name),
             _ => format!("`{name}` failed: {e}"),
         })
     })?;
@@ -411,6 +447,18 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::TimedOut);
         assert!(e.to_string().contains("did not finish within 200ms"), "{e}");
         assert!(begin.elapsed() < LONG);
+    }
+
+    #[test]
+    fn a_program_ends_when_it_is_no_longer_wanted() {
+        let begin = Instant::now();
+        let stop = || begin.elapsed() > Duration::from_millis(100);
+        let e = run_until(&["sleep", "600"], LONG, &stop).unwrap_err();
+        assert_eq!(e.to_string(), "`sleep` failed: was stopped");
+        assert!(begin.elapsed() < LONG);
+        assert!(run_until(&["true"], LONG, &|| false).unwrap().success);
+        let e = run_until(&["asif-no-such-program"], LONG, &|| false);
+        assert!(e.unwrap_err().to_string().contains("is not installed"));
     }
 
     #[test]

@@ -1632,6 +1632,11 @@ fn use_new_volume(size: &str) {
     f.mount_writable(&[], &image);
     let names = fs::read_dir(&f.mnt).unwrap();
     assert_eq!(names.count(), 0, "a new volume is empty");
+    let owner = |path: &Path| {
+        let m = fs::metadata(path).unwrap();
+        (m.uid(), m.gid())
+    };
+    assert_eq!(owner(&f.mnt), (UID, GID));
     let written = write_many_files(&f.mnt, 0);
     written.verify(&f.mnt);
     assert_eq!(f.unmount_ok(), "");
@@ -1647,6 +1652,9 @@ fn use_new_volume(size: &str) {
 
     // The checksums of another program, over everything.
     f.mount_ok(&[], &image);
+    for path in [f.mnt.clone(), f.mnt.join("new"), f.mnt.join("new/20MB.bin")] {
+        assert_eq!(owner(&path), (UID, GID), "{}", path.display());
+    }
     written.verify(&f.mnt);
     written.verify_names(&f.mnt, "new");
     later.verify(&f.mnt);
@@ -1659,6 +1667,11 @@ fn use_new_volume(size: &str) {
     let copy = f.root.join("20MB.bin");
     fs::write(&copy, pseudo_random(1001, 20 * MIB)).unwrap();
     assert_eq!(sum(&f.mnt.join("new/20MB.bin")), sum(&copy));
+    f.unmount_ok();
+
+    // The root folder belongs to nobody in particular, not to whoever has created the image.
+    f.mount_ok(&["--keep-owner"], &image);
+    assert_eq!(owner(&f.mnt), STORED);
     f.unmount_ok();
     log.finish();
 }
@@ -1706,7 +1719,25 @@ fn block_devices_are_sources_but_never_targets() {
         assert!(r.err.contains("not a regular file"), "{}", r.err);
     }
     assert!(fs::read(&source).unwrap() == content);
-    let r = run(Command::new("losetup").arg("-d").arg(&node));
+    let detach = |node: &Path| {
+        let r = run(Command::new("losetup").arg("-d").arg(node));
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        wait_until("the device is released", || f.loops().is_empty());
+    };
+    detach(&node);
+
+    // Large sectors are copied as they are, with a warning.
+    fs::write(&source, &content[..2 * MIB]).unwrap();
+    let mut c = Command::new("losetup");
+    c.args(["--find", "--show", "--read-only", "--sector-size=4096"]);
+    let r = run(c.arg(&source));
     assert_eq!(r.code, Some(0), "{}", r.err);
-    wait_until("the device is released", || f.loops().is_empty());
+    let node = PathBuf::from(r.out.trim());
+    let r = run(&mut f.command(&[Path::new("from-raw"), Path::new("--force"), &node, &image]));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("sectors of 4096 bytes"), "{}", r.err);
+    let r = run(&mut f.command(&[Path::new("to-raw"), Path::new("--force"), &image, &raw]));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(fs::read(&raw).unwrap() == content[..2 * MIB]);
+    detach(&node);
 }

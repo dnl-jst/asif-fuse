@@ -16,6 +16,7 @@ mod state;
 mod system;
 mod to_raw;
 mod util;
+mod volume;
 
 #[cfg(test)]
 #[path = "../../asif/tests/common/mod.rs"]
