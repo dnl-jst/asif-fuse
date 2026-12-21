@@ -1,0 +1,22 @@
+[package]
+name = "asif-cli"
+description = "Command line tool for Apple Sparse Image Format (ASIF) disk images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "asif"
+path = "src/main.rs"
+
+[dependencies]
+asif = { path = "../asif" }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[dev-dependencies]
+flate2 = "1"
+
+[lints]
+workspace = true
