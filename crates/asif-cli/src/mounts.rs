@@ -2,18 +2,21 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::fs::{AtFlags, CWD, StatxFlags};
+use rustix::fs::{AtFlags, CWD, OFlags, StatxFlags};
 use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
+
+use crate::util::emit;
 
 /// File system type of our mounts in the mount table: `fuse.` plus the subtype.
 const FSTYPE: &[u8] = b"fuse.asif";
@@ -27,7 +30,21 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// The hidden command that runs [`probe`].
 pub const PROBE_COMMAND: &str = "__probe";
 
-const EIO: i32 = Errno::IO.raw_os_error();
+/// Exit code of a [`probe`] that could not ask for a save; the reason is on its standard output.
+/// Error numbers are smaller: Linux has none above 133.
+const NOT_ASKED: u8 = 255;
+
+/// What became of the request to save the changes to a file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveAnswer {
+    Saved,
+    /// The error number of the save itself.
+    Failed(i32),
+    /// The server did not get the request, so this says nothing about the changes.
+    NotAsked(String),
+    /// The caller did not want to wait any longer.
+    NoAnswer,
+}
 
 /// One line of the mount table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +73,13 @@ impl MountEntry {
         self.options.split(|&b| b == b',').next() == Some(b"rw")
     }
 
+    /// The ID of the user who has mounted it, if it is a FUSE file system.
+    pub fn user_id(&self) -> Option<u32> {
+        let mut options = self.options.split(|&b| b == b',');
+        let id = options.find_map(|o| o.strip_prefix(b"user_id="))?;
+        str::from_utf8(id).ok()?.parse().ok()
+    }
+
     /// Whether it is a FUSE file system. Those have no device number of their own origin; only
     /// `source` tells where the content comes from.
     pub fn is_fuse(&self) -> bool {
@@ -65,8 +89,7 @@ impl MountEntry {
     /// Whether it is a FUSE file system that root has mounted. Every user can mount one and call
     /// its source whatever they like, but the kernel tells who it was.
     pub fn is_fuse_of_root(&self) -> bool {
-        let mut options = self.options.split(|&b| b == b',');
-        self.is_fuse() && options.any(|o| o == b"user_id=0")
+        self.is_fuse() && self.user_id() == Some(0)
     }
 }
 
@@ -135,31 +158,60 @@ pub fn topmost(target: &Path) -> io::Result<Option<MountEntry>> {
 /// Whether the FUSE mount at `path` has lost its server. Asks the file system itself, because
 /// cached attributes outlive the server. One that does not answer in time is not dead.
 pub fn is_dead(path: &Path) -> bool {
-    ask(path, false, |waited| waited < ANSWER_TIMEOUT) == Some(Errno::NOTCONN.raw_os_error())
+    let answer = ask(None, path, |waited| waited < ANSWER_TIMEOUT);
+    answer.is_some_and(|(code, _)| code == Errno::NOTCONN.raw_os_error())
 }
 
-/// Have a process of its own [`probe`] the file `path` and return the error number, 0 for none.
-/// Asks `go_on` with the time that has passed whether to keep waiting. `None` if it did not or
-/// if there is no answer for another reason.
+/// Have the server of the file `path`, which must be on `device`, save all changes to it. Asks
+/// `go_on` again and again, with the time that has passed, whether to keep waiting.
+pub fn save(path: &Path, device: &str, go_on: impl FnMut(Duration) -> bool) -> SaveAnswer {
+    match ask(Some(device), path, go_on) {
+        None => SaveAnswer::NoAnswer,
+        Some((0, _)) => SaveAnswer::Saved,
+        Some((code, reason)) if code == i32::from(NOT_ASKED) => SaveAnswer::NotAsked(reason),
+        Some((code, _)) => SaveAnswer::Failed(code),
+    }
+}
+
+/// Have a process of its own [`probe`] the file `path` and return its exit code and output.
+/// `None` if `go_on` did not want to wait any longer.
 ///
 /// Once a server has taken a request and does not answer it, nothing ends the thread that waits
 /// for it, not even SIGKILL, and a process only ends together with all its threads. That can
 /// happen to a server that is merely being stopped, so no command must ask such a question itself.
-pub fn ask(path: &Path, save: bool, mut go_on: impl FnMut(Duration) -> bool) -> Option<i32> {
-    let mut probe = Command::new(std::env::current_exe().ok()?)
-        .arg(PROBE_COMMAND)
-        .args(save.then_some("--save"))
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+fn ask(
+    save: Option<&str>,
+    path: &Path,
+    mut go_on: impl FnMut(Duration) -> bool,
+) -> Option<(i32, String)> {
+    let failed = |e: io::Error| Some((i32::from(NOT_ASKED), format!("cannot run a process: {e}")));
+    let command = std::env::current_exe().and_then(|asif| {
+        Command::new(asif)
+            .arg(PROBE_COMMAND)
+            .args(save.map(|device| format!("--save={device}")))
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    let mut probe = match command {
+        Ok(probe) => probe,
+        Err(e) => return failed(e),
+    };
     let begin = Instant::now();
     while go_on(begin.elapsed()) {
-        match probe.try_wait().ok()? {
-            None => std::thread::sleep(Duration::from_millis(5)),
-            Some(status) => return status.code(),
+        match probe.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(Some(status)) => {
+                let mut text = String::new();
+                let _ = probe.stdout.take()?.read_to_string(&mut text);
+                let Some(code) = status.code() else {
+                    return failed(io::Error::other(status.to_string()));
+                };
+                return Some((code, text));
+            }
+            Err(e) => return failed(e),
         }
     }
     // Takes effect at the latest when the server answers or ends. Do not wait for that.
@@ -167,18 +219,39 @@ pub fn ask(path: &Path, save: bool, mut go_on: impl FnMut(Duration) -> bool) -> 
     None
 }
 
-/// The process behind [`ask`]: access the file system at `path`, or save the changes to the file
-/// at `path`, and exit with the error number.
-pub fn probe(path: &Path, save: bool) -> ExitCode {
-    let result = if save {
-        let file = File::options().write(true).open(path);
-        file.and_then(|f| f.sync_all())
-    } else {
-        rustix::fs::statfs(path).map(drop).map_err(Into::into)
+/// The process behind [`ask`]: access the file system at `path`, or with `save` the changes to
+/// the file at `path` on that device, and exit with the error number.
+pub fn probe(path: &Path, save: Option<&str>) -> ExitCode {
+    let result = match save {
+        None => rustix::fs::statfs(path).map(drop).map_err(Into::into),
+        Some(device) => match open_on(path, device) {
+            Ok(file) => file.sync_all(),
+            Err(reason) => {
+                let _ = emit(reason);
+                return ExitCode::from(NOT_ASKED);
+            }
+        },
     };
-    let errno = result.map_or_else(|e| e.raw_os_error().unwrap_or(EIO), |()| 0);
-    // Linux has no error numbers above 133.
-    ExitCode::from(u8::try_from(errno).unwrap_or(u8::MAX))
+    let code = |e: io::Error| e.raw_os_error().and_then(|n| u8::try_from(n).ok());
+    let failure = Errno::IO.raw_os_error() as u8;
+    ExitCode::from(result.map_or_else(|e| code(e).unwrap_or(failure), |()| 0))
+}
+
+/// Open the file `path` for writing, but only if it is on `device`. The directory may have
+/// changed hands since the caller has looked at it.
+fn open_on(path: &Path, device: &str) -> Result<File, String> {
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::options()
+        .write(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let found = file.metadata().map_err(|e| e.to_string())?.dev();
+    let (major, minor) = (rustix::fs::major(found), rustix::fs::minor(found));
+    if format!("{major}:{minor}") != device {
+        return Err("something else is mounted there now".into());
+    }
+    Ok(file)
 }
 
 /// One particular mount. The only way to unmount anything here, because paths, device numbers and
@@ -247,6 +320,12 @@ impl MountIdentity {
     /// Whether the mount has lost its server, see [`is_dead`].
     pub fn is_dead(&self) -> bool {
         is_dead(&self.entry.point)
+    }
+
+    /// Whether the server answers questions, even if it is busy with something else.
+    pub fn answers(&self) -> bool {
+        let answer = ask(None, &self.entry.point, |waited| waited < ANSWER_TIMEOUT);
+        answer.is_some_and(|(code, _)| code == 0)
     }
 
     /// Unmount it, but only if nothing uses it. The error is a reason for the user.
@@ -476,9 +555,46 @@ broken line
 
     #[test]
     fn ordinary_directories_are_not_dead() {
-        assert_eq!(probe(Path::new("/"), false), ExitCode::SUCCESS);
-        let missing = probe(Path::new("/does/not/exist"), false);
+        assert_eq!(probe(Path::new("/"), None), ExitCode::SUCCESS);
+        let missing = probe(Path::new("/does/not/exist"), None);
         assert_eq!(missing, ExitCode::from(2));
+    }
+
+    #[test]
+    fn only_the_expected_file_is_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("file");
+        std::fs::write(&path, "x").unwrap();
+        let dev = std::fs::metadata(&path).unwrap().dev();
+        let device = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
+        open_on(&path, &device).unwrap();
+        assert_eq!(probe(&path, Some(&device)), ExitCode::SUCCESS);
+        let refused = |path: &Path, device: &str, reason: &str| {
+            let e = open_on(path, device).unwrap_err();
+            assert!(e.contains(reason), "{e}");
+            assert_eq!(probe(path, Some(device)), ExitCode::from(NOT_ASKED));
+        };
+        refused(&path, "0:0", "something else is mounted");
+        refused(&d.path().join("missing"), &device, "No such file");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        refused(&link, &device, "symbolic links");
+        // Opening it would wait for a reader.
+        let pipe = d.path().join("pipe");
+        let mode = rustix::fs::Mode::RWXU;
+        rustix::fs::mknodat(CWD, &pipe, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+        refused(&pipe, &device, "No such device");
+    }
+
+    #[test]
+    fn the_user_of_a_fuse_mount_is_found() {
+        let user = |options: &str| {
+            let line = format!("36 35 0:98 / /mnt rw - fuse.asif asif {options}");
+            parse(line.as_bytes())[0].user_id()
+        };
+        assert_eq!(user("rw,user_id=1000,group_id=100"), Some(1000));
+        assert_eq!(user("rw,user_id=0"), Some(0));
+        assert_eq!(user("rw,group_id=100"), None);
     }
 
     #[test]
@@ -511,7 +627,7 @@ broken line
         let check = || [&ours, &old_kernel, &other_id, &other_entry].map(|m| m.is_visible());
 
         assert!(ours.is_connected());
-        assert_eq!(probe(&path, false), ExitCode::SUCCESS);
+        assert_eq!(probe(&path, None), ExitCode::SUCCESS);
         assert_eq!(check(), [true, true, false, false]);
         for m in [&other_id, &other_entry] {
             for result in [m.unmount(), m.detach()] {
@@ -521,7 +637,7 @@ broken line
         assert!(topmost(&path).unwrap().is_some(), "nothing was unmounted");
 
         guard.abort();
-        assert_eq!(probe(&path, false), ExitCode::from(107));
+        assert_eq!(probe(&path, None), ExitCode::from(107));
         // The numbers prove nothing any more, so without unique IDs it counts as gone.
         assert!(!ours.is_connected());
         assert_eq!(check(), [known, false, false, false]);

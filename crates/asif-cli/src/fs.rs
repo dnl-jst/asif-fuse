@@ -42,6 +42,8 @@ pub struct Disk<S: Storage = FileStorage> {
     writable: bool,
     /// The failure that ended all writing.
     cause: OnceLock<String>,
+    /// Why changes that no program can be told about are lost.
+    lost: OnceLock<String>,
 }
 
 /// Why changes are not saved. The reason names the image.
@@ -60,6 +62,7 @@ impl<S: Storage> Disk<S> {
             path,
             writable,
             cause: OnceLock::new(),
+            lost: OnceLock::new(),
         }
     }
 
@@ -77,7 +80,12 @@ impl<S: Storage> Disk<S> {
         self.image.is_dirty()
     }
 
-    /// Make all changes durable.
+    /// Whether some changes are gone for good, although the image can still be written.
+    pub fn has_lost_changes(&self) -> bool {
+        self.lost.get().is_some()
+    }
+
+    /// Make all changes durable. Fails for ever once changes are lost, but saves the others.
     pub fn save(&self) -> Result<(), Unsaved> {
         self.flush().map_err(|e| {
             let path = self.path.display();
@@ -92,7 +100,17 @@ impl<S: Storage> Disk<S> {
                 reason: format!("the last changes to {path} could not be saved: {cause}"),
                 can_retry: false,
             }
-        })
+        })?;
+        match self.lost.get() {
+            None => Ok(()),
+            Some(cause) => Err(Unsaved {
+                reason: format!(
+                    "changes to {} made through a memory mapping are lost: {cause}",
+                    self.path.display()
+                ),
+                can_retry: false,
+            }),
+        }
     }
 
     /// Change the image without the file system, so that no `close` saves it.
@@ -215,8 +233,21 @@ impl<S: Storage> DiskFs<S> {
 
 /// Requests that change the image. They fail with the error number for the caller.
 impl<S: Storage> DiskFs<S> {
-    fn write_disk(&self, offset: u64, data: &[u8], flags: OpenFlags) -> Result<(), Errno> {
+    /// `from_cache` tells that the kernel writes back a page that a program has changed through a
+    /// memory mapping. It drops the page whatever the answer is, and usually nobody learns of it.
+    fn write_disk(
+        &self,
+        offset: u64,
+        data: &[u8],
+        flags: OpenFlags,
+        from_cache: bool,
+    ) -> Result<(), Errno> {
         let written = self.disk.image.write_at(data, offset);
+        if let Err(e) = &written
+            && from_cache
+        {
+            let _ = self.disk.lost.set(e.to_string());
+        }
         self.disk.noted(written).map_err(errno)?;
         // The kernel usually asks for that itself, but does not promise to.
         let synchronous = OFlags::DSYNC.bits().cast_signed();
@@ -226,9 +257,15 @@ impl<S: Storage> DiskFs<S> {
         Ok(())
     }
 
-    /// Make all changes durable, including those that were made through other handles.
+    /// Make all changes durable, including those that were made through other handles. Whoever
+    /// asks learns about lost changes too, as nobody knows whose they were.
     fn save(&self) -> Result<(), Errno> {
-        self.disk.flush().map_err(errno)
+        self.disk.flush().map_err(errno)?;
+        if self.disk.has_lost_changes() {
+            // Not the original number: after ENOSPC one would try again.
+            return Err(Errno::EIO);
+        }
+        Ok(())
     }
 
     /// A handle is closed. Reading leaves nothing to save.
@@ -364,12 +401,13 @@ impl<S: Storage + 'static> Filesystem for DiskFs<S> {
         _fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _write_flags: WriteFlags,
+        write_flags: WriteFlags,
         flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        guarded(|| match self.write_disk(offset, data, flags) {
+        let from_cache = write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
+        guarded(|| match self.write_disk(offset, data, flags, from_cache) {
             // Requests are far smaller than 4 GiB.
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(e),
@@ -543,7 +581,7 @@ mod tests {
     #[test]
     fn a_read_only_disk_rejects_every_change() {
         let fs = trapped(|| Ok(()));
-        assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1))), 30);
+        assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1), false)), 30);
         let hole = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
         assert_eq!(code(fs.zero_range(0, 10, hole)), 30);
         fs.save().unwrap();
@@ -552,7 +590,7 @@ mod tests {
     #[test]
     fn only_closing_a_writer_saves() {
         let (storage, fs) = writable();
-        fs.write_disk(5, &[1; 10], OpenFlags(1)).unwrap();
+        fs.write_disk(5, &[1; 10], OpenFlags(1), false).unwrap();
         fs.close(READER).unwrap();
         assert!(fs.disk.is_dirty());
         fs.close(WRITER).unwrap();
@@ -565,7 +603,7 @@ mod tests {
         let (_, fs) = writable();
         // O_SYNC contains O_DSYNC; O_NONBLOCK is something else.
         for (flags, saved) in [(0o4000, false), (0o10000, true), (0o4010000, true)] {
-            fs.write_disk(CS as u64, &[1; 10], OpenFlags(flags))
+            fs.write_disk(CS as u64, &[1; 10], OpenFlags(flags), false)
                 .unwrap();
             assert_eq!(!fs.disk.is_dirty(), saved, "{flags:o}");
         }
@@ -643,7 +681,8 @@ mod tests {
             });
         };
         // The first thing that fails is a sync, which nobody can repeat; so sync before.
-        fs.write_disk(CS as u64, &[1; 10], OpenFlags(1)).unwrap();
+        fs.write_disk(CS as u64, &[1; 10], OpenFlags(1), false)
+            .unwrap();
         storage.fail_if(|op| {
             let metadata = matches!(op, Op::Write { data, .. } if data.len() == 512);
             metadata.then_some(crate::common::Fault {
@@ -663,7 +702,7 @@ mod tests {
         storage.heal();
         // The first cause stays, whatever fails later.
         assert_eq!(code(fs.save()), 5);
-        assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1))), 5);
+        assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1), false)), 5);
         let unsaved = fs.disk.save().unwrap_err();
         assert!(!unsaved.can_retry);
         let text = "the last changes to /a.asif could not be saved: I/O error: Input/output";
@@ -671,10 +710,55 @@ mod tests {
     }
 
     #[test]
+    fn changes_lost_on_the_way_from_the_page_cache_are_never_forgotten() {
+        let (storage, fs) = writable();
+        let full = || {
+            storage.fail_if(|_| {
+                Some(crate::common::Fault {
+                    errno: 28,
+                    written: 0,
+                })
+            })
+        };
+        full();
+        // A program that calls `write` gets the error itself.
+        let w = OpenFlags(1);
+        assert_eq!(code(fs.write_disk(CS as u64, &[1; 10], w, false)), 28);
+        storage.heal();
+        assert_eq!(fs.disk.save(), Ok(()));
+        assert!(!fs.disk.has_lost_changes());
+
+        full();
+        assert_eq!(code(fs.write_disk(CS as u64, &[1; 10], w, true)), 28);
+        storage.heal();
+        assert!(fs.disk.has_lost_changes());
+        for _ in 0..2 {
+            fs.write_disk(CS as u64, &[2; 10], w, false).unwrap();
+            assert_eq!(code(fs.close(WRITER)), 5);
+            assert!(!fs.disk.is_dirty(), "the other changes are saved");
+            assert_eq!(code(fs.save()), 5);
+            let unsaved = fs.disk.save().unwrap_err();
+            assert!(!unsaved.can_retry);
+            let text = "changes to /a.asif made through a memory mapping are lost: I/O error: No";
+            assert!(unsaved.reason.starts_with(text), "{}", unsaved.reason);
+        }
+        fs.close(READER).unwrap();
+        // As long as others can still be saved, that comes first.
+        fs.write_disk(2 * CS as u64, &[1; 10], w, false).unwrap();
+        storage.fail_if(|op| {
+            (*op != Op::Sync).then_some(crate::common::Fault {
+                errno: 28,
+                written: 0,
+            })
+        });
+        assert!(fs.disk.save().unwrap_err().can_retry);
+    }
+
+    #[test]
     fn a_failed_write_is_named_as_the_cause() {
         let (storage, fs) = writable();
         storage.fail_nth(0, 6);
-        assert_eq!(code(fs.write_disk(0, &[1; 10], OpenFlags(1))), 6);
+        assert_eq!(code(fs.write_disk(0, &[1; 10], OpenFlags(1), false)), 6);
         storage.heal();
         assert_eq!(code(fs.save()), 5);
         let unsaved = fs.disk.save().unwrap_err();

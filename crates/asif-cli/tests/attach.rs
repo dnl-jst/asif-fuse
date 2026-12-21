@@ -1199,7 +1199,10 @@ impl DeafMount {
     fn new(dir: &Path) -> Self {
         let (release, released) = mpsc::channel();
         let mut config = fuser::Config::default();
-        config.mount_options = vec![fuser::MountOption::Subtype("asif".into())];
+        config.mount_options = vec![
+            fuser::MountOption::Subtype("asif".into()),
+            fuser::MountOption::RO,
+        ];
         config.n_threads = Some(4);
         let deaf = Deaf(Mutex::new(released));
         let _guard = starting();
@@ -2613,6 +2616,274 @@ fn unmount_without_record_reports_changes_that_are_lost() {
     // Keeping it attached would not help anybody.
     assert_eq!(mounts_below(&f.root), vec![]);
     wait_until("the server ends", || servers_below(&f.root).is_empty());
+}
+
+#[test]
+fn a_dead_writer_without_record_is_a_failure() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let died = "mnt: the server of an unknown image ended unexpectedly; changes since the last \
+                save may be lost";
+    for attach in [false, true] {
+        let (pid, disk) = f.attach_writable(&img);
+        drop(disk);
+        fs::remove_file(f.state_files().remove(0)).unwrap();
+        signal(pid, "KILL");
+        wait_until("the server dies", || servers_below(&f.root).is_empty());
+        let r = if attach { f.attach(&img) } else { f.unmount() };
+        assert_eq!(r.code, i32::from(!attach), "{}", r.err);
+        assert!(r.err.contains(died), "{}", r.err);
+        if attach {
+            assert_eq!(f.unmount().code, 0);
+        }
+        f.assert_nothing_left();
+    }
+}
+
+#[test]
+fn unmount_without_record_gives_up_if_the_server_does_not_answer() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (pid, disk) = f.attach_writable(&img);
+    drop(disk);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    signal(pid, "STOP");
+    let r = f.unmount();
+    assert_eq!(r.code, 1);
+    let lines: Vec<&str> = r.err.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", r.err);
+    assert!(lines[0].contains("waiting for the server"), "{}", r.err);
+    for part in ["a.asif", "did not answer", "still attached"] {
+        assert!(lines[1].contains(part), "{part}: {}", r.err);
+    }
+    assert_eq!(mounts_below(&f.root).len(), 1);
+    signal(pid, "CONT");
+    // What the command had asked may still hold the mount for a moment.
+    wait_until("the server answers again", || f.unmount().code == 0);
+    f.wait_nothing_left();
+}
+
+#[test]
+fn unmount_without_record_waits_for_a_slow_save() {
+    // Whatever starts while the file is being closed has to wait for the save, too.
+    let Some(f) = Fixture::alone() else { return };
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    let (saving, at_save) = mpsc::channel();
+    let mut slept = false;
+    faulty.storage.fail_if(move |op| {
+        if *op == Op::Sync && !std::mem::replace(&mut slept, true) {
+            saving.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(16));
+        }
+        None
+    });
+    let closing = std::thread::spawn(move || drop(disk));
+    at_save.recv_timeout(PATIENCE).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let begin = Instant::now();
+    let r = f.unmount();
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(begin.elapsed() > Duration::from_secs(13), "it did not wait");
+    assert!(r.err.contains("a.asif: still saving"), "{}", r.err);
+    assert_eq!(r.err.lines().count(), 1, "{}", r.err);
+    closing.join().unwrap();
+    f.assert_nothing_left();
+    let saved = f.root.join("saved.asif");
+    faulty.copy_to(&saved);
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    f.assert_content(&saved, &want);
+}
+
+/// A mount like ours whose file cannot be opened, or is a link.
+struct Closed {
+    link: bool,
+}
+
+impl fuser::Filesystem for Closed {
+    fn lookup(&self, _: &fuser::Request, _: fuser::INodeNo, _: &OsStr, reply: fuser::ReplyEntry) {
+        let mut attr = FaultyFs(SimStorage::default()).attr(fuser::INodeNo(2));
+        if self.link {
+            attr.kind = fuser::FileType::Symlink;
+        }
+        reply.entry(&Duration::ZERO, &attr, fuser::Generation(0));
+    }
+    fn readlink(&self, _: &fuser::Request, _: fuser::INodeNo, reply: fuser::ReplyData) {
+        reply.data(b"../bait");
+    }
+    fn open(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        _: fuser::OpenFlags,
+        _: bool,
+        reply: fuser::ReplyOpen,
+    ) {
+        reply.error(fuser::Errno::EACCES);
+    }
+}
+
+#[test]
+fn unmount_without_record_keeps_a_mount_that_it_cannot_ask() {
+    let f = fixture!();
+    f.image("bait", b"");
+    for (link, reason) in [(false, "Permission denied"), (true, "symbolic links")] {
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::Subtype("asif".into())];
+        let guard = starting();
+        let session = fuser::Session::new(Closed { link }, &f.mnt, &config).unwrap();
+        let session = session.spawn().unwrap();
+        drop(guard);
+        let r = f.unmount();
+        assert_eq!(r.code, 1);
+        for part in ["unknown image", "cannot be asked", reason, "still attached"] {
+            assert!(r.err.contains(part), "{part}: {}", r.err);
+        }
+        assert_eq!(mounts_below(&f.root).len(), 1);
+        drop(session);
+        wait_until("the mount is gone", || mounts_below(&f.root).is_empty());
+    }
+}
+
+#[test]
+fn unmount_without_record_refuses_the_mount_of_another_user() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    for writable in [false, true] {
+        if writable {
+            drop(f.attach_writable(&img));
+        } else {
+            f.attach_ok(&img);
+        }
+        fs::remove_file(f.state_files().remove(0)).unwrap();
+        // Root of a user namespace is somebody else than the user who has mounted.
+        let mut c = Command::new("unshare");
+        c.args(["--user", "--map-root-user", env!("CARGO_BIN_EXE_asif")]);
+        c.arg("unmount").arg(&f.mnt);
+        f.isolate(&mut c);
+        if Command::new("unshare")
+            .arg("--version")
+            .run_output()
+            .is_err()
+        {
+            return common::skip("unshare is not installed");
+        }
+        let r = finish(&mut c);
+        if r.err.contains("unshare failed") {
+            return common::skip(&format!("no user namespaces: {}", r.err.trim()));
+        }
+        assert_eq!(r.code, 1);
+        let user = rustix::process::getuid().as_raw();
+        let hint = format!("attached by the user with ID {user}; run `asif unmount` as that user");
+        assert!(r.err.contains(&hint), "{}", r.err);
+        assert_eq!(mounts_below(&f.root).len(), 1);
+        assert_eq!(f.unmount().code, 0);
+        f.wait_nothing_left();
+    }
+}
+
+#[test]
+fn unmount_without_record_sees_a_failing_final_save() {
+    let f = fixture!();
+    let faulty = FaultyDisk::new(writable_image());
+    let (_, disk) = f.attach_writable(&faulty.image);
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    faulty.fail_syncs();
+    // The command first has the server save everything, which works, as nothing has changed.
+    // Then it tries to unmount for half a second, because the file is open. In the middle of that
+    // comes one more change.
+    let writing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        disk.write_all_at(&[8; 5000], CS as u64).unwrap();
+    });
+    let r = f.unmount();
+    writing.join().unwrap();
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("a.asif could not be saved"), "{}", r.err);
+    assert!(r.out.contains("no session was recorded"), "{}", r.out);
+    f.assert_nothing_left();
+}
+
+#[test]
+fn a_writer_that_died_elsewhere_is_mentioned() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (pid, disk) = f.attach_writable(&img);
+    drop(disk);
+    signal(pid, "KILL");
+    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let other = f.other();
+    let r = f.attach_writable_at(&img, &other);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("mnt: the server process"), "{}", r.err);
+    assert!(r.err.contains("a.asif ended unexpectedly"), "{}", r.err);
+    assert_eq!(f.asif(&["unmount".as_ref(), other.as_path()]).code, 0);
+    let r = f.unmount();
+    assert_eq!(r.code, 1, "it is not forgotten");
+    f.assert_nothing_left();
+}
+
+#[test]
+fn attach_passes_on_the_last_words_of_a_server_that_ends_at_once() {
+    let f = fixture!();
+    let img = f.image("a.asif", &small_image());
+    // Until the test is fast enough to interfere before the server is recorded.
+    for _ in 0..50 {
+        let attaching = f.command(&["attach".as_ref(), img.as_path(), &f.mnt]);
+        let attaching = std::thread::spawn({
+            let mut c = attaching;
+            move || finish(&mut c)
+        });
+        while servers_below(&f.root).is_empty() && !attaching.is_finished() {
+            std::thread::yield_now();
+        }
+        // Whoever holds this lock keeps others from changing any state.
+        let state = File::open(f.state_dir()).unwrap();
+        rustix::fs::flock(&state, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let recorded = |f: &Fixture| {
+            let files = f.state_files();
+            files
+                .iter()
+                .any(|p| p.extension() == Some(OsStr::new("json")))
+        };
+        let Some(&pid) = servers_below(&f.root).first().filter(|_| !recorded(&f)) else {
+            drop(state);
+            attaching.join().unwrap();
+            f.unmount();
+            f.wait_nothing_left();
+            continue;
+        };
+        wait_until("the server is ready", || mounts_below(&f.root).len() == 1);
+        std::thread::sleep(Duration::from_millis(200));
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let start = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split(' ')
+            .nth(19)
+            .unwrap();
+        let status = f.state_dir().join(format!("{pid}-{start}.status"));
+        fs::write(status, "{\"Failed\":\"final words\"}").unwrap();
+        signal(pid, "KILL");
+        // Not reaped yet, but gone with all its threads.
+        wait_until("the server dies", || {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let threads = fs::read_dir(format!("/proc/{pid}/task")).unwrap().count();
+            stat.rsplit_once(") ").unwrap().1.starts_with('Z') && threads == 1
+        });
+        drop(state);
+        let r = attaching.join().unwrap();
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("mnt: final words"), "{}", r.err);
+        assert!(r.err.contains("ended unexpectedly"), "{}", r.err);
+        f.unmount();
+        return;
+    }
+    panic!("the server was always recorded before the test could interfere");
 }
 
 #[test]

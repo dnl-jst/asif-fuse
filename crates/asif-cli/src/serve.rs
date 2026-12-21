@@ -1,8 +1,11 @@
 //! The server process behind an attached image: starting, serving and stopping it.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -33,7 +36,7 @@ const READY: &str = "ready";
 
 /// How long [`stop`] waits for the server to end or to answer. One that answers that it is
 /// saving changes gets all the time it needs.
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// After this time [`stop`] tells the user why it is still waiting.
 pub const LONG_SAVE: Duration = Duration::from_secs(3);
@@ -164,20 +167,80 @@ fn stop_within(state: &StateDir, s: &Session, timeout: Duration) -> Result<()> {
         return Err(Failure::at(&s.target, reason));
     }
     // A server removes its own record at the end, but not that of an `asif mount`.
-    let died = s.mount.is_none()
-        && state
-            .load(&s.target)
-            .is_ok_and(|found| found.process() == s.process());
-    if s.writable && died {
-        let reason = format!(
-            "the server process {} of {} ended unexpectedly; changes since the last save may be \
-             lost",
-            s.pid,
-            s.image.display()
-        );
-        return Err(Failure::at(&s.target, reason));
+    if s.writable && s.mount.is_none() {
+        match state.load(&s.target) {
+            Ok(found) if found.process() == s.process() => {
+                return Err(Failure::at(&s.target, s.died()));
+            }
+            Ok(_) | Err(Failure::NoSession(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
+}
+
+/// The server that serves `target` for writing without being recorded, if exactly one process
+/// looks like it. Only from its command line, so a mistake must not do any harm.
+pub fn find_unrecorded(target: &Path) -> Option<Session> {
+    let me = rustix::process::geteuid().as_raw();
+    let mut found = vec![];
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let command = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        match served_image(&command, target) {
+            Some(image) if entry.metadata().is_ok_and(|m| m.uid() == me) => {
+                found.push((pid, image));
+            }
+            _ => {}
+        }
+    }
+    let [(pid, Some(image))] = &found[..] else {
+        return None;
+    };
+    Session::new(*pid, image, target, true).ok()
+}
+
+/// The image if `command` (arguments that end with NUL) is a server for `target`; an inner
+/// `None` if it may be one.
+fn served_image(command: &[u8], target: &Path) -> Option<Option<PathBuf>> {
+    let mut args = command.split(|&b| b == 0).skip(1);
+    let background = match args.next()? {
+        command if command == COMMAND.as_bytes() => true,
+        b"attach" => false,
+        _ => return None,
+    };
+    let (options, paths): (Vec<_>, Vec<_>) = args
+        .filter(|a| !a.is_empty())
+        .partition(|a| a.starts_with(b"-"));
+    if !background && !options.contains(&&b"--foreground"[..]) {
+        return None;
+    }
+    let [image, dir] = paths[..] else {
+        return (!background).then_some(None);
+    };
+    let (image, dir) = (OsStr::from_bytes(image), Path::new(OsStr::from_bytes(dir)));
+    if dir == target {
+        return Some(Some(image.into()));
+    }
+    // What the user has typed can name the directory in many ways.
+    let differs = background
+        || dir
+            .file_name()
+            .is_some_and(|n| Some(n) != target.file_name());
+    (!differs).then_some(None)
+}
+
+/// What a server that has ended has left for the user.
+pub fn last_words(s: &Session) -> Result<Option<String>> {
+    let status = StateDir::open_default()?.status(s.process())?;
+    Ok(status.and_then(|status| status.last_words()))
+}
+
+/// What the user learns while the server of `subject` does not say anything.
+pub fn still_waiting(subject: &Path) -> String {
+    format!("{}: waiting for the server to answer", subject.display())
 }
 
 /// What the user learns while the changes to `subject` take long to save.
@@ -551,7 +614,8 @@ impl<S: Storage> Server<S> {
     /// is killed, by the status.
     fn save_unasked(&mut self, tell: &impl Fn(&Failure)) {
         let before = self.trouble.clone();
-        if !self.disk.is_dirty() && before.is_none() {
+        let idle = !self.disk.is_dirty() && !self.disk.has_lost_changes();
+        if idle && before.is_none() {
             return;
         }
         self.save();
@@ -1053,12 +1117,9 @@ mod tests {
         assert_eq!(s.saved(), [[8; 50], [7; 50]].concat());
     }
 
-    #[test]
-    fn a_mapping_is_saved_when_it_ends() {
-        let Some(s) = Writable::start(NEVER) else {
-            return;
-        };
-        // Changed after the last `close`, so only the release of the file is left to save it.
+    /// Fill the first 100 bytes through a memory mapping, after closing the file. `false` after
+    /// reporting a skip.
+    fn change_through_mapping(s: &Writable) -> bool {
         let script = "import mmap, os, sys
 fd = os.open(sys.argv[1], os.O_RDWR)
 try:
@@ -1072,8 +1133,23 @@ m[0:100] = bytes([7]) * 100
         let mut python = Command::new("python3");
         python.args(["-c", script]).arg(s.path.join("disk.raw"));
         match python.status() {
-            Err(_) => return crate::common::skip("python3 is not installed"),
-            Ok(status) => assert!(status.success()),
+            Err(_) => crate::common::skip("python3 is not installed"),
+            Ok(status) => {
+                assert!(status.success());
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_mapping_is_saved_when_it_ends() {
+        let Some(s) = Writable::start(NEVER) else {
+            return;
+        };
+        // Only the release of the file is left to save it.
+        if !change_through_mapping(&s) {
+            return;
         }
         // Nobody waits for the release.
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1083,6 +1159,39 @@ m[0:100] = bytes([7]) * 100
         }
         s.stop(1);
         assert_eq!(s.result().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_lost_mapping_is_reported_although_later_changes_are_saved() {
+        for save_interval in [NEVER, Duration::from_millis(50)] {
+            let Some(s) = Writable::start(save_interval) else {
+                return;
+            };
+            s.fail(ENOSPC, |op| *op != Op::Sync);
+            if !change_through_mapping(&s) {
+                return;
+            }
+            let text = "changes to /a.asif made through a memory mapping are lost";
+            if save_interval != NEVER {
+                // Without a request, and only once.
+                let told = s.told();
+                assert!(told.contains(text), "{told}");
+                std::thread::sleep(SOON);
+                assert!(s.told.try_recv().is_err(), "reported again");
+                let status = s.status().unwrap();
+                assert!(matches!(status, Status::Unsaved { request: 0, .. }));
+            }
+            s.storage.heal();
+            s.disk.write(&[8; 100], 0);
+            // Waiting for something else would not bring the changes back.
+            s.stop(1);
+            let e = s.result().unwrap_err().to_string();
+            assert!(e.contains(text) && e.contains("No space left"), "{e}");
+            assert_eq!(s.saved(), [8; 100]);
+            assert!(!s.is_mounted());
+            let words = s.status().unwrap().last_words().unwrap();
+            assert!(words.contains(text), "{words}");
+        }
     }
 
     #[test]
@@ -1255,7 +1364,7 @@ m[0:100] = bytes([7]) * 100
 
     #[test]
     fn a_server_that_died_with_unsaved_changes_is_reported() {
-        let (_d, state) = state();
+        let (dir, state) = state();
         let (mut child, mut s) = process(IGNORES_TERM);
         child.0.kill().unwrap();
         let words = |s: &Session| {
@@ -1272,12 +1381,54 @@ m[0:100] = bytes([7]) * 100
         assert!(words(&s).contains("/image ended unexpectedly"));
         s.writable = false;
         assert_eq!(words(&s), "");
+        // A record that cannot be read proves nothing.
+        s.writable = true;
+        let record = std::fs::read_dir(dir.path().join("state")).unwrap();
+        let record = record.map(|e| e.unwrap().path());
+        let record = record.filter(|p| p.extension().is_some_and(|e| e == "json"));
+        let record = record.last().unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert!(words(&s).contains("Is a directory"), "{}", words(&s));
+        s.writable = false;
         state.save_status(s.process(), &saving(1)).unwrap();
         assert!(words(&s).contains("while it was saving /a.asif"));
         let reason = "no room".into();
         let unsaved = Status::Unsaved { request: 1, reason };
         state.save_status(s.process(), &unsaved).unwrap();
         assert!(words(&s).contains("may be lost: no room"));
+    }
+
+    #[test]
+    fn servers_are_recognised_by_their_command_line() {
+        let check = |args: &[&str]| {
+            let command: String = args.iter().map(|a| format!("{a}\0")).collect();
+            served_image(command.as_bytes(), Path::new("/a/mnt"))
+        };
+        let image = Some(Some(PathBuf::from("/i")));
+        assert_eq!(check(&["asif", COMMAND, "/i", "/a/mnt"]), image);
+        let flag = format!("--{WRITE_FLAG}");
+        assert_eq!(check(&["asif", COMMAND, &flag, "/i", "/a/mnt"]), image);
+        assert_eq!(
+            check(&["x", "attach", "/i", "/a/mnt", "--foreground"]),
+            image
+        );
+        // It could be that directory, or a server that cannot be understood.
+        for dir in ["mnt", "/link/mnt", ".", ".."] {
+            let found = check(&["asif", "attach", "--foreground", "/i", dir]);
+            assert_eq!(found, Some(None), "{dir}");
+        }
+        for args in [
+            &["asif", COMMAND, "/i", "/b/mnt"][..],
+            &["asif", COMMAND, "/i"],
+            &["asif", "attach", "--foreground", "/i", "/a/other"],
+            &["asif", "attach", "/i", "/a/mnt"],
+            &["asif", "unmount", "/a/mnt"],
+            &["asif"],
+            &[],
+        ] {
+            assert_eq!(check(args), None, "{args:?}");
+        }
     }
 
     #[test]

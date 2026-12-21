@@ -169,6 +169,17 @@ impl Session {
     }
 }
 
+/// What has happened to changes whose server is gone without a word.
+pub const DIED: &str = "ended unexpectedly; changes since the last save may be lost";
+
+impl Session {
+    /// The message about a server for writing that did not end in order.
+    pub fn died(&self) -> String {
+        let image = self.image.display();
+        format!("the server process {} of {image} {DIED}", self.pid)
+    }
+}
+
 impl Process {
     /// The calling process.
     pub fn current() -> io::Result<Self> {
@@ -388,7 +399,7 @@ impl StateDir {
 
     /// Failures of servers that have ended, as far as `asif unmount` on `target` does not report
     /// them anyway: those that no record leads to, which are forgotten with this, and those of
-    /// sessions that served `image` elsewhere.
+    /// sessions that served `image` elsewhere, including servers for writing that just died.
     pub fn unseen_failures(&self, image: &Path, target: &Path) -> Result<Vec<String>> {
         let _lock = self.lock()?;
         let sessions = self.sessions()?;
@@ -398,18 +409,19 @@ impl StateDir {
                 continue;
             };
             let status = self.read::<Status>(&name).ok().flatten();
-            let last_words = status.and_then(|s| s.last_words());
-            match sessions.iter().find(|s| s.process() == process) {
-                None => {
-                    failures.extend(last_words);
-                    self.delete(&name)?;
-                }
-                Some(s) if s.image == image && s.target != target => {
-                    let place = s.target.display();
-                    failures.extend(last_words.map(|words| format!("{place}: {words}")));
-                }
-                Some(_) => {}
+            if !sessions.iter().any(|s| s.process() == process) {
+                failures.extend(status.and_then(|s| s.last_words()));
+                self.delete(&name)?;
             }
+        }
+        for s in &sessions {
+            if s.image != image || s.target == target || s.process().exists() {
+                continue;
+            }
+            let last_words = self.status(s.process())?.and_then(|s| s.last_words());
+            let died = (s.writable && s.mount.is_none()).then(|| s.died());
+            let words = last_words.or(died);
+            failures.extend(words.map(|words| format!("{}: {words}", s.target.display())));
         }
         Ok(failures)
     }
@@ -910,6 +922,7 @@ mod tests {
         let save = |pid: u32, target: Option<&str>, image: &str, status: &Status| {
             let mut x = session(target.unwrap_or("/"));
             (x.pid, x.image) = (4_194_305 + pid, image.into());
+            x.writable = true;
             if target.is_some() {
                 s.save(&x).unwrap();
             }
@@ -926,9 +939,19 @@ mod tests {
             reason: "five".into(),
         };
         save(5, None, ours, &busy);
+        // These died without leaving a word about it.
+        save(6, Some("/mnt/6"), ours, &busy);
+        for (pid, image, writable) in [(7, ours, true), (8, ours, false), (9, "/b", true)] {
+            let mut x = session(&format!("/mnt/{pid}"));
+            (x.pid, x.image, x.writable) = (4_194_305 + pid, image.into(), writable);
+            s.save(&x).unwrap();
+        }
         // A server that is still there speaks for itself.
         let me = Process::current().unwrap();
         s.save_status(me, &failed("me")).unwrap();
+        let mut x = session("/mnt/me");
+        (x.pid, x.start_time, x.image, x.writable) = (me.pid, me.start_time, ours.into(), true);
+        s.save(&x).unwrap();
 
         let find = || {
             let found = s.unseen_failures(Path::new(ours), Path::new("/mnt/here"));
@@ -936,10 +959,18 @@ mod tests {
             found.sort();
             found
         };
-        assert_eq!(find(), ["/mnt/2: two", "one"]);
+        let died = |n| {
+            format!(
+                "/mnt/{n}: the server process {} of {ours} ended unexpectedly; changes since the \
+                 last save may be lost",
+                4_194_305 + n
+            )
+        };
+        let (six, seven) = (died(6), died(7));
+        assert_eq!(find(), ["/mnt/2: two", &six, &seven, "one"]);
         // Without a record there is no second chance; the others are left to `asif unmount`.
-        assert_eq!(find(), ["/mnt/2: two"]);
-        assert_eq!(files(&d), 7);
+        assert_eq!(find(), ["/mnt/2: two", &six, &seven]);
+        assert_eq!(files(&d), 13);
         assert_eq!(s.status(me).unwrap(), Some(failed("me")));
     }
 

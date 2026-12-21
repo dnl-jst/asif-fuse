@@ -107,9 +107,9 @@ enum Command {
     /// Accesses a file system that may not answer; exits with the error number
     #[command(name = mounts::PROBE_COMMAND, hide = true)]
     Probe {
-        /// Save the changes to the file PATH
-        #[arg(long)]
-        save: bool,
+        /// Save the changes to the file PATH, if it is on this device (MAJOR:MINOR)
+        #[arg(long, value_name = "DEVICE")]
+        save: Option<String>,
         path: PathBuf,
     },
 }
@@ -157,7 +157,7 @@ fn main() -> ExitCode {
             image,
             dir,
         } => serve::run_background(image, dir, *writable),
-        Command::Probe { save, path } => Ok(mounts::probe(path, *save)),
+        Command::Probe { save, path } => Ok(mounts::probe(path, save.as_deref())),
     };
     match result {
         Ok(code) => code,

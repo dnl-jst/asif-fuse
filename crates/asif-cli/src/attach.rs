@@ -10,7 +10,7 @@ use asif::Error;
 use rustix::io::Errno;
 
 use crate::fs::DISK_NAME;
-use crate::mounts::{MountEntry, MountIdentity};
+use crate::mounts::{MountEntry, MountIdentity, SaveAnswer};
 use crate::state::{self, Session};
 use crate::system::Host;
 use crate::util::{Failure, Result, emit, print_error};
@@ -42,7 +42,11 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Res
     let session = record(pid, &image, &target, writable)?;
     if !serve::is_running(&session)? {
         // It may have ended before it was recorded.
+        let last_words = serve::last_words(&session)?;
         state::remove(&session)?;
+        if let Some(words) = last_words {
+            print_error(&Failure::at(&target, words).to_string());
+        }
         return Err(Failure::at(&target, "the server ended unexpectedly"));
     }
     warn_about_writing(&image, writable);
@@ -167,8 +171,11 @@ pub fn prepare_target(target: &Path) -> Result<()> {
                 if !mount.is_dead() {
                     return attached();
                 }
-                let what = release_mount(&mount, target)?;
+                let (what, saved) = unmount_unrecorded(&mount, target)?;
                 note(&format!("no session was recorded; {what}"));
+                if let Err(e) = saved {
+                    print_error(&e.to_string());
+                }
             }
         }
     }
@@ -198,8 +205,8 @@ pub fn unmount(dir: &Path) -> Result<ExitCode> {
             // The record may be lost although the image is attached.
             let (what, saved) = match our_mount(&target)? {
                 Some(mount) => {
-                    let saved = save_unrecorded(&mount, &target)?;
-                    (Some(release_mount(&mount, &target)?), saved)
+                    let (what, saved) = unmount_unrecorded(&mount, &target)?;
+                    (Some(what), saved)
                 }
                 None => (None, Ok(())),
             };
@@ -256,32 +263,125 @@ pub fn end_server(s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
     Ok(last_words)
 }
 
-/// Have the server of `mount`, which is not recorded, save all changes, as nobody could ask it
-/// about them later. Fails if that may still work. The inner result is a final failure.
-fn save_unrecorded(mount: &MountIdentity, target: &Path) -> Result<Result<()>> {
-    if !mount.entry().is_writable() || mount.is_dead() {
-        return Ok(Ok(()));
-    }
-    let mut explained = false;
-    let answer = mounts::ask(&target.join(DISK_NAME), true, |waited| {
-        if waited >= serve::LONG_SAVE && !explained {
-            print_error(&serve::still_saving(target));
-            explained = true;
+/// The server of a mount for writing that no record leads to.
+struct Unrecorded<'a> {
+    mount: &'a MountIdentity,
+    target: &'a Path,
+    /// To ask it for its last words, if it can be told which process it is.
+    server: Option<Session>,
+}
+
+impl<'a> Unrecorded<'a> {
+    fn new(mount: &'a MountIdentity, target: &'a Path) -> Self {
+        Unrecorded {
+            mount,
+            target,
+            server: serve::find_unrecorded(target),
         }
-        true
-    });
-    let e = match answer {
-        Some(0) => return Ok(Ok(())),
-        Some(n) => std::io::Error::from_raw_os_error(n),
-        None => std::io::Error::other("the server cannot be asked"),
-    };
-    let no_room = [Errno::NOSPC, Errno::DQUOT, Errno::FBIG];
-    if no_room.iter().any(|n| answer == Some(n.raw_os_error())) || answer.is_none() {
-        let reason = format!("the changes cannot be saved: {e}; the image is still attached");
+    }
+
+    /// The image, for messages.
+    fn image(&self) -> String {
+        match &self.server {
+            Some(s) => s.image.display().to_string(),
+            None => "an unknown image".into(),
+        }
+    }
+
+    /// Have it save all changes, as nobody could ask it about them later. Fails if that may
+    /// still work. The inner result is a final failure.
+    fn save(&self) -> Result<Result<()>> {
+        let keep = |reason: String| {
+            let reason = format!("{reason}; it is still attached");
+            Err(Failure::at(self.target, reason))
+        };
+        let subject = match &self.server {
+            Some(s) => &s.image,
+            None => self.target,
+        };
+        let file = self.target.join(DISK_NAME);
+        let (mut asked, mut answered) = (Duration::ZERO, Duration::ZERO);
+        let (mut told_waiting, mut told_saving) = (false, false);
+        let answer = mounts::save(&file, &self.mount.entry().device, |waited| {
+            // A server that is busy with a save still answers other questions.
+            if waited >= asked + Duration::from_secs(1) {
+                asked = waited;
+                if self.mount.answers() {
+                    answered = waited;
+                }
+            }
+            let answers = answered == asked;
+            if waited >= serve::LONG_SAVE {
+                if answers && !told_saving {
+                    print_error(&serve::still_saving(subject));
+                    told_saving = true;
+                } else if !answers && !told_waiting {
+                    print_error(&serve::still_waiting(subject));
+                    told_waiting = true;
+                }
+            }
+            waited < answered + serve::STOP_TIMEOUT
+        });
+        let image = self.image();
+        let e = match answer {
+            SaveAnswer::Saved => return Ok(Ok(())),
+            SaveAnswer::NoAnswer => {
+                return keep(format!("the server of {image} did not answer"));
+            }
+            SaveAnswer::NotAsked(e) => {
+                return keep(format!(
+                    "the server of {image} cannot be asked to save: {e}"
+                ));
+            }
+            SaveAnswer::Failed(n) => n,
+        };
+        let no_room = [Errno::NOSPC, Errno::DQUOT, Errno::FBIG].map(Errno::raw_os_error);
+        let error = std::io::Error::from_raw_os_error(e);
+        if no_room.contains(&e) {
+            return keep(format!("the changes to {image} cannot be saved: {error}"));
+        }
+        let reason = format!("the last changes to {image} could not be saved: {error}");
+        Ok(Err(Failure::at(self.target, reason)))
+    }
+
+    /// After the unmount: wait for the end of the server and return its last words. Without
+    /// them, `died` tells whether it is known to have ended before.
+    fn end(self, died: bool) -> Result<()> {
+        if let Some(s) = &self.server {
+            let ended = serve::stop(s);
+            if !serve::is_running(s)? {
+                state::remove(s)?;
+            }
+            return ended;
+        }
+        if died {
+            let reason = format!("the server of {} {}", self.image(), state::DIED);
+            return Err(Failure::at(self.target, reason));
+        }
+        Ok(())
+    }
+}
+
+/// Remove `mount`, which no record leads to, and say what was done. Fails if it stays. The inner
+/// result is what the user has to know about changes.
+fn unmount_unrecorded(mount: &MountIdentity, target: &Path) -> Result<(&'static str, Result<()>)> {
+    // Root can unmount everything, but neither ask the server nor find its messages.
+    let me = rustix::process::geteuid().as_raw();
+    if let Some(user) = mount.entry().user_id().filter(|&user| user != me) {
+        let reason =
+            format!("attached by the user with ID {user}; run `asif unmount` as that user");
         return Err(Failure::at(target, reason));
     }
-    let reason = format!("the last changes could not be saved: {e}");
-    Ok(Err(Failure::at(target, reason)))
+    if !mount.entry().is_writable() {
+        return Ok((release_mount(mount, target)?, Ok(())));
+    }
+    // In this order: a server that is found after that has only lost the mount.
+    let died = mount.is_dead();
+    let server = Unrecorded::new(mount, target);
+    let saved = if died { Ok(()) } else { server.save()? };
+    let what = release_mount(mount, target)?;
+    // The server knows the reason better.
+    Ok((what, server.end(died).and(saved)))
 }
 
 /// Remove an asif mount without the help of its server and say what was done.
