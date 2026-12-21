@@ -12,11 +12,15 @@
 #   ASIF_TEST_IMAGES  directory with the sample images (default: next to the repository)
 #   ASIF_REQUIRE_ALL  1: skipped tests count as failures, for CI
 #
-# Exit status: 0 if no test failed. The last line says how many were skipped.
+# Processes that cannot be ended are reported with their pids; the directory stays then.
+#
+# Exit status: 0 if no test failed, 124 after the time limit. The last line says how many were
+# skipped.
 set -uo pipefail
 unset CDPATH
 
 LIMIT=900 # seconds for all tests together
+GRACE=5 # seconds for processes to end after they were told to
 
 die() { echo "root-tests: $*" >&2; exit 2; }
 
@@ -27,6 +31,7 @@ before=
 declare -A held=() # loop device -> our open descriptor
 declare -A backing=() # loop device -> inode and device number of its file
 declare -A unsure=() # loop device -> why it was not detached
+declare -A known=() # pid -> start time and command line of the processes that were ours
 
 # Whether $work is our private directory. Everything below selects by this path and acts as root,
 # so without a yes from here nothing may be selected or removed.
@@ -85,11 +90,123 @@ loops_of_others() {
     done
 }
 
+is_server() { tr '\0' '\n' 2>/dev/null < "/proc/$1/cmdline" | sed -n 2p | grep -qx __serve; }
+
+start_of() {
+    local line
+    { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+    # Field 22; the name in field 2 may contain anything.
+    read -ra line <<< "${line##*) }"
+    echo "${line[19]-}"
+}
+
+# Whether a thread of process $1 is left. After a signal its main thread may be a zombie while
+# another one still waits in the kernel.
+is_alive() {
+    local task line
+    for task in "/proc/$1/task"/*/stat; do
+        { IFS= read -r line < "$task"; } 2>/dev/null || continue
+        case ${line##*) } in Z* | X*) ;; *) return 0 ;; esac
+    done
+    return 1
+}
+
+# Note who is ours. A process that waits in the kernel loses its command line and environment
+# as soon as it is killed, so nobody would recognise it later.
+remember() {
+    local pid start before
+    for pid in $(our_processes); do
+        start=$(start_of "$pid") || continue
+        before=${known[$pid]-}
+        [ "${before%% *}" = "$start" ] ||
+            known[$pid]="$start $(tr '\0\n' '  ' 2>/dev/null < "/proc/$pid/cmdline")"
+    done
+}
+
+# Those of them that are still there, and our own commands that did not end, with their pids.
+# Only for messages and for waiting: nothing is ever killed because it is in this list.
+still_running() {
+    local pid start command
+    is_work_dir || return 1
+    {
+        for pid in "${!known[@]}"; do echo "$pid ${known[$pid]}"; done
+        cat -- "$work/stuck" 2>/dev/null
+    } | while read -r pid start command; do
+        [ "$(start_of "$pid")" = "$start" ] && is_alive "$pid" && echo "$pid ($command)"
+    done
+}
+
+# Wait at most $1 seconds until the command after that succeeds.
+wait_for() {
+    local end=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        [ "$SECONDS" -lt "$end" ] || return 1
+        sleep 0.2
+    done
+}
+
+all_ended() { [ -z "$(still_running)" ]; }
+has_ended() { ! is_alive "$1"; }
+
+# Run a command that may never come back, because it needs the answer of a server. Its output
+# goes through files: whoever reads a pipe would wait for all who hold it.
+bounded() {
+    local limit=$1 pid status=124
+    shift
+    is_work_dir || return 1
+    "$@" > "$work/out" 2> "$work/err" < /dev/null &
+    pid=$!
+    if wait_for "$limit" has_ended "$pid"; then
+        wait "$pid"
+        status=$?
+    else
+        echo "$pid $(start_of "$pid") $*" >> "$work/stuck"
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    cat -- "$work/out"
+    cat -- "$work/err" >&2
+    return "$status"
+}
+
+# Whoever waits for a server gets an error and can end when the server is gone.
+kill_servers() {
+    local pid
+    for pid in $(our_processes); do
+        is_server "$pid" || continue
+        echo "ending server $pid"
+        kill -KILL "$pid" 2>/dev/null
+    done
+}
+
+# End the tests, also if they wait for a server that does not answer.
+stop_tests() {
+    [ -n "$tests_pid" ] || return 0
+    remember
+    kill -TERM "$tests_pid" 2>/dev/null
+    if ! wait_for "$GRACE" no_tests_left; then
+        echo "root-tests: the tests do not end:"
+        still_running
+        kill_servers
+        wait_for "$GRACE" all_ended
+    fi
+    # If it has not ended by now, still_running knows it.
+    has_ended "$tests_pid" && wait "$tests_pid" 2>/dev/null
+    tests_pid=
+}
+
+no_tests_left() {
+    # Not with grep -q: it would close the pipe early, and with pipefail that looks like success.
+    [ -z "$(still_running | grep -v ' __serve ')" ]
+}
+
 left_over() { our_processes; our_mounts '='; our_mounts '!='; our_loops; }
 
 backing_of() {
-    timeout -k 1 5 losetup --list --noheadings --raw --output BACK-INO,BACK-MAJ:MIN "$1" 2>/dev/null
+    bounded 5 losetup --list --noheadings --raw --output BACK-INO,BACK-MAJ:MIN "$1" 2>/dev/null
 }
+
+can_open() { : < "$1"; }
 
 # Open all our loop devices. While one is open, the kernel does not give it to another file. The
 # path is no proof later: once the mount namespace of a test is gone, it is just /disk.raw.
@@ -97,7 +214,8 @@ hold_loops() {
     local node fd=
     for node in $(our_loops); do
         [ -z "${held[$node]:-}" ] || continue
-        if ! { exec {fd}< "$node"; } 2>/dev/null; then
+        # The first one after a change of the partitions reads them from the device.
+        if ! bounded 5 can_open "$node" 2>/dev/null || ! { exec {fd}< "$node"; } 2>/dev/null; then
             unsure[$node]="could not be opened"
         elif our_loops | grep -qxF -- "$node"; then
             held[$node]=$fd
@@ -124,7 +242,7 @@ detach_loops() {
             unsure[$node]="has another file now"
         else
             echo "left over: $node"
-            losetup --detach "$node"
+            bounded 10 losetup --detach "$node"
         fi
         exec {fd}<&-
         unset "held[$node]" "backing[$node]"
@@ -153,9 +271,15 @@ unsure_loops() {
     done
 }
 
-is_server() { tr '\0' '\n' 2>/dev/null < "/proc/$1/cmdline" | sed -n 2p | grep -qx __serve; }
+unmount_all() {
+    local item
+    while IFS= read -r item; do
+        [ -z "$item" ] || { echo "left over: mount $item"; bounded 10 umount -l -- "$item"; }
+    done <<< "$(our_mounts "$1")"
+}
 
-# Remove everything that belongs to our directory. Fails if something had to be removed.
+# Remove everything that belongs to our directory. Fails if something had to be removed, or if
+# processes stay: then nothing below them is touched, as that would block as well.
 remove_left_over() {
     local item round try found=0 seen now
     is_work_dir || { refuse; return 1; }
@@ -173,19 +297,18 @@ remove_left_over() {
             seen=$now
             for item in $now; do is_server "$item" || kill -STOP "$item" 2>/dev/null; done
         done
+        remember
         hold_loops
         # First the processes: without the servers blocked programs get an error and can end.
         for item in $(our_processes); do
             echo "left over: process $item ($(tr '\0' ' ' 2>/dev/null < "/proc/$item/cmdline"))"
             kill -KILL "$item" 2>/dev/null
         done
-        while IFS= read -r item; do
-            [ -z "$item" ] || { echo "left over: mount $item"; umount -l -- "$item"; }
-        done <<< "$(our_mounts '!=')"
+        wait_for "$((2 * GRACE))" all_ended || return 1
+        unmount_all '!='
         detach_loops
-        while IFS= read -r item; do
-            [ -z "$item" ] || { echo "left over: mount $item"; umount -l -- "$item"; }
-        done <<< "$(our_mounts '=')"
+        unmount_all '='
+        all_ended || return 1
         sleep 0.5
     done
     return 1
@@ -202,28 +325,27 @@ clean_up() {
     trap '' INT TERM HUP PIPE
     trap - EXIT
     [ -z "$work" ] || hold_loops
-    if [ -n "$tests_pid" ]; then
-        kill -TERM "$tests_pid" 2>/dev/null
-        wait "$tests_pid" 2>/dev/null
-    fi
     if [ -n "$work" ]; then
+        stop_tests
         remove_left_over
         if [ -n "$(unsure_loops)" ]; then
             echo "root-tests: not detached; look at them with \`losetup --list\`:"
             unsure_loops
             [ "$status" != 0 ] || status=1
         fi
-        if [ -n "$(left_over)" ]; then
+        if [ -n "$(left_over)" ] || ! all_ended; then
             echo "root-tests: could not remove everything, $work is kept:"
+            still_running | sed 's/^/still running: process /'
             left_over
-            status=1
+            [ "$status" != 0 ] || status=1
         else
             remove_work_dir || status=1
         fi
     fi
     if [ -n "$tee_pid" ]; then
         exec 1>&3 2>&4 3>&- 4>&-
-        wait "$tee_pid" 2>/dev/null
+        # It ends with the last process that has our output.
+        wait_for "$GRACE" has_ended "$tee_pid" && wait "$tee_pid" 2>/dev/null
     fi
     exit "$status"
 }
@@ -288,22 +410,30 @@ echo "apfs module: $(modinfo -F version apfs 2>/dev/null || echo none)," \
 echo "commit $(as_user git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 echo "== tests (at most $LIMIT s)"
-# In the background, as the shell only handles signals at once while it waits.
+# In the background, as the shell only handles signals between two commands. `timeout` is only
+# for the case that this script is killed.
 (cd -- "$repo/crates/asif-cli" &&
-    TMPDIR=$work exec timeout -k 10 "$LIMIT" "$binary" --ignored --test-threads=1) \
+    TMPDIR=$work exec timeout -k 10 "$((LIMIT + 60))" "$binary" --ignored --test-threads=1) \
     > "$work/output" 2>&1 &
 tests_pid=$!
 tail -n +1 -f --pid="$tests_pid" "$work/output" &
 tail_pid=$!
-wait "$tests_pid"
-status=$?
-tests_pid=
-wait "$tail_pid"
+if wait_for "$LIMIT" has_ended "$tests_pid"; then
+    wait "$tests_pid"
+    status=$?
+    tests_pid=
+else
+    echo "root-tests: the time limit was reached"
+    status=124
+    stop_tests
+fi
+# It ends together with `timeout`.
+wait_for "$GRACE" has_ended "$tail_pid" || kill "$tail_pid" 2>/dev/null
+wait "$tail_pid" 2>/dev/null
 
 echo "== result"
 skipped=$(grep -c 'skipped: ' "$work/output")
 [ "$skipped" = 0 ] || { echo "$skipped skipped:"; grep -o 'skipped: .*' "$work/output"; }
-[ "$status" != 124 ] || echo "the time limit was reached"
 after=$(loops_of_others)
 if [ "$before" != "$after" ]; then
     echo "note: loop devices of other programs changed meanwhile:"
