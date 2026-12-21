@@ -37,7 +37,7 @@ The files are owned by uid and gid 99 on disk, so `asif mount` has to map owners
 
 ## Read-only mounts through asif-fuse
 
-**PENDING: these tests have not been run as root yet. Nothing below is a result.**
+Run on 2026-12-21: 9 of 9 tests passed, none skipped, nothing left behind. The tests took 2.9 s.
 
 Purpose: `asif mount` and `asif unmount` with real loop devices and the real APFS driver. Everything that works without root is part of `cargo test`: the order of all steps, the rollback and a crash at every step (simulated system, `mount.rs`), and failures up to the loop device (user namespace, `tests/mount.rs`).
 
@@ -51,21 +51,21 @@ The script builds as the calling user, needs the sample images next to the repos
 
 | Component | Version |
 |---|---|
-| Kernel | pending |
-| linux-apfs-rw | pending |
-| util-linux | pending |
-| Commit | pending |
+| Kernel | 7.3.9-1-cachyos |
+| linux-apfs-rw | 0.3.22 |
+| util-linux | 2.42.4 |
+| Commit | 190e05c |
 
 | Check | Result |
 |---|---|
-| `klein.asif`: 506 checksums, options `ro,nosuid,nodev`, read-only loop device, owner mapping | pending |
-| `gross.asif`: the same | pending |
-| `--keep-owner` and no sudo variables: stored owner 99 | pending |
-| Busy file system: unmount fails, everything stays usable, retry works | pending |
-| Forced mount failure: no loop device, no FUSE mount left | pending |
-| Killed server: cleaned up by `unmount` and by the next `mount` | pending |
-| Killed `asif mount`, before and after the loop device is recorded: cleaned up by `unmount` | pending |
-| Replaced loop device: left alone by `unmount` | pending |
-| `asif attach` as root | pending |
+| `klein.asif`: 506 checksums, options `ro,nosuid,nodev`, read-only loop device, owner mapping | OK |
+| `gross.asif`: the same | OK |
+| `--keep-owner` and no sudo variables: stored owner 99 | OK |
+| Busy file system: unmount fails, everything stays usable, retry works | OK |
+| Forced mount failure: no loop device, no FUSE mount left | OK |
+| Killed server: cleaned up by `unmount` and by the next `mount` | OK |
+| Killed `asif mount`, before and after the loop device is recorded: cleaned up by `unmount` | OK |
+| Replaced loop device: left alone by `unmount` | OK |
+| `asif attach` as root | OK |
 
-Not covered by these tests: the apfs-fuse backend, unless only that is installed; writing.
+Not covered by this run: the apfs-fuse backend (not installed), util-linux before 2.40, other kernels, writing.
