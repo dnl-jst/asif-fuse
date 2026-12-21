@@ -120,7 +120,7 @@ impl Storage for MemStorage {
     }
 }
 
-/// One mutating call on a [`Recorder`].
+/// One mutating call on a [`SimStorage`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Write { off: u64, data: Vec<u8> },
@@ -162,26 +162,32 @@ pub struct Fault {
 type FaultRule = Box<dyn FnMut(&Op) -> Option<Fault> + Send>;
 
 #[derive(Default)]
-struct RecorderInner {
+struct SimInner {
+    /// Content before the first logged operation.
+    initial: Vec<u8>,
     ops: Vec<Op>,
     /// Indexes in `ops` of writes that were cut short.
     short: Vec<usize>,
     rule: Option<FaultRule>,
 }
 
-/// [`MemStorage`] that logs every mutating call in order and can make chosen ones fail. Failed
-/// calls are not logged, except for the bytes a short write still stored.
+/// Simulated disk: a [`MemStorage`] that logs every mutating call in order, can make chosen ones
+/// fail, and knows what a crash may leave. Failed calls are not logged, except for the bytes a
+/// short write still stored.
 #[derive(Clone, Default)]
-pub struct Recorder {
+pub struct SimStorage {
     pub mem: MemStorage,
-    inner: Arc<Mutex<RecorderInner>>,
+    inner: Arc<Mutex<SimInner>>,
 }
 
-impl Recorder {
+impl SimStorage {
     pub fn new(data: Vec<u8>) -> Self {
-        Recorder {
+        SimStorage {
+            inner: Arc::new(Mutex::new(SimInner {
+                initial: data.clone(),
+                ..SimInner::default()
+            })),
             mem: MemStorage::new(data),
-            inner: Arc::default(),
         }
     }
     pub fn bytes(&self) -> Vec<u8> {
@@ -193,15 +199,39 @@ impl Recorder {
     pub fn op_count(&self) -> usize {
         self.inner.lock().unwrap().ops.len()
     }
-    /// The operations logged since the last call, removing them from the log.
+    /// The operations logged since the last call, removing them from the log. What they did
+    /// counts as durable from now on.
     pub fn take_ops(&self) -> Vec<Op> {
         let mut g = self.inner.lock().unwrap();
+        g.initial = self.mem.bytes();
         g.short.clear();
         std::mem::take(&mut g.ops)
     }
-    /// Which entries of [`ops`](Self::ops) are writes that were cut short by a fault.
-    pub fn short_writes(&self) -> Vec<usize> {
-        self.inner.lock().unwrap().short.clone()
+    /// What the disk may hold after a crash now: everything before the last `sync_data`, and
+    /// different subsets of the sectors written and of the length and hole changes since then.
+    pub fn crash_images(&self, seed: u64) -> impl Iterator<Item = Vec<u8>> {
+        let mut now = None;
+        self.for_each_crash(|_, state| now = Some(state.clone()));
+        let now = now.expect("there is always a state before the first operation");
+        let subsets = now.subsets(seed).into_iter();
+        subsets.map(move |keep| now.image(&keep))
+    }
+    /// Call `visit` for a crash before the first logged operation and after each of them, with
+    /// the number of operations until then.
+    pub fn for_each_crash(&self, mut visit: impl FnMut(usize, &CrashState)) {
+        let g = self.inner.lock().unwrap();
+        let (ops, short) = (g.ops.clone(), g.short.clone());
+        let mut state = CrashState {
+            synced: g.initial.clone(),
+            current: g.initial.clone(),
+            loose: vec![],
+        };
+        drop(g);
+        visit(0, &state);
+        for (i, op) in ops.iter().enumerate() {
+            state.apply(op, short.contains(&i));
+            visit(i + 1, &state);
+        }
     }
     /// Ask `rule` before every mutating call whether it fails.
     pub fn fail_if(&self, rule: impl FnMut(&Op) -> Option<Fault> + Send + 'static) {
@@ -245,7 +275,7 @@ impl Recorder {
     }
 }
 
-impl Storage for Recorder {
+impl Storage for SimStorage {
     fn len(&self) -> io::Result<u64> {
         self.mem.len()
     }
@@ -266,6 +296,78 @@ impl Storage for Recorder {
     }
     fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
         self.run(Op::Punch { off, len })
+    }
+}
+
+/// A disk with a volatile cache at one point of time.
+#[derive(Clone)]
+pub struct CrashState {
+    /// Content at the last sync.
+    synced: Vec<u8>,
+    /// Content that a program sees.
+    current: Vec<u8>,
+    /// Changes since the last sync, and whether they are a torn metadata sector. A disk does not
+    /// tear sectors, so such a one is dropped at a crash; but it must be replaced before the next
+    /// sync, which would make it durable.
+    loose: Vec<(Op, bool)>,
+}
+
+impl CrashState {
+    fn apply(&mut self, op: &Op, short: bool) {
+        op.apply(&mut self.current);
+        match op {
+            Op::Sync => {
+                for (op, _) in self.loose.drain(..) {
+                    op.apply(&mut self.synced);
+                }
+            }
+            // The disk gets whole sectors with their content at that time.
+            Op::Write { off, data } => {
+                let last = off + data.len() as u64;
+                let torn = short && data.len() < 512;
+                for pos in (off / 512 * 512..last).step_by(512) {
+                    let start = pos as usize;
+                    let end = (start + 512).min(self.current.len());
+                    let data = self.current[start..end].to_vec();
+                    self.loose.push((Op::Write { off: pos, data }, torn));
+                }
+            }
+            other => self.loose.push((other.clone(), false)),
+        }
+    }
+
+    /// Which of the loose changes arrive: none, all, single ones, all but single ones, and
+    /// random ones.
+    fn subsets(&self, seed: u64) -> Vec<Vec<bool>> {
+        let n = self.loose.len();
+        let mut subsets = vec![vec![false; n], vec![true; n]];
+        for i in (0..n).step_by(n / 12 + 1).chain(n.checked_sub(1)) {
+            subsets.push((0..n).map(|k| k == i).collect());
+            subsets.push((0..n).map(|k| k != i).collect());
+        }
+        for r in 0..4 {
+            let bits = pseudo_random(seed ^ r, n);
+            subsets.push(bits.iter().map(|b| b & 1 == 1).collect());
+        }
+        subsets.sort_unstable();
+        subsets.dedup();
+        subsets
+    }
+
+    fn image(&self, keep: &[bool]) -> Vec<u8> {
+        let mut file = self.synced.clone();
+        for ((op, torn), keep) in self.loose.iter().zip(keep) {
+            if *keep && !torn {
+                op.apply(&mut file);
+            }
+        }
+        file
+    }
+
+    /// What the disk may hold after a crash, see [`SimStorage::crash_images`].
+    pub fn images(&self, seed: u64) -> impl Iterator<Item = Vec<u8>> {
+        let subsets = self.subsets(seed).into_iter();
+        subsets.map(|keep| self.image(&keep))
     }
 }
 

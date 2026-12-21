@@ -24,12 +24,12 @@ fn builder() -> ImageBuilder {
     ImageBuilder::new().dir_versions(4, 5)
 }
 
-fn writable(b: ImageBuilder) -> (Recorder, Image<Recorder>) {
+fn writable(b: ImageBuilder) -> (SimStorage, Image<SimStorage>) {
     writable_bytes(b.build())
 }
 
-fn writable_bytes(bytes: Vec<u8>) -> (Recorder, Image<Recorder>) {
-    let rec = Recorder::new(bytes);
+fn writable_bytes(bytes: Vec<u8>) -> (SimStorage, Image<SimStorage>) {
+    let rec = SimStorage::new(bytes);
     let img = Image::from_storage_writable(rec.clone()).unwrap();
     (rec, img)
 }
@@ -63,7 +63,7 @@ fn assert_same(got: &[u8], want: &[u8], what: &str) {
 }
 
 /// Open the stored bytes afresh and require a clean structure and the given content.
-fn reopen(rec: &Recorder, want: &[u8]) -> Image<MemStorage> {
+fn reopen(rec: &SimStorage, want: &[u8]) -> Image<MemStorage> {
     let img = Image::from_storage(MemStorage::new(rec.bytes())).unwrap();
     assert_eq!(img.check().unwrap().problems, [""; 0]);
     assert_same(&read_all(&img), want, "reopened image");
@@ -93,14 +93,14 @@ fn phys<S: Storage>(img: &Image<S>, chunk: u64) -> u64 {
 }
 
 /// Physical chunk `p` of the stored file; bytes past its end are missing.
-fn physical(rec: &Recorder, p: u64) -> Vec<u8> {
+fn physical(rec: &SimStorage, p: u64) -> Vec<u8> {
     let bytes = rec.bytes();
     let start = (p as usize * CS).min(bytes.len());
     bytes[start..(start + CS).min(bytes.len())].to_vec()
 }
 
 /// Sector states of `chunk` in the stored bitmap of 32 KiB images (one group per table).
-fn stored_states(rec: &Recorder, table_chunk: u64, chunk: u64) -> Vec<u8> {
+fn stored_states(rec: &SimStorage, table_chunk: u64, chunk: u64) -> Vec<u8> {
     let bytes = rec.bytes();
     let bitmap = u64_at(&bytes, table_chunk as usize * CS + 2048 * 8) as usize;
     assert_ne!(bitmap, 0, "no bitmap chunk");
@@ -113,7 +113,7 @@ fn stored_states(rec: &Recorder, table_chunk: u64, chunk: u64) -> Vec<u8> {
 
 /// No physical chunk contains 0xEE any more. Only what lies beyond the logical end of the
 /// short last chunk of 10 sectors may.
-fn assert_no_stale_bytes(rec: &Recorder) {
+fn assert_no_stale_bytes(rec: &SimStorage) {
     for (p, chunk) in rec.bytes().chunks(CS).enumerate() {
         assert!(!chunk[..5120].contains(&0xEE), "stale bytes in chunk {p}");
     }
@@ -1260,7 +1260,7 @@ fn is_switch(op: &Op, bytes: &[u8]) -> bool {
 /// Flush while the `n`th call that is neither a sync nor the switch of the directory finds no
 /// room, `written` bytes of it still arriving. Returns whether the flush was complete, because
 /// it had fewer such calls or only punching a hole failed.
-fn flush_without_room(rec: &Recorder, img: &Image<Recorder>, n: usize, written: usize) -> bool {
+fn flush_without_room(rec: &SimStorage, img: &Image<SimStorage>, n: usize, written: usize) -> bool {
     let bytes = rec.bytes();
     let mut seen = 0;
     rec.fail_if(move |op| {
@@ -1287,7 +1287,7 @@ fn busy_windows() -> Vec<(u64, usize)> {
 }
 
 /// Changes of every kind, including a new table, a new bitmap chunk and holes.
-fn busy_changes(img: &Image<Recorder>) {
+fn busy_changes(img: &Image<SimStorage>) {
     img.write_at(&[1; 5000], 100).unwrap();
     img.discard(CS64, CS64).unwrap();
     img.write_at(&[2; 100], 3 * CS64 + 700).unwrap();
@@ -1389,7 +1389,7 @@ fn flush_without_room_can_be_retried() {
         for written in [0, 100, 511] {
             let (rec, img) = writable(busy_image());
             let windows = busy_windows();
-            let content = |img: &Image<Recorder>| read_windows(img, &busy_windows());
+            let content = |img: &Image<SimStorage>| read_windows(img, &busy_windows());
             let mut history = History::of_windows(&rec, &content(&img), windows);
             busy_changes(&img);
             let model = content(&img);
@@ -1569,7 +1569,7 @@ fn stale_inactive_entries_are_harmless_at_every_crash_point() {
                 let (rec, img) = writable(b);
                 let windows = vec![(0, 5 * CS), (2048 * CS64, CS)];
                 let content =
-                    |img: &Image<Recorder>| read_windows(img, &[(0, 5 * CS), (2048 * CS64, CS)]);
+                    |img: &Image<SimStorage>| read_windows(img, &[(0, 5 * CS), (2048 * CS64, CS)]);
                 let mut history = History::of_windows(&rec, &content(&img), windows);
                 // In place only: the directory is left alone.
                 img.write_at(&[1; 100], 50).unwrap();
@@ -1739,7 +1739,7 @@ fn open_writable_wants_a_regular_writable_file() {
 
 #[test]
 fn readonly_image_rejects_writes() {
-    let rec = Recorder::new(builder().full(0, &[1; CS]).build());
+    let rec = SimStorage::new(builder().full(0, &[1; CS]).build());
     let img = Image::from_storage(rec.clone()).unwrap();
     for r in [
         img.write_at(&[1], 0),
@@ -1828,7 +1828,7 @@ fn assert_old_or_new(got: &[u8], versions: &[&Vec<u8>], what: &str) {
 /// Library calls on a recorded image with the logical content after each of them.
 struct History {
     initial: Vec<u8>,
-    rec: Recorder,
+    rec: SimStorage,
     /// Content after each step, and the log length at that point.
     steps: Vec<(usize, Vec<u8>)>,
     /// Steps that ended with a completed flush.
@@ -1843,13 +1843,13 @@ fn read_windows<S: Storage>(img: &Image<S>, windows: &[(u64, usize)]) -> Vec<u8>
 }
 
 impl History {
-    fn new(rec: &Recorder, model: &[u8]) -> Self {
+    fn new(rec: &SimStorage, model: &[u8]) -> Self {
         Self::of_windows(rec, model, vec![(0, model.len())])
     }
 
     /// For images too large to be compared as a whole: `model` and the content passed to
     /// `step` are the `windows` one after the other.
-    fn of_windows(rec: &Recorder, model: &[u8], windows: Vec<(u64, usize)>) -> Self {
+    fn of_windows(rec: &SimStorage, model: &[u8], windows: Vec<(u64, usize)>) -> Self {
         History {
             windows,
             initial: rec.bytes(),
@@ -1863,7 +1863,7 @@ impl History {
         self.steps.push((self.rec.op_count(), model.to_vec()));
     }
 
-    fn flush(&mut self, img: &Image<Recorder>) {
+    fn flush(&mut self, img: &Image<SimStorage>) {
         img.flush().unwrap();
         let model = self.steps.last().unwrap().1.clone();
         self.step(&model);
@@ -1884,31 +1884,7 @@ impl History {
             let got = read_windows(&img, &self.windows);
             assert_same(&got, &last.1, "reopened image");
         }
-        let short = self.rec.short_writes();
-        let (mut current, mut synced) = (self.initial.clone(), self.initial.clone());
-        // Changes since the last sync, and whether they are a torn metadata sector. A disk does
-        // not tear sectors, so such a one is dropped at a crash; but it must be replaced before
-        // the next sync, which would make it durable.
-        let mut loose: Vec<(Op, bool)> = vec![];
-        for cut in 0..=ops.len() {
-            if cut > 0 {
-                ops[cut - 1].apply(&mut current);
-                match &ops[cut - 1] {
-                    Op::Sync => loose.drain(..).for_each(|o| o.0.apply(&mut synced)),
-                    // The disk gets whole sectors with their content at that time.
-                    Op::Write { off, data } => {
-                        let last = off + data.len() as u64;
-                        let torn = short.contains(&(cut - 1)) && data.len() < 512;
-                        for pos in (off / 512 * 512..last).step_by(512) {
-                            let start = pos as usize;
-                            let end = (start + 512).min(current.len());
-                            let data = current[start..end].to_vec();
-                            loose.push((Op::Write { off: pos, data }, torn));
-                        }
-                    }
-                    other => loose.push((other.clone(), false)),
-                }
-            }
+        self.rec.for_each_crash(|cut, state| {
             // The step running at the cut, and the last flush that had completed before it.
             let now = self.steps.iter().position(|s| s.0 >= cut).unwrap();
             let base = self.flushed.iter().rfind(|&&f| self.steps[f].0 <= cut);
@@ -1916,30 +1892,14 @@ impl History {
                 .iter()
                 .map(|s| &s.1)
                 .collect();
-            let n = loose.len();
-            let mut subsets: Vec<Vec<bool>> = vec![vec![false; n], vec![true; n]];
-            for i in (0..n).step_by(n / 12 + 1).chain(n.checked_sub(1)) {
-                subsets.push((0..n).map(|k| k == i).collect());
-                subsets.push((0..n).map(|k| k != i).collect());
-            }
-            for r in 0..4 {
-                let bits = pseudo_random(seed ^ (cut as u64) << 8 ^ r, n);
-                subsets.push(bits.iter().map(|b| b & 1 == 1).collect());
-            }
-            for keep in subsets {
-                let mut file = synced.clone();
-                for ((op, torn), keep) in loose.iter().zip(&keep) {
-                    if *keep && !torn {
-                        op.apply(&mut file);
-                    }
-                }
+            for file in state.images(seed ^ (cut as u64) << 8) {
                 let what = format!("crash after {cut} of {} ({})", ops.len(), kinds(&ops));
                 let img = Image::from_storage(MemStorage::new(file))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert_eq!(img.check().unwrap().problems, [""; 0], "{what}");
                 assert_old_or_new(&read_windows(&img, &self.windows), &versions, &what);
             }
-        }
+        });
     }
 }
 
