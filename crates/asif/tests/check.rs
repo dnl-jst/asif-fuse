@@ -141,7 +141,7 @@ fn data_chunk_reusing_a_bitmap_chunk() {
 
 #[test]
 fn bitmap_chunk_shared_between_groups() {
-    // One group per table: tables 0 and 1 both point their bitmap at chunk 3.
+    // One group per table: tables 0 and 1 both point their bitmap at chunk 2.
     let b = ImageBuilder::new()
         .partial(0, &[1; CS], &[1])
         .partial(2048, &[2; CS], &[1])
@@ -225,23 +225,74 @@ fn bitmap_state_3_is_a_problem() {
 }
 
 #[test]
-fn bitmap_state_3_beyond_the_logical_size_is_not_judged() {
-    // Logical size: 1 chunk + 4 sectors. Sector 4 of chunk 1 lies past the end.
-    let ok = check(
+fn bitmap_state_3_is_a_problem_outside_the_logical_size() {
+    // Logical size: 1 chunk + 4 sectors. Sector 4 of chunk 1 lies past the end of the image,
+    // but state 3 is invalid wherever it is.
+    let r = check(
         ImageBuilder::new()
             .size_sectors(64 + 4)
             .partial(1, &[1; CS], &[1, 1, 1, 1, 3]),
     );
+    assert_problem(&r, "table 0 group 0 entry 1");
+    assert_problem(&r, "state 3 at sector 4");
+    // A chunk wholly in the metadata area is judged in full.
+    let r = check(ImageBuilder::new().partial(20, &[1; CS], &[3]));
+    assert_problem(&r, "table 0 group 0 entry 20");
+    assert_problem(&r, "state 3 at sector 0");
+}
+
+#[test]
+fn truncated_bitmap_slice_in_the_metadata_area() {
+    let mut b = ImageBuilder::new().raw_entry(20, 0);
+    let p = b.put_chunk(&[1; CS]);
+    let b = b
+        .raw_entry(20, STATUS_PARTIAL | p)
+        .set_bitmap(20, &[0b01])
+        .truncate_last_chunk(8);
+    let r = check(b);
+    assert_problem(&r, "table 0 group 0 entry 20");
+    assert_problem(&r, "bitmap lies beyond end of file");
+}
+
+#[test]
+fn allocated_sector_beyond_end_of_file_in_the_metadata_area() {
+    let ok = check(
+        ImageBuilder::new()
+            .partial(20, &[1; CS], &[1, 1])
+            .truncate_last_chunk(1024),
+    );
     assert_clean(&ok);
     let bad = check(
         ImageBuilder::new()
-            .size_sectors(64 + 4)
-            .partial(1, &[1; CS], &[1, 1, 1, 3]),
+            .partial(20, &[1; CS], &[1, 1, 1])
+            .truncate_last_chunk(1024),
     );
-    assert_problem(&bad, "state 3");
-    // A chunk wholly beyond the logical size is not judged either.
-    let r = check(ImageBuilder::new().partial(20, &[1; CS], &[3]));
-    assert_clean(&r);
+    assert_problem(&bad, "table 0 group 0 entry 20");
+    assert_problem(&bad, "sector 2 is allocated but lies beyond end of file");
+}
+
+#[test]
+fn truncated_full_chunk_in_the_metadata_area() {
+    let r = check(
+        ImageBuilder::new()
+            .full(20, &[1; CS])
+            .truncate_last_chunk(1000),
+    );
+    assert_problem(&r, "full chunk");
+    assert_problem(&r, "truncated");
+}
+
+#[test]
+fn truncated_tail_of_the_last_logical_full_chunk_is_accepted() {
+    // Logical size: 1 chunk + 4 sectors; chunk 1 is the last logical chunk.
+    let build = |keep| {
+        ImageBuilder::new()
+            .size_sectors(64 + 4)
+            .full(1, &[1; CS])
+            .truncate_last_chunk(keep)
+    };
+    assert_clean(&check(build(2048)));
+    assert_problem(&check(build(1536)), "truncated");
 }
 
 #[test]
@@ -432,6 +483,25 @@ fn io_errors_are_errors_not_problems() {
 }
 
 #[test]
+fn io_errors_in_the_table_tail_and_the_bitmap_are_errors() {
+    let mk = || {
+        let st = ImageBuilder::new()
+            .partial(0, &[1; CS], &[1])
+            .build_storage();
+        (st.clone(), Image::from_storage(st).unwrap())
+    };
+    // Table 0 is chunk 1; its unused tail starts after the entries.
+    let (st, img) = mk();
+    let tail = (CS + TABLE_ENTRY_BYTES) as u64;
+    st.fail_reads(tail + 8, tail + 9);
+    assert!(matches!(img.check(), Err(Error::Io(_))));
+    // The bitmap chunk is chunk 2.
+    let (st, img) = mk();
+    st.fail_reads(2 * CS as u64, 2 * CS as u64 + 1);
+    assert!(matches!(img.check(), Err(Error::Io(_))));
+}
+
+#[test]
 fn check_is_repeatable() {
     let img = Image::from_storage(
         ImageBuilder::new()
@@ -472,18 +542,19 @@ proptest! {
 
     #[test]
     fn mutated_images_never_panic(
-        edits in prop::collection::vec((0u8..5, any::<u16>(), any::<u8>()), 1..8),
+        edits in prop::collection::vec((0u8..6, any::<u16>(), any::<u8>()), 1..8),
         truncate in prop::option::of(0usize..400_000),
     ) {
         let mut bytes = robustness_image();
         // Regions: header, both directory copies, table 0 (first entries and bitmap entry),
-        // bitmap chunk.
-        let regions: [(usize, usize); 5] = [
+        // bitmap chunk (builder order: table 1, data 2, bitmap 3, data 4).
+        let regions: [(usize, usize); 6] = [
             (0, 0x50),
             (0x200, 0x20),
             (0x4000, 0x20),
             (CS, 64),
             (CS + 8 * 2048 - 8, 16),
+            (3 * CS, 48), // bitmap chunk: slices of the first chunks
         ];
         for (r, pos, val) in edits {
             let (start, len) = regions[r as usize];

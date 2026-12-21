@@ -28,8 +28,9 @@ pub struct Report {
     pub unmapped: u64,
     /// Logical chunks partially allocated (status 3).
     pub partial: u64,
-    /// Physical chunks inside the file that nothing references, ascending. Chunks referenced
-    /// only by the inactive directory's tables do not count as unreferenced.
+    /// Physical chunks inside the file that nothing references, ascending. Only the table
+    /// chunks of the inactive directory are exempt; chunks reachable solely through such a
+    /// table are listed.
     pub unreferenced: Vec<u64>,
     /// Structural problems found, at most 1000 followed by a "further problems omitted" line.
     pub problems: Vec<String>,
@@ -105,7 +106,8 @@ impl<'a, S: Storage> Checker<'a, S> {
 
     /// Validate a reference to physical chunk `p` made by `owner` and mark it referenced.
     /// Returns `true` if the reference is usable (inside the file and not seen before).
-    /// `is_table` references may repeat only as the same table, never for data or bitmaps.
+    /// Every repeated reference is a problem. Data and bitmap references (`!is_table`) may
+    /// additionally not hit a table chunk of the inactive directory.
     fn claim(&mut self, p: u64, is_table: bool, owner: impl Display + Copy) -> bool {
         if let Err(e) = check_chunk_start(p, self.geom, self.file_len, owner) {
             self.problem(message(e));
@@ -229,7 +231,9 @@ impl<'a, S: Storage> Checker<'a, S> {
                 ChunkState::Unmapped => self.report.unmapped += u64::from(logical),
                 ChunkState::Full(p) => {
                     self.report.full += u64::from(logical);
-                    if self.claim(p, false, ctx) && !self.chunk_fits_file(p) {
+                    if self.claim(p, false, ctx)
+                        && !self.backed_by_file(p, self.required_len(group_base + k as u64))
+                    {
                         self.problem(format_args!(
                             "{ctx}: full chunk {p} is truncated by end of file"
                         ));
@@ -238,7 +242,7 @@ impl<'a, S: Storage> Checker<'a, S> {
                 ChunkState::Partial(p) => {
                     self.report.partial += u64::from(logical);
                     needs_bitmap = true;
-                    if self.claim(p, false, ctx) && logical {
+                    if self.claim(p, false, ctx) {
                         partials.push((k, p));
                     }
                 }
@@ -269,15 +273,29 @@ impl<'a, S: Storage> Checker<'a, S> {
         Ok(())
     }
 
-    fn chunk_fits_file(&self, p: u64) -> bool {
-        p.checked_add(1)
-            .and_then(|e| e.checked_mul(self.geom.chunk_size))
+    /// Number of bytes of logical chunk `chunk` that must be backed by the file: all of them,
+    /// except in the last logical chunk, whose tail beyond the logical size is never read.
+    fn required_len(&self, chunk: u64) -> u64 {
+        let cs = self.geom.chunk_size;
+        if chunk < self.logical_chunks {
+            cs.min(self.geom.size - chunk * cs) // chunk * cs < size here
+        } else {
+            cs
+        }
+    }
+
+    /// Whether the first `len` bytes of physical chunk `p` lie inside the file.
+    fn backed_by_file(&self, p: u64, len: u64) -> bool {
+        p.checked_mul(self.geom.chunk_size)
+            .and_then(|s| s.checked_add(len))
             .is_some_and(|end| end <= self.file_len)
     }
 
-    /// Judge the bitmap slice of the partial logical chunk `chunk` (entry `k` of its group,
-    /// data at physical chunk `p`, bitmap at physical chunk `b`). Only sectors inside the
-    /// logical size are judged.
+    /// Judge the bitmap slice of the claimed partial chunk `chunk` (entry `k` of its group,
+    /// data at physical chunk `p`, bitmap at physical chunk `b`), wherever the chunk is. The
+    /// whole slice must lie inside the file and may not contain state 3; allocated sectors
+    /// must be backed by the file, except those in the tail of the last logical chunk beyond
+    /// the logical size.
     fn judge_partial(
         &mut self,
         ctx: impl Display + Copy,
@@ -288,8 +306,8 @@ impl<'a, S: Storage> Checker<'a, S> {
     ) -> Result<(), Error> {
         let geom = self.geom;
         let (cs, block) = (geom.chunk_size, geom.block_size);
-        let in_size = geom.size - chunk * cs; // chunk is logical, so this is positive
-        let sectors = (cs / block).min(in_size.div_ceil(block));
+        let sectors = cs / block;
+        let required = self.required_len(chunk);
         let bytes = sectors.div_ceil(4);
         let start = b * cs + k as u64 * (cs / geom.group_chunks);
         if start + bytes > self.file_len {
@@ -302,7 +320,9 @@ impl<'a, S: Storage> Checker<'a, S> {
         for s in 0..sectors {
             match sector_state(bits[(s / 4) as usize], (s % 4) as u8) {
                 3 => state3 = state3.or(Some(s)),
-                1 if (p * cs + (s + 1) * block) > self.file_len => beyond = beyond.or(Some(s)),
+                1 if s * block < required && !self.backed_by_file(p, (s + 1) * block) => {
+                    beyond = beyond.or(Some(s));
+                }
                 _ => {}
             }
         }
