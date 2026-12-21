@@ -428,11 +428,14 @@ fn finish(c: &mut Command) -> Run {
     let o = rx.recv_timeout(PATIENCE);
     let o = o.unwrap_or_else(|_| panic!("{c:?} (pid {pid}) hangs"));
     let o = o.unwrap();
-    Run {
+    let r = Run {
         code: o.status.code().unwrap(),
         out: String::from_utf8_lossy(&o.stdout).into_owned(),
         err: String::from_utf8_lossy(&o.stderr).into_owned(),
-    }
+    };
+    // Only shown if the test fails, whatever its assertion mentions.
+    eprintln!("{c:?}\nexit code {}\n{}{}", r.code, r.out, r.err);
+    r
 }
 
 macro_rules! fixture {
@@ -2193,11 +2196,12 @@ fn a_killed_server_loses_nothing_that_was_synced() {
                     scope.spawn(move || {
                         let start = w * 80 * BLOCK;
                         // Per block: the version written last and the one synced last.
-                        let mut versions = [(0u8, 0u8); 80];
+                        // They only grow, however far a fast machine gets.
+                        let mut versions = [(0u64, 0u64); 80];
                         for i in 0.. {
-                            let (block, version) = (i * 7 % 80, (i / 80 % 200 + 1) as u8);
+                            let (block, version) = (i * 7 % 80, (i / 80 + 1) as u64);
                             versions[block].0 = version;
-                            let data = [version; BLOCK];
+                            let data = version.to_le_bytes().repeat(BLOCK / 8);
                             let off = (start + block * BLOCK) as u64;
                             if disk.write_all_at(&data, off).is_err() {
                                 break;
@@ -2230,13 +2234,13 @@ fn a_killed_server_loses_nothing_that_was_synced() {
         for (w, versions) in parts.iter().enumerate() {
             for (block, &(written, saved)) in versions.iter().enumerate() {
                 let start = (w * 80 + block) * BLOCK;
-                for i in start..start + BLOCK {
-                    let old = saved == 0 && raw[i] == before[i];
-                    let new = written != 0 && (saved.max(1)..=written).contains(&raw[i]);
+                for i in (start..start + BLOCK).step_by(8) {
+                    let word = u64::from_le_bytes(raw[i..i + 8].try_into().unwrap());
+                    let old = saved == 0 && raw[i..i + 8] == before[i..i + 8];
+                    let new = written != 0 && (saved.max(1)..=written).contains(&word);
                     assert!(
                         old || new,
-                        "round {round}, byte {i}: {}, synced {saved}, written {written}",
-                        raw[i]
+                        "round {round}, byte {i}: {word}, synced {saved}, written {written}"
                     );
                 }
                 synced += usize::from(saved > 0);
@@ -2653,7 +2657,12 @@ fn unmount_without_record_gives_up_if_the_server_does_not_answer() {
     let lines: Vec<&str> = r.err.lines().collect();
     assert_eq!(lines.len(), 2, "{}", r.err);
     assert!(lines[0].contains("waiting for the server"), "{}", r.err);
-    for part in ["a.asif", "did not answer", "still attached"] {
+    for part in [
+        "a.asif",
+        "did not answer",
+        "may still be saving",
+        "still attached",
+    ] {
         assert!(lines[1].contains(part), "{part}: {}", r.err);
     }
     assert_eq!(mounts_below(&f.root).len(), 1);
@@ -2687,8 +2696,14 @@ fn unmount_without_record_waits_for_a_slow_save() {
     let r = f.unmount();
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(begin.elapsed() > Duration::from_secs(13), "it did not wait");
-    assert!(r.err.contains("a.asif: still saving"), "{}", r.err);
-    assert_eq!(r.err.lines().count(), 1, "{}", r.err);
+    let (saving, others): (Vec<_>, Vec<_>) = r
+        .err
+        .lines()
+        .partition(|l| l.contains("a.asif: still saving"));
+    assert_eq!(saving.len(), 1, "{}", r.err);
+    // On a busy machine one of its questions can go unanswered for a moment.
+    let waiting = |l: &&str| l.contains("waiting for the server");
+    assert!(others.len() <= 1 && others.iter().all(waiting), "{}", r.err);
     closing.join().unwrap();
     f.assert_nothing_left();
     let saved = f.root.join("saved.asif");

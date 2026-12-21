@@ -408,17 +408,27 @@ impl StateDir {
             let Some(process) = Process::from_status_name(&name).filter(|p| !p.exists()) else {
                 continue;
             };
-            let status = self.read::<Status>(&name).ok().flatten();
-            if !sessions.iter().any(|s| s.process() == process) {
-                failures.extend(status.and_then(|s| s.last_words()));
-                self.delete(&name)?;
+            if sessions.iter().any(|s| s.process() == process) {
+                continue;
             }
+            match self.read::<Status>(&name) {
+                Ok(status) => failures.extend(status.and_then(|s| s.last_words())),
+                Err(e) => failures.push(e.to_string()),
+            }
+            // Whatever goes wrong here, what was found so far must be passed on.
+            failures.extend(self.delete(&name).err().map(|e| e.to_string()));
         }
         for s in &sessions {
             if s.image != image || s.target == target || s.process().exists() {
                 continue;
             }
-            let last_words = self.status(s.process())?.and_then(|s| s.last_words());
+            let last_words = match self.status(s.process()) {
+                Ok(status) => status.and_then(|s| s.last_words()),
+                Err(e) => {
+                    failures.push(e.to_string());
+                    None
+                }
+            };
             let died = (s.writable && s.mount.is_none()).then(|| s.died());
             let words = last_words.or(died);
             failures.extend(words.map(|words| format!("{}: {words}", s.target.display())));
@@ -972,6 +982,38 @@ mod tests {
         assert_eq!(find(), ["/mnt/2: two", &six, &seven]);
         assert_eq!(files(&d), 13);
         assert_eq!(s.status(me).unwrap(), Some(failed("me")));
+    }
+
+    #[test]
+    fn an_unreadable_status_does_not_hide_the_failures_of_others() {
+        let (d, s) = dir();
+        let ours = Path::new("/images/a.asif");
+        let mut unreadable = vec![];
+        for n in 1..=4 {
+            let mut x = session(&format!("/mnt/{n}"));
+            (x.pid, x.writable) = (4_194_305 + n, true);
+            // 1 and 2 have a record. 2 and 4 have a status that cannot be read.
+            if n <= 2 {
+                s.save(&x).unwrap();
+            }
+            if n % 2 == 0 {
+                let name = x.process().status_name();
+                std::fs::create_dir(d.path().join("state").join(&name)).unwrap();
+                unreadable.push(name);
+            } else {
+                let status = Status::Failed(format!("words {n}"));
+                s.save_status(x.process(), &status).unwrap();
+            }
+        }
+        let found = s.unseen_failures(ours, Path::new("/mnt/here")).unwrap();
+        for part in ["/mnt/1: words 1", "words 3", &unreadable[0], &unreadable[1]] {
+            assert!(found.iter().any(|f| f.contains(part)), "{part}: {found:?}");
+        }
+        // That its server has died is known without the status.
+        assert!(
+            found.iter().any(|f| f.starts_with("/mnt/2: the server")),
+            "{found:?}"
+        );
     }
 
     #[test]

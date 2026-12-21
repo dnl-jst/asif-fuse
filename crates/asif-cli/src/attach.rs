@@ -303,7 +303,8 @@ impl<'a> Unrecorded<'a> {
         let (mut asked, mut answered) = (Duration::ZERO, Duration::ZERO);
         let (mut told_waiting, mut told_saving) = (false, false);
         let answer = mounts::save(&file, &self.mount.entry().device, |waited| {
-            // A server that is busy with a save still answers other questions.
+            // A server that is busy with a save still answers other questions, unless programs
+            // that read or write the disk meanwhile occupy all its threads.
             if waited >= asked + Duration::from_secs(1) {
                 asked = waited;
                 if self.mount.answers() {
@@ -326,7 +327,10 @@ impl<'a> Unrecorded<'a> {
         let e = match answer {
             SaveAnswer::Saved => return Ok(Ok(())),
             SaveAnswer::NoAnswer => {
-                return keep(format!("the server of {image} did not answer"));
+                return keep(format!(
+                    "the server of {image} did not answer; it may still be saving \
+                     changes"
+                ));
             }
             SaveAnswer::NotAsked(e) => {
                 return keep(format!(
