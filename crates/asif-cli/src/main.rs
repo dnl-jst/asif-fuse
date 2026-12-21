@@ -1,10 +1,21 @@
 //! `asif`: command line tool for Apple Sparse Image Format disk images.
 #![forbid(unsafe_code)]
 
+mod attach;
 mod check;
+mod fs;
 mod info;
+mod mounts;
+mod serve;
+mod state;
 mod to_raw;
 mod util;
+
+#[cfg(test)]
+#[path = "../../asif/tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+mod testing;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -48,6 +59,24 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Show the content of an image as the read-only file DIR/disk.raw
+    Attach {
+        /// Stay in the foreground until interrupted or unmounted
+        #[arg(long)]
+        foreground: bool,
+        /// The ASIF image
+        image: PathBuf,
+        /// An existing, empty directory
+        dir: PathBuf,
+    },
+    /// Remove an attached image and stop its server
+    Unmount {
+        /// The directory that was passed to `attach`
+        dir: PathBuf,
+    },
+    /// The background process of `attach`
+    #[command(name = serve::COMMAND, hide = true)]
+    Serve { image: PathBuf, dir: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -74,12 +103,19 @@ fn main() -> ExitCode {
             target,
             force,
         } => to_raw::run(source, target, *force),
+        Command::Attach {
+            foreground,
+            image,
+            dir,
+        } => attach::attach(image, dir, *foreground),
+        Command::Unmount { dir } => attach::unmount(dir),
+        Command::Serve { image, dir } => serve::run_background(image, dir),
     };
     match result {
         Ok(code) => code,
         Err(Failure::BrokenPipe) => ExitCode::from(1),
-        Err(Failure::Message(m)) => {
-            print_error(&m);
+        Err(e) => {
+            print_error(&e.to_string());
             ExitCode::from(1)
         }
     }

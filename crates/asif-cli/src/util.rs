@@ -2,16 +2,21 @@
 
 use std::fmt::{self, Display};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why a command did not succeed.
 #[derive(Debug)]
 pub enum Failure {
     /// A message for the user; printed as `asif: <message>`.
     Message(String),
+    /// No attached image is recorded for this directory.
+    NoSession(PathBuf),
     /// Standard output was closed by the reader; exit quietly.
     BrokenPipe,
 }
+
+/// Result of the operations behind the commands.
+pub type Result<T> = std::result::Result<T, Failure>;
 
 impl Failure {
     /// A failure that concerns `path`: `<path>: <reason>`.
@@ -24,15 +29,16 @@ impl Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Failure::Message(m) => f.write_str(m),
+            Failure::NoSession(p) => write!(f, "{}: nothing is attached here", p.display()),
             Failure::BrokenPipe => f.write_str("standard output closed"),
         }
     }
 }
 
 /// Write `text` to standard output without ever panicking.
-pub fn emit(text: &str) -> Result<(), Failure> {
+pub fn emit(text: impl AsRef<[u8]>) -> Result<()> {
     let mut out = io::stdout().lock();
-    out.write_all(text.as_bytes())
+    out.write_all(text.as_ref())
         .and_then(|()| out.flush())
         .map_err(|e| match e.kind() {
             io::ErrorKind::BrokenPipe => Failure::BrokenPipe,

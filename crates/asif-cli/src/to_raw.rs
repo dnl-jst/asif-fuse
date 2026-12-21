@@ -186,13 +186,9 @@ fn check_target(target: &Path, source: &fs::Metadata, force: bool) -> Result<(),
 }
 
 #[cfg(test)]
-#[path = "../../asif/tests/common/mod.rs"]
-mod common;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::to_raw::common::{ImageBuilder, pseudo_random};
+    use crate::common::{ImageBuilder, pseudo_random};
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
