@@ -15,7 +15,7 @@ use crate::{Error, Geometry, Image, Storage};
 
 /// Most problem strings kept; further ones are only counted as "omitted", so a hostile image
 /// cannot exhaust memory.
-const MAX_PROBLEMS: usize = 1000;
+pub(crate) const MAX_PROBLEMS: usize = 1000;
 
 /// Result of [`Image::check`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -345,13 +345,15 @@ impl<S: Storage> Image<S> {
     /// the storage cannot be read. Counters cover logical chunks only; the structure of all
     /// tables of the active directory is validated, including the metadata area beyond the
     /// logical size. The content of the metadata chunk is not parsed.
+    ///
+    /// The check looks at the file. Changes that were not [flushed](Image::flush) yet are not
+    /// part of it; chunks allocated for them are listed as unreferenced.
     pub fn check(&self) -> Result<Report, Error> {
+        // Held to the end, so that no flush changes the structure during the scan.
+        let state = self.state.read().map_err(poisoned)?;
         let file_len = self.storage.len()?;
         let geom = &self.geometry;
-        let (active, directory) = {
-            let s = self.state.read().map_err(poisoned)?;
-            (s.active, s.directory.clone())
-        };
+        let (active, directory) = (state.active, state.pending.flushed_directory(&state));
         let file_chunks = file_len.div_ceil(geom.chunk_size);
         let nbits = usize::try_from(file_chunks)
             .map_err(|_| Error::Corrupt("file has too many chunks".into()))?;

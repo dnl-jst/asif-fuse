@@ -596,6 +596,22 @@ fn to_raw_non_asif_source_is_refused() {
 }
 
 #[test]
+fn images_open_for_writing_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = ImageBuilder::new().dir_versions(1, 2).build();
+    let src = write_image(dir.path(), "busy.asif", &image);
+    let dst = dir.path().join("out.raw");
+    let writer = asif::Image::open_writable(&src).unwrap();
+    for r in [to_raw(&src, &dst, &[]), asif(["check".as_ref(), &*src])] {
+        assert_eq!(r.code, 1, "{}", r.err);
+        assert!(r.err.contains("locked by another process"), "{}", r.err);
+    }
+    assert!(!dst.exists());
+    drop(writer);
+    assert_eq!(to_raw(&src, &dst, &[]).code, 0);
+}
+
+#[test]
 fn to_raw_missing_target_directory_is_reported() {
     let d = tmp();
     let src = write_image(d.path(), "a.asif", &small_image());

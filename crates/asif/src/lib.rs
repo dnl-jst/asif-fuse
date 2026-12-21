@@ -8,6 +8,7 @@ mod geometry;
 mod header;
 mod image;
 mod storage;
+mod write;
 
 pub use check::Report;
 pub use entry::{ChunkState, sector_state};

@@ -1,46 +1,95 @@
 //! Opening and reading ASIF images.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard};
+
+use rustix::io::Errno;
 
 use crate::entry::{
     ChunkState, check_chunk_start, decode_ref, read_raw_table, read_raw_u64s, sector_state,
     validate_directory, validate_table,
 };
+use crate::write::Pending;
 use crate::{Error, FileStorage, Geometry, Header, Slot, Storage};
 
 /// A validated table: raw entries, all of which passed [`validate_table`].
-struct Table {
-    entries: Vec<u64>,
+#[derive(Clone)]
+pub(crate) struct Table {
+    pub(crate) entries: Vec<u64>,
 }
 
-/// Mutable image state, guarded by one lock (write support will mutate it under the same lock).
+/// Mutable image state, guarded by one lock. Readers hold the read lock for their whole
+/// operation, data I/O included, and everything that modifies the image holds the write lock.
+/// So a reader never sees a physical chunk that was released, reused or half converted since it
+/// looked up the entry, and never caches a table that is being changed.
 pub(crate) struct State {
     /// Index (0 or 1) of the active directory copy.
     pub(crate) active: usize,
     /// Sequence number of the active directory.
-    version: u64,
-    /// Entries of the active directory (validated at open).
+    pub(crate) version: u64,
+    /// Entries of the active directory (validated at open), plus tables not yet flushed.
     pub(crate) directory: Vec<u64>,
-    /// Lazily loaded tables, one slot per directory entry.
-    tables: Vec<Option<Arc<Table>>>,
+    /// Lazily loaded tables, one slot per directory entry. Loading needs only the read lock.
+    pub(crate) tables: Vec<OnceLock<Table>>,
+    /// Changes that are not on disk yet.
+    pub(crate) pending: Pending,
 }
 
-/// A readable ASIF image.
+/// An ASIF image, opened for reading only or for reading and writing.
+///
+/// # Writing
+///
+/// Written data and the entries that make it visible reach the disk only through
+/// [`flush`](Image::flush). **Dropping an image does not flush**: everything since the last
+/// successful `flush` is lost then, as after a crash, although the file stays valid. Callers
+/// must call `flush` and look at its result before they drop a writable image.
 pub struct Image<S: Storage = FileStorage> {
     pub(crate) storage: S,
     pub(crate) header: Header,
     pub(crate) geometry: Geometry,
     pub(crate) state: RwLock<State>,
+    pub(crate) writable: bool,
 }
 
 impl Image<FileStorage> {
-    /// Open the image file at `path` read-only.
+    /// Open the image file at `path` read-only, see [`from_file`](Self::from_file).
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Use an already open image file read-only. Takes a shared lock, so it fails with
+    /// [`Error::Locked`] while the image is open for writing elsewhere. File systems that do not
+    /// support locks are accepted.
+    pub fn from_file(file: File) -> Result<Self, Error> {
+        lock_outcome(file.try_lock_shared(), false)?;
         Image::from_storage(FileStorage::new(file))
+    }
+}
+
+/// Judge an attempt to lock the image file. Without lock support in the file system reading goes
+/// on, but writing (`exclusive`) is refused.
+pub(crate) fn lock_outcome(
+    attempt: Result<(), TryLockError>,
+    exclusive: bool,
+) -> Result<(), Error> {
+    let e = match attempt {
+        Ok(()) => return Ok(()),
+        Err(TryLockError::WouldBlock) => return Err(Error::Locked),
+        Err(TryLockError::Error(e)) => e,
+    };
+    let unsupported = e.kind() == io::ErrorKind::Unsupported
+        || [Errno::NOLCK, Errno::NOSYS, Errno::OPNOTSUPP, Errno::INVAL]
+            .iter()
+            .any(|n| e.raw_os_error() == Some(n.raw_os_error()));
+    match (unsupported, exclusive) {
+        (true, false) => Ok(()),
+        (true, true) => Err(Error::Unsupported(format!(
+            "the file system cannot lock the image, which writing needs: {e}"
+        ))),
+        (false, _) => Err(Error::Io(e)),
     }
 }
 
@@ -73,7 +122,7 @@ impl<S: Storage> Image<S> {
         let (active, version) = pick_directory(&copies[0], &copies[1])?;
         let directory = copies.swap_remove(active)[1..].to_vec();
         validate_directory(&directory, &geometry, file_len)?;
-        let tables = vec![None; count];
+        let tables = vec![OnceLock::new(); count];
         Ok(Image {
             storage,
             header,
@@ -83,7 +132,9 @@ impl<S: Storage> Image<S> {
                 version,
                 directory,
                 tables,
+                pending: Pending::default(),
             }),
+            writable: false,
         })
     }
 
@@ -104,7 +155,7 @@ impl<S: Storage> Image<S> {
 
     /// Index (0 or 1) and sequence number of the active directory copy.
     pub fn active_directory(&self) -> Result<(usize, u64), Error> {
-        let s = self.state.read().map_err(poisoned)?;
+        let s = self.read_state()?;
         Ok((s.active, s.version))
     }
 
@@ -115,11 +166,16 @@ impl<S: Storage> Image<S> {
     /// the end of the image (up to the maximum size) are addressable and report their stored
     /// state. Larger numbers fail with [`Error::OutOfRange`].
     pub fn chunk_state(&self, chunk: u64) -> Result<ChunkState, Error> {
-        let (slot, table) = self.locate(chunk)?;
+        let state = self.read_state()?;
+        let (slot, table) = self.locate(&state, chunk)?;
         match table {
             None => Ok(ChunkState::Uninitialized),
             Some(t) => ChunkState::decode(t.entries[slot.data_index]),
         }
+    }
+
+    fn read_state(&self) -> Result<RwLockReadGuard<'_, State>, Error> {
+        self.state.read().map_err(poisoned)
     }
 
     /// Read up to `buf.len()` bytes at logical offset `off`. The result is shorter than the
@@ -131,6 +187,9 @@ impl<S: Storage> Image<S> {
         }
         let n = (size - off).min(buf.len() as u64) as usize;
         let buf = &mut buf[..n];
+        // Held until all data is read, see `State`. Never lock again below this point: a second
+        // read lock could deadlock with a waiting writer.
+        let state = self.read_state()?;
         let file_len = self.storage.len()?;
         let cs = self.geometry.chunk_size;
         let mut done = 0usize;
@@ -138,52 +197,53 @@ impl<S: Storage> Image<S> {
             let pos = off + done as u64;
             let in_chunk = pos % cs;
             let take = (cs - in_chunk).min((n - done) as u64) as usize;
-            self.read_chunk_part(pos / cs, in_chunk, &mut buf[done..done + take], file_len)?;
+            let out = &mut buf[done..done + take];
+            self.read_chunk_part(&state, pos / cs, in_chunk, out, file_len)?;
             done += take;
         }
         Ok(n)
     }
 
     /// Find the slot of `chunk` and its table (`None` when the directory has no table).
-    fn locate(&self, chunk: u64) -> Result<(Slot, Option<Arc<Table>>), Error> {
+    pub(crate) fn locate<'a>(
+        &self,
+        state: &'a State,
+        chunk: u64,
+    ) -> Result<(Slot, Option<&'a Table>), Error> {
         if chunk / self.geometry.chunks_per_table >= self.geometry.table_count {
             return Err(Error::OutOfRange);
         }
         let slot = self.geometry.slot(chunk);
-        let table = self.table(slot.table)?;
+        let table = self.table(state, slot.table)?;
         Ok((slot, table))
     }
 
     /// Return table `t`, loading and validating it on first use.
-    fn table(&self, t: usize) -> Result<Option<Arc<Table>>, Error> {
-        let (entry, cached) = {
-            let s = self.state.read().map_err(poisoned)?;
-            (s.directory[t], s.tables[t].clone())
-        };
-        if cached.is_some() {
-            return Ok(cached);
+    fn table<'a>(&self, state: &'a State, t: usize) -> Result<Option<&'a Table>, Error> {
+        let cell = &state.tables[t];
+        if let Some(table) = cell.get() {
+            return Ok(Some(table));
         }
-        let Some(phys) = decode_ref(entry, "directory")? else {
+        let Some(phys) = decode_ref(state.directory[t], "directory")? else {
             return Ok(None);
         };
         let file_len = self.storage.len()?;
         let entries = read_raw_table(&self.storage, &self.geometry, phys, file_len)?;
         validate_table(&entries, &self.geometry, file_len, t)?;
-        let loaded = Arc::new(Table { entries });
-        let mut s = self.state.write().map_err(poisoned)?;
-        // Another thread may have won the race; keep its copy.
-        Ok(Some(s.tables[t].get_or_insert(loaded).clone()))
+        // Another reader may have won the race; then its identical copy is kept.
+        Ok(Some(cell.get_or_init(|| Table { entries })))
     }
 
     /// Read `out.len()` bytes starting `in_chunk` bytes into logical chunk `chunk`.
     fn read_chunk_part(
         &self,
+        state: &State,
         chunk: u64,
         in_chunk: u64,
         out: &mut [u8],
         file_len: u64,
     ) -> Result<(), Error> {
-        let (slot, table) = self.locate(chunk)?;
+        let (slot, table) = self.locate(state, chunk)?;
         let Some(table) = table else {
             out.fill(0);
             return Ok(());
@@ -195,9 +255,21 @@ impl<S: Storage> Image<S> {
             }
             ChunkState::Full(p) => self.read_physical(p, in_chunk, out, file_len),
             ChunkState::Partial(p) => {
-                let bitmap = decode_ref(table.entries[slot.bitmap_index], "bitmap")?
-                    .ok_or_else(|| Error::Corrupt("partial chunk without bitmap chunk".into()))?;
-                self.read_partial(p, bitmap, &slot, in_chunk, out, file_len)
+                let block = self.geometry.block_size;
+                let first = in_chunk / block;
+                let last = (in_chunk + out.len() as u64 - 1) / block;
+                let states = self.sector_states(state, table, chunk, first..last + 1, file_len)?;
+                for (allocated, run) in sector_runs(&states) {
+                    let lo = ((first + run.start as u64) * block).max(in_chunk) - in_chunk;
+                    let hi = (first + run.end as u64) * block - in_chunk;
+                    let part = lo as usize..out.len().min(hi as usize);
+                    if allocated {
+                        self.read_physical(p, in_chunk + lo, &mut out[part], file_len)?;
+                    } else {
+                        out[part].fill(0);
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -230,58 +302,52 @@ impl<S: Storage> Image<S> {
         Ok(())
     }
 
-    /// Read from a partially allocated chunk, honouring the sector bitmap.
-    fn read_partial(
+    /// Bitmap states (0, 1 or 2) of the given sectors of the partial chunk `chunk`; state 3 is
+    /// an error.
+    pub(crate) fn sector_states(
         &self,
-        phys: u64,
-        bitmap_chunk: u64,
-        slot: &Slot,
-        in_chunk: u64,
-        out: &mut [u8],
+        state: &State,
+        table: &Table,
+        chunk: u64,
+        sectors: Range<u64>,
         file_len: u64,
-    ) -> Result<(), Error> {
-        let block = self.geometry.block_size;
-        let len = out.len() as u64;
-        let first = in_chunk / block;
-        let last = (in_chunk + len - 1) / block;
-        // Bitmap bytes covering sectors first..=last (four sectors per byte).
-        let (b0, b1) = (first / 4, last / 4);
-        let mut bits = vec![0u8; (b1 - b0 + 1) as usize];
-        check_chunk_start(bitmap_chunk, &self.geometry, file_len, "bitmap")?;
-        let bitmap_off = bitmap_chunk
-            .checked_mul(self.geometry.chunk_size)
-            .and_then(|o| o.checked_add(slot.bitmap_offset + b0))
-            .ok_or_else(|| Error::Corrupt("bitmap offset overflow".into()))?;
-        self.read_file(bitmap_off, &mut bits, file_len)?;
-
-        // Merge consecutive allocated sectors into one read; `run` is the output range.
-        let mut run: Option<(usize, usize)> = None;
-        for s in first..=last {
-            let byte = bits[(s / 4 - b0) as usize];
-            let state = sector_state(byte, (s % 4) as u8);
-            let lo = (s * block).max(in_chunk) - in_chunk;
-            let hi = ((s + 1) * block).min(in_chunk + len) - in_chunk;
-            let (lo, hi) = (lo as usize, hi as usize);
-            match state {
-                1 => run = Some((run.map_or(lo, |r| r.0), hi)),
-                0 | 2 => {
-                    if let Some((a, b)) = run.take() {
-                        self.read_physical(phys, in_chunk + a as u64, &mut out[a..b], file_len)?;
-                    }
-                    out[lo..hi].fill(0);
-                }
-                _ => {
-                    return Err(Error::Corrupt(format!(
+    ) -> Result<Vec<u8>, Error> {
+        let slot = self.geometry.slot(chunk);
+        // Bitmap bytes covering the sectors (four sectors per byte).
+        let (b0, b1) = (sectors.start / 4, sectors.end.div_ceil(4));
+        let mut bits = vec![0u8; (b1 - b0) as usize];
+        if let Some(tail) = state.pending.tail_bitmap(chunk) {
+            bits.copy_from_slice(&tail[b0 as usize..b1 as usize]);
+        } else {
+            let bitmap = decode_ref(table.entries[slot.bitmap_index], "bitmap")?
+                .ok_or_else(|| Error::Corrupt("partial chunk without bitmap chunk".into()))?;
+            check_chunk_start(bitmap, &self.geometry, file_len, "bitmap")?;
+            self.read_physical(bitmap, slot.bitmap_offset + b0, &mut bits, file_len)?;
+        }
+        sectors
+            .map(|s| {
+                let byte = bits[(s / 4 - b0) as usize];
+                match sector_state(byte, (s % 4) as u8) {
+                    3 => Err(Error::Corrupt(format!(
                         "invalid bitmap state 3 at sector {s} of a chunk"
-                    )));
+                    ))),
+                    v => Ok(v),
                 }
-            }
-        }
-        if let Some((a, b)) = run {
-            self.read_physical(phys, in_chunk + a as u64, &mut out[a..b], file_len)?;
-        }
-        Ok(())
+            })
+            .collect()
     }
+}
+
+/// Group consecutive sectors into runs of allocated (state 1, `true`) and other sectors.
+pub(crate) fn sector_runs(states: &[u8]) -> impl Iterator<Item = (bool, Range<usize>)> {
+    let mut start = 0;
+    states
+        .chunk_by(|a, b| (*a == 1) == (*b == 1))
+        .map(move |run| {
+            let range = start..start + run.len();
+            start = range.end;
+            (run[0] == 1, range)
+        })
 }
 
 /// Choose the active directory copy: the higher sequence number wins; equal numbers are only
@@ -294,5 +360,44 @@ fn pick_directory(a: &[u64], b: &[u64]) -> Result<(usize, u64), Error> {
         std::cmp::Ordering::Equal => Err(Error::Corrupt(
             "directories have equal versions but different contents".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(e: impl Into<io::Error>, exclusive: bool) -> Result<(), Error> {
+        lock_outcome(Err(TryLockError::Error(e.into())), exclusive)
+    }
+
+    #[test]
+    fn missing_lock_support_only_blocks_writing() {
+        for e in [Errno::NOLCK, Errno::NOSYS, Errno::OPNOTSUPP, Errno::INVAL] {
+            assert!(outcome(e, false).is_ok(), "{e:?}");
+            match outcome(e, true) {
+                Err(Error::Unsupported(m)) => assert!(m.contains("cannot lock"), "{m}"),
+                other => panic!("{e:?}: {other:?}"),
+            }
+        }
+        assert!(outcome(io::ErrorKind::Unsupported, false).is_ok());
+    }
+
+    #[test]
+    fn held_locks_and_other_lock_errors_are_reported() {
+        for exclusive in [false, true] {
+            assert!(lock_outcome(Ok(()), exclusive).is_ok());
+            let held = lock_outcome(Err(TryLockError::WouldBlock), exclusive);
+            assert!(matches!(held, Err(Error::Locked)), "{held:?}");
+            let broken = outcome(Errno::IO, exclusive);
+            assert!(matches!(broken, Err(Error::Io(_))), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn sector_runs_split_only_between_allocated_and_other() {
+        let runs: Vec<_> = sector_runs(&[1, 1, 0, 2, 0, 1]).collect();
+        assert_eq!(runs, [(true, 0..2), (false, 2..5), (true, 5..6)]);
+        assert_eq!(sector_runs(&[]).count(), 0);
     }
 }

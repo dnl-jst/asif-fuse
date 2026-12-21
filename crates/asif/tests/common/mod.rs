@@ -120,6 +120,143 @@ impl Storage for MemStorage {
     }
 }
 
+/// One mutating call on a [`Recorder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Write { off: u64, data: Vec<u8> },
+    SetLen(u64),
+    Sync,
+    Punch { off: u64, len: u64 },
+}
+
+impl Op {
+    /// Apply the operation to a plain byte image.
+    pub fn apply(&self, file: &mut Vec<u8>) {
+        match self {
+            Op::Write { off, data } => {
+                let (start, end) = (*off as usize, *off as usize + data.len());
+                if file.len() < end {
+                    file.resize(end, 0);
+                }
+                file[start..end].copy_from_slice(data);
+            }
+            Op::SetLen(len) => file.resize(*len as usize, 0),
+            Op::Sync => {}
+            Op::Punch { off, len } => {
+                let end = ((off + len) as usize).min(file.len());
+                if (*off as usize) < end {
+                    file[*off as usize..end].fill(0);
+                }
+            }
+        }
+    }
+}
+
+/// An injected failure: the error number, and how many bytes of a write still get through.
+#[derive(Clone, Copy, Debug)]
+pub struct Fault {
+    pub errno: i32,
+    pub written: usize,
+}
+
+type FaultRule = Box<dyn FnMut(&Op) -> Option<Fault> + Send>;
+
+#[derive(Default)]
+struct RecorderInner {
+    ops: Vec<Op>,
+    rule: Option<FaultRule>,
+}
+
+/// [`MemStorage`] that logs every mutating call in order and can make chosen ones fail. Failed
+/// calls are not logged, except for the bytes a short write still stored.
+#[derive(Clone, Default)]
+pub struct Recorder {
+    pub mem: MemStorage,
+    inner: Arc<Mutex<RecorderInner>>,
+}
+
+impl Recorder {
+    pub fn new(data: Vec<u8>) -> Self {
+        Recorder {
+            mem: MemStorage::new(data),
+            inner: Arc::default(),
+        }
+    }
+    pub fn bytes(&self) -> Vec<u8> {
+        self.mem.bytes()
+    }
+    pub fn ops(&self) -> Vec<Op> {
+        self.inner.lock().unwrap().ops.clone()
+    }
+    pub fn op_count(&self) -> usize {
+        self.inner.lock().unwrap().ops.len()
+    }
+    /// The operations logged since the last call, removing them from the log.
+    pub fn take_ops(&self) -> Vec<Op> {
+        std::mem::take(&mut self.inner.lock().unwrap().ops)
+    }
+    /// Ask `rule` before every mutating call whether it fails.
+    pub fn fail_if(&self, rule: impl FnMut(&Op) -> Option<Fault> + Send + 'static) {
+        self.inner.lock().unwrap().rule = Some(Box::new(rule));
+    }
+    /// Let the first `n` mutating calls pass and fail exactly the next one.
+    pub fn fail_nth(&self, n: usize, errno: i32) {
+        let mut seen = 0;
+        self.fail_if(move |_| {
+            seen += 1;
+            (seen == n + 1).then_some(Fault { errno, written: 0 })
+        });
+    }
+    pub fn heal(&self) {
+        self.inner.lock().unwrap().rule = None;
+    }
+
+    fn run(&self, op: Op) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let fault = g.rule.as_mut().and_then(|r| r(&op));
+        let op = match (fault, op) {
+            (None, op) => op,
+            (Some(f), Op::Write { off, mut data }) if f.written > 0 => {
+                data.truncate(f.written);
+                Op::Write { off, data }
+            }
+            (Some(f), _) => return Err(io::Error::from_raw_os_error(f.errno)),
+        };
+        match &op {
+            Op::Write { off, data } => self.mem.write_all_at(data, *off)?,
+            Op::SetLen(len) => self.mem.set_len(*len)?,
+            Op::Sync => self.mem.sync_data()?,
+            Op::Punch { off, len } => self.mem.punch_hole(*off, *len)?,
+        }
+        g.ops.push(op);
+        fault.map_or(Ok(()), |f| Err(io::Error::from_raw_os_error(f.errno)))
+    }
+}
+
+impl Storage for Recorder {
+    fn len(&self) -> io::Result<u64> {
+        self.mem.len()
+    }
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        self.mem.read_exact_at(buf, off)
+    }
+    fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        self.run(Op::Write {
+            off,
+            data: buf.to_vec(),
+        })
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.run(Op::SetLen(len))
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        self.run(Op::Sync)
+    }
+    fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
+        self.run(Op::Punch { off, len })
+    }
+}
+
 /// Bitmap state value helpers (two bits per sector).
 pub fn bitmap_bytes(states: &[u8]) -> Vec<u8> {
     let mut v = vec![0u8; states.len().div_ceil(4)];
@@ -133,11 +270,12 @@ pub const STATUS_FULL: u64 = 1 << 62;
 pub const STATUS_UNMAPPED: u64 = 2 << 62;
 pub const STATUS_PARTIAL: u64 = 3 << 62;
 
-/// Builds ASIF images with 512-byte sectors. With the default 32 KiB chunk size one table holds
+/// Builds ASIF images, by default with 512-byte sectors. With the default 32 KiB chunk size one table holds
 /// exactly one group (2048 data chunks), so table `t` covers logical chunks `t*2048..`.
 /// With 1 MiB chunks a table holds 63 groups.
 pub struct ImageBuilder {
     chunk_size: u64,
+    block: u64,
     sector_count: u64,
     max_sector_count: u64,
     dir_offsets: [u64; 2],
@@ -164,8 +302,13 @@ impl ImageBuilder {
     }
 
     pub fn with_chunk_size(chunk_size: u64) -> Self {
+        Self::with_geometry(chunk_size, BLOCK)
+    }
+
+    pub fn with_geometry(chunk_size: u64, block: u64) -> Self {
         let mut b = ImageBuilder {
             chunk_size,
+            block,
             sector_count: 0,
             max_sector_count: 0,
             dir_offsets: [0x200, 0x4000],
@@ -177,14 +320,14 @@ impl ImageBuilder {
             last_partial_len: None,
         };
         // Two tables worth of address space by default.
-        let per_table = b.chunks_per_table() * chunk_size / BLOCK;
+        let per_table = b.chunks_per_table() * chunk_size / block;
         b.max_sector_count = 2 * per_table;
-        b.sector_count = 8 * chunk_size / BLOCK;
+        b.sector_count = 8 * chunk_size / block;
         b
     }
 
     fn n(&self) -> u64 {
-        4 * BLOCK
+        4 * self.block
     }
     fn groups_per_table(&self) -> u64 {
         self.chunk_size / (8 * (self.n() + 1))
@@ -196,7 +339,7 @@ impl ImageBuilder {
         self.chunk_size
     }
     pub fn table_count(&self) -> u64 {
-        (self.max_sector_count * BLOCK).div_ceil(self.chunks_per_table() * self.chunk_size)
+        (self.max_sector_count * self.block).div_ceil(self.chunks_per_table() * self.chunk_size)
     }
 
     pub fn size_sectors(mut self, s: u64) -> Self {
@@ -205,6 +348,11 @@ impl ImageBuilder {
     }
     pub fn max_sectors(mut self, s: u64) -> Self {
         self.max_sector_count = s;
+        self
+    }
+    /// Move the two directory copies (default 0x200 and 0x4000).
+    pub fn dir_offsets(mut self, a: u64, b: u64) -> Self {
+        self.dir_offsets = [a, b];
         self
     }
     pub fn dir_versions(mut self, a: u64, b: u64) -> Self {
@@ -328,7 +476,7 @@ impl ImageBuilder {
         h[0x30..0x38].copy_from_slice(&self.sector_count.to_be_bytes());
         h[0x38..0x40].copy_from_slice(&self.max_sector_count.to_be_bytes());
         h[0x40..0x44].copy_from_slice(&(self.chunk_size as u32).to_be_bytes());
-        h[0x44..0x46].copy_from_slice(&(BLOCK as u16).to_be_bytes());
+        h[0x44..0x46].copy_from_slice(&(self.block as u16).to_be_bytes());
         h[0x4C..0x50].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
         h
     }
