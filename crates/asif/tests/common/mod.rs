@@ -164,6 +164,8 @@ type FaultRule = Box<dyn FnMut(&Op) -> Option<Fault> + Send>;
 #[derive(Default)]
 struct RecorderInner {
     ops: Vec<Op>,
+    /// Indexes in `ops` of writes that were cut short.
+    short: Vec<usize>,
     rule: Option<FaultRule>,
 }
 
@@ -193,7 +195,13 @@ impl Recorder {
     }
     /// The operations logged since the last call, removing them from the log.
     pub fn take_ops(&self) -> Vec<Op> {
-        std::mem::take(&mut self.inner.lock().unwrap().ops)
+        let mut g = self.inner.lock().unwrap();
+        g.short.clear();
+        std::mem::take(&mut g.ops)
+    }
+    /// Which entries of [`ops`](Self::ops) are writes that were cut short by a fault.
+    pub fn short_writes(&self) -> Vec<usize> {
+        self.inner.lock().unwrap().short.clone()
     }
     /// Ask `rule` before every mutating call whether it fails.
     pub fn fail_if(&self, rule: impl FnMut(&Op) -> Option<Fault> + Send + 'static) {
@@ -227,6 +235,10 @@ impl Recorder {
             Op::SetLen(len) => self.mem.set_len(*len)?,
             Op::Sync => self.mem.sync_data()?,
             Op::Punch { off, len } => self.mem.punch_hole(*off, *len)?,
+        }
+        if fault.is_some() {
+            let index = g.ops.len();
+            g.short.push(index);
         }
         g.ops.push(op);
         fault.map_or(Ok(()), |f| Err(io::Error::from_raw_os_error(f.errno)))
@@ -368,6 +380,11 @@ impl ImageBuilder {
     pub fn truncate_last_chunk(mut self, len: u64) -> Self {
         self.last_partial_len = Some(len);
         self
+    }
+
+    /// Number of physical chunks so far, which is the number the next new one will get.
+    pub fn chunk_count(&self) -> u64 {
+        self.chunks.len() as u64
     }
 
     /// Append a zeroed physical chunk and return its number.

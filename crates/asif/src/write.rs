@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{OnceLock, RwLockWriteGuard};
 
-use crate::entry::{ChunkState, decode_ref, table_entry_count};
+use crate::entry::{ChunkState, decode_ref, read_raw_u64s, table_entry_count};
 use crate::image::{State, Table, lock_outcome, poisoned, sector_runs};
 use crate::{Error, FileStorage, Image, Slot, Storage};
 
@@ -46,6 +46,15 @@ pub(crate) struct Pending {
     tail_first: bool,
     /// Physical chunks to punch out after the next flush.
     released: Vec<u64>,
+    /// Sectors of the inactive directory copy with entries that name chunks which did not exist
+    /// when the image was opened. Such an entry must be gone before the chunk with its number
+    /// is used for something else.
+    stale_directory: BTreeSet<usize>,
+    /// Chunks were appended since the image was opened.
+    appended: bool,
+    /// A metadata sector, with its offset, whose writing failed for lack of room. What the file
+    /// holds there is unknown until the next flush writes it again, before anything else.
+    interrupted: Option<(u64, [u8; SECTOR])>,
 }
 
 impl Pending {
@@ -210,8 +219,26 @@ impl<S: Storage> Image<S> {
                 "{first} ({count} found, refusing to write)"
             )));
         }
+        let stale = image.stale_directory_sectors()?;
+        let state = image.state.get_mut().map_err(poisoned)?;
+        state.pending.stale_directory = stale;
         image.writable = true;
         Ok(image)
+    }
+
+    /// The sectors of the inactive directory copy that name chunks beyond the end of the file.
+    fn stale_directory_sectors(&self) -> Result<BTreeSet<usize>, Error> {
+        let state = self.state.read().map_err(poisoned)?;
+        let off = self.header.directory_offsets[1 - state.active];
+        let words = state.directory.len() + 1;
+        let file_len = self.storage.len()?;
+        let raw = read_raw_u64s(&self.storage, off, words, file_len, "inactive directory")?;
+        let chunks = file_len.div_ceil(self.geometry.chunk_size);
+        let entries = raw.iter().enumerate().skip(1); // word 0 is the version
+        Ok(entries
+            .filter(|&(_, &raw)| matches!(decode_ref(raw, ""), Ok(Some(p)) if p >= chunks))
+            .map(|(word, _)| word / WORDS)
+            .collect())
     }
 
     /// Write `data` at logical offset `off`.
@@ -279,17 +306,27 @@ impl<S: Storage> Image<S> {
     /// time every sector has its content from the last successful `flush` or a later one, and
     /// the image is valid.
     ///
-    /// Any error ends all further writing: `write_at`, `discard` and `flush` then fail with
-    /// [`Error::Poisoned`], because it is unknown what reached the disk. Reading goes on and
-    /// includes the changes that were not saved. Does nothing if there is nothing to save, as
-    /// is always the case for an image opened for reading only.
+    /// If the disk (or a quota) is full, the error is returned, nothing is lost and the image
+    /// stays usable: all changes are kept in memory, more can be made, and `flush` can be called
+    /// again once there is room. Until it succeeds the changes are not durable, and dropping the
+    /// image loses them.
+    ///
+    /// Any other error ends all further writing: `write_at`, `discard` and `flush` then fail
+    /// with [`Error::Poisoned`], because it is unknown what reached the disk. That includes
+    /// every error, even a full disk, of a sync and of the write that switches to the other
+    /// directory copy. Reading goes on and includes the changes that were not saved.
+    ///
+    /// Does nothing if there is nothing to save, as is always the case for an image opened for
+    /// reading only.
     pub fn flush(&self) -> Result<(), Error> {
         if !self.writable {
             return Ok(());
         }
         let mut state = self.lock_for_change()?;
         let result = self.flush_state(&mut state);
-        state.pending.poisoned |= result.is_err();
+        // Failed syncs and the directory switch have already poisoned the image themselves.
+        let no_room = matches!(&result, Err(Error::Io(e)) if is_out_of_space(e));
+        state.pending.poisoned |= result.is_err() && !no_room;
         result
     }
 
@@ -349,6 +386,29 @@ impl<S: Storage> Image<S> {
 
     fn put(&self, pending: &mut Pending, data: &[u8], off: u64) -> Result<(), Error> {
         self.modify(pending, |s| s.write_all_at(data, off))
+    }
+
+    /// Make everything written to the file durable. After a failure nobody knows what is, not
+    /// even if the disk was only full, and a second attempt could succeed without having saved
+    /// the lost part. So this always poisons.
+    fn sync(&self, pending: &mut Pending) -> Result<(), Error> {
+        self.storage.sync_data().map_err(|e| {
+            pending.poisoned = true;
+            Error::Io(e)
+        })
+    }
+
+    /// Write one sector of metadata during a flush.
+    fn put_sector(
+        &self,
+        pending: &mut Pending,
+        sector: &[u8; SECTOR],
+        off: u64,
+    ) -> Result<(), Error> {
+        pending.interrupted = Some((off, *sector));
+        self.put(pending, sector, off)?;
+        pending.interrupted = None;
+        Ok(())
     }
 
     fn put_zeros(&self, pending: &mut Pending, range: Range<u64>) -> Result<(), Error> {
@@ -550,8 +610,12 @@ impl<S: Storage> Image<S> {
         }
     }
 
-    /// State of a chunk according to the table on disk. A table that is not saved yet consists
-    /// of zeros there, so its chunks count as never written.
+    /// State of a chunk according to the table in the file. A table that was never written
+    /// consists of zeros there, so its chunks count as never written.
+    ///
+    /// Without a failed flush that is the durable state. After one it is what that flush has
+    /// written or was about to write, durable or not. The next flush makes it durable with its
+    /// first sync, before it writes any other metadata.
     fn saved_state(&self, state: &State, slot: &Slot) -> Result<ChunkState, Error> {
         let table = decode_ref(state.directory[slot.table], "directory")?;
         let Some(table) = table else {
@@ -559,7 +623,12 @@ impl<S: Storage> Image<S> {
         };
         let mut raw = [0; 8];
         let off = self.position(table, 8 * slot.data_index as u64)?;
-        self.storage.read_exact_at(&mut raw, off)?;
+        match &state.pending.interrupted {
+            Some((start, sector)) if (*start..*start + SECTOR as u64).contains(&off) => {
+                raw.copy_from_slice(&sector[(off - start) as usize..][..8]);
+            }
+            _ => self.storage.read_exact_at(&mut raw, off)?,
+        }
         ChunkState::decode(u64::from_be_bytes(raw))
     }
 
@@ -618,6 +687,7 @@ impl<S: Storage> Image<S> {
         let data = take();
         let end = self.position(next, 0)?;
         self.modify(&mut state.pending, |s| s.set_len(end))?;
+        state.pending.appended = true;
         Ok(NewChunks {
             old_len,
             table,
@@ -627,8 +697,9 @@ impl<S: Storage> Image<S> {
     }
 
     /// Write the first data into the data chunk of `new`. If that fails, the new chunks are cut
-    /// off again, so whoever gets their numbers next finds zeros. If even that is impossible,
-    /// they stay behind unreferenced and their numbers are not used again.
+    /// off again, so whoever gets their numbers next finds zeros. If there is no room even for
+    /// that, they stay behind unreferenced and their numbers are not used again. Any other
+    /// failure to do so poisons the image.
     fn write_new(
         &self,
         state: &mut State,
@@ -639,7 +710,8 @@ impl<S: Storage> Image<S> {
         let off = self.position(new.data, in_chunk)?;
         let result = self.put(&mut state.pending, data, off);
         if result.is_err() && !state.pending.poisoned {
-            let _ = self.storage.set_len(new.old_len);
+            // The caller learns about the first error; `modify` notes a serious second one.
+            let _ = self.modify(&mut state.pending, |s| s.set_len(new.old_len));
         }
         result
     }
@@ -716,16 +788,27 @@ impl<S: Storage> Image<S> {
     fn flush_state(&self, state: &mut State) -> Result<(), Error> {
         if !state.pending.has_metadata() {
             if state.pending.unsynced {
-                self.storage.sync_data()?;
+                self.sync(&mut state.pending)?;
                 state.pending.unsynced = false;
             }
             return Ok(());
         }
+        // 0. Complete the sector at which the previous flush ran out of room, so that the next
+        // sync cannot make a torn one durable. What it refers to was synced by that flush.
+        if let Some((off, sector)) = state.pending.interrupted {
+            self.put_sector(&mut state.pending, &sector, off)?;
+        }
+        if state.pending.appended {
+            self.repair_inactive_directory(state)?;
+        }
         // 1. The data, and the length of the file including all new chunks.
-        self.storage.sync_data()?;
+        self.sync(&mut state.pending)?;
+        if state.pending.appended {
+            state.pending.stale_directory.clear();
+        }
         // 2. Tables and bitmaps. Tables that are new are still unknown to the directory.
         self.flush_tables(state)?;
-        self.storage.sync_data()?;
+        self.sync(&mut state.pending)?;
         // 3. The directory, if it changed.
         if !state.pending.new_tables.is_empty() {
             self.flush_directory(state)?;
@@ -765,24 +848,26 @@ impl<S: Storage> Image<S> {
         let tail = state.pending.tail.clone();
         if let Some(tail) = &tail {
             for &i in &tail.changed {
-                let sector = &tail.sectors[i * SECTOR..][..SECTOR];
+                let sector = &tail.sectors.as_chunks::<SECTOR>().0[i];
                 let off = tail.offset + (i * SECTOR) as u64;
-                self.put(&mut state.pending, sector, off)?;
+                self.put_sector(&mut state.pending, sector, off)?;
             }
             // The entry that makes the short chunk partial must not become durable before its
             // bitmap states, nor before the entry of a new bitmap chunk: a partial chunk without
             // bitmap makes the whole table invalid. In a new table nothing counts yet.
             if state.pending.tail_first && !state.pending.new_tables.contains(&short.table) {
                 if tail.new_chunk {
-                    // If the data entry shares this sector, both arrive together, and the new
-                    // bitmap chunk holds zeros or the new states.
+                    // If the data entry shares this sector, both arrive together. The new
+                    // bitmap chunk holds zeros, the new states, or those of an earlier flush
+                    // that ran out of room; whatever they show of a new data chunk is its data
+                    // or zeros.
                     let sector = short.bitmap_index / WORDS;
                     self.put_table_sector(state, short.table, sector)?;
                     if let Some(changed) = tables.get_mut(&short.table) {
                         changed.remove(&sector);
                     }
                 }
-                self.storage.sync_data()?;
+                self.sync(&mut state.pending)?;
             }
         }
         for (t, sectors) in tables {
@@ -797,7 +882,29 @@ impl<S: Storage> Image<S> {
         let off = self.position(state.directory[t], (sector * SECTOR) as u64)?;
         let table = state.tables[t].get().expect("a changed table is in memory");
         let bytes = table_sector(&table.entries, sector);
-        self.put(&mut state.pending, &bytes, off)
+        self.put_sector(&mut state.pending, &bytes, off)
+    }
+
+    /// Replace the sectors of the inactive directory copy that name chunks beyond the old end of
+    /// the file by those of the active copy, but keep its version. It stays the inactive one, so
+    /// it does not matter when they arrive, as long as they do before a table refers to a chunk
+    /// that has got such a number.
+    fn repair_inactive_directory(&self, state: &mut State) -> Result<(), Error> {
+        let off = self.header.directory_offsets[1 - state.active];
+        let active = state.pending.flushed_directory(state);
+        for i in state.pending.stale_directory.clone() {
+            let at = off + (i * SECTOR) as u64;
+            let mut sector = [0; SECTOR];
+            // The version, and bytes after the last entry, stay.
+            sector.copy_from_slice(&self.read_padded(at, SECTOR)?);
+            for (j, bytes) in sector.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                if let Some(entry) = (i * WORDS + j).checked_sub(1).and_then(|t| active.get(t)) {
+                    *bytes = entry.to_be_bytes();
+                }
+            }
+            self.put_sector(&mut state.pending, &sector, at)?;
+        }
+        Ok(())
     }
 
     /// Bring the inactive directory copy up to date and make it the active one. Its first
@@ -813,15 +920,18 @@ impl<S: Storage> Image<S> {
         for (bytes, word) in new.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *bytes = word.to_be_bytes();
         }
-        let sectors = new.chunks(SECTOR).zip(old.chunks(SECTOR));
-        for (i, (sector, old)) in sectors.enumerate().skip(1) {
+        let (new, old) = (new.as_chunks::<SECTOR>().0, old.as_chunks::<SECTOR>().0);
+        for (i, (sector, old)) in new.iter().zip(old).enumerate().skip(1) {
             if sector != old {
-                self.put(&mut state.pending, sector, off + (i * SECTOR) as u64)?;
+                self.put_sector(&mut state.pending, sector, off + (i * SECTOR) as u64)?;
             }
         }
-        self.storage.sync_data()?;
-        self.put(&mut state.pending, &new[..SECTOR], off)?;
-        self.storage.sync_data()?;
+        self.sync(&mut state.pending)?;
+        // If this fails, nobody knows which copy counts, whatever the reason was.
+        let switched = self.put(&mut state.pending, &new[0], off);
+        state.pending.poisoned |= switched.is_err();
+        switched?;
+        self.sync(&mut state.pending)?;
         state.active = inactive;
         state.version = version;
         Ok(())

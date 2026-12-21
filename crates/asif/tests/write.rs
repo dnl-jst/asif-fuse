@@ -139,6 +139,8 @@ enum Region {
     Meta,
     DirectoryBody,
     DirectoryHead,
+    /// A sector of the inactive directory that gets the entries of the active one.
+    Repair,
 }
 
 /// Replay `ops` on `before` and assert every ordering rule of `flush`:
@@ -146,6 +148,8 @@ enum Region {
 /// - directory sectors 1.. only when tables and bitmaps are synced too;
 /// - directory sector 0 only when everything is synced, and a sync follows immediately;
 /// - holes only when everything is synced, and only in chunks nothing references;
+/// - exempt from the last two: sectors of the inactive directory that only copy entries of the
+///   active one and keep the version, but no table is written before they are synced;
 /// - the header and the active directory are never written;
 /// - metadata is written in whole aligned 512-byte sectors, one per call.
 fn assert_order(before: &[u8], ops: &[Op]) {
@@ -184,7 +188,14 @@ fn assert_order(before: &[u8], ops: &[Op]) {
                         *off >= d && off + len <= d + dir_len,
                         "op {i}: write to {off} hits the header or the active directory"
                     );
-                    if *off == d {
+                    let same_as = |dir: u64, skip: usize| {
+                        let at = (dir + off - d) as usize;
+                        file[at + skip..at + data.len()] == data[skip..]
+                    };
+                    let skip = if *off == d { 8 } else { 0 };
+                    if same_as(dirs[active], skip) && data[..skip] == file[d as usize..][..skip] {
+                        Region::Repair
+                    } else if *off == d {
                         Region::DirectoryHead
                     } else {
                         Region::DirectoryBody
@@ -196,8 +207,10 @@ fn assert_order(before: &[u8], ops: &[Op]) {
                 };
                 if region != Region::Data {
                     assert_eq!((off % 512, len), (0, 512), "op {i}: metadata sector");
+                    let harmless =
+                        |u| u == region || (u == Region::Repair && region == Region::DirectoryBody);
                     assert!(
-                        unsynced.iter().all(|&u| u == region),
+                        region == Region::Repair || unsynced.iter().all(|&u| harmless(u)),
                         "op {i}: {region:?} written before {unsynced:?} was synced"
                     );
                 }
@@ -1233,51 +1246,103 @@ fn check_of_a_dirty_image_sees_the_saved_state() {
 
 // ---- failures ----
 
-/// Changes of every kind, including a new table, a new bitmap chunk and holes.
-fn busy_changes(img: &Image<Recorder>, model: &mut [u8]) {
-    img.write_at(&[1; 5000], 100).unwrap();
-    model[100..5100].fill(1);
-    img.discard(CS64, CS64).unwrap();
-    model[CS..2 * CS].fill(0);
-    img.write_at(&[2; 100], 3 * CS64 + 700).unwrap();
-    model[3 * CS + 700..3 * CS + 800].fill(2);
-    let tail = 2048 * CS + 600;
-    img.write_at(&[3; 700], tail as u64).unwrap();
-    model[tail..tail + 700].fill(3);
+const EDQUOT: i32 = 122;
+const EFBIG: i32 = 27;
+
+/// Whether `op` is the write that makes the inactive directory copy of `img` the active one.
+fn is_switch(op: &Op, bytes: &[u8]) -> bool {
+    let dirs = [u64_at(bytes, 0x10), u64_at(bytes, 0x18)];
+    let versions = dirs.map(|d| u64_at(bytes, d as usize));
+    matches!(op, Op::Write { off, data } if dirs.contains(off) && data.len() >= 8
+        && u64_at(data, 0) == versions[0].max(versions[1]).wrapping_add(1))
 }
 
-/// Table 0 exists, table 1 (one short chunk) does not.
-fn busy_image() -> (ImageBuilder, Vec<u8>) {
+/// Flush while the `n`th call that is neither a sync nor the switch of the directory finds no
+/// room, `written` bytes of it still arriving. Returns whether the flush was complete, because
+/// it had fewer such calls or only punching a hole failed.
+fn flush_without_room(rec: &Recorder, img: &Image<Recorder>, n: usize, written: usize) -> bool {
+    let bytes = rec.bytes();
+    let mut seen = 0;
+    rec.fail_if(move |op| {
+        if *op == Op::Sync || is_switch(op, &bytes) {
+            return None;
+        }
+        seen += 1;
+        let errno = [ENOSPC, EDQUOT, EFBIG][n % 3];
+        (seen == n + 1).then_some(Fault { errno, written })
+    });
+    let result = img.flush();
+    rec.heal();
+    if result.is_err() {
+        is_io(result, [ENOSPC, EDQUOT, EFBIG][n % 3]);
+        assert!(img.is_dirty());
+        return false;
+    }
+    true
+}
+
+/// The parts of [`busy_image`] that are ever written.
+fn busy_windows() -> Vec<(u64, usize)> {
+    vec![(0, 5 * CS), (2047 * CS64, CS + 5120)]
+}
+
+/// Changes of every kind, including a new table, a new bitmap chunk and holes.
+fn busy_changes(img: &Image<Recorder>) {
+    img.write_at(&[1; 5000], 100).unwrap();
+    img.discard(CS64, CS64).unwrap();
+    img.write_at(&[2; 100], 3 * CS64 + 700).unwrap();
+    img.write_at(&[3; 700], 2048 * CS64 + 600).unwrap();
+}
+
+/// Table 0 exists, table 1 (one short chunk) does not. The directory covers four sectors; the
+/// inactive copy differs from the active one in sector 0, where it names the first chunk to be
+/// allocated, in sector 2, where it names the sixth (chunk 1 gets it when
+/// `flush_without_room_can_be_retried` goes on writing), and in sector 3, which holds garbage.
+fn busy_image() -> ImageBuilder {
     let b = builder()
+        .max_sectors(200 * 2048 * SECTORS)
         .size_sectors(2048 * SECTORS + 10)
         .full(1, &[0xEE; CS])
         .partial(3, &[0xEE; CS], &[1, 0, 2, 1]);
-    let mut model = vec![0; 2048 * CS + 5120];
-    model[CS..2 * CS].fill(0xEE);
-    model[3 * CS..3 * CS + 512].fill(0xEE);
-    model[3 * CS + 1536..3 * CS + 2048].fill(0xEE);
-    (b, model)
+    let next = b.chunk_count();
+    b.raw_dir_entry(0, 7, next)
+        .raw_dir_entry(0, 150, next + 5)
+        .raw_dir_entry(0, 199, u64::MAX)
+}
+
+/// The operations of an undisturbed flush of `busy_changes`, and the image before it.
+fn busy_flush() -> (Vec<Op>, Vec<u8>) {
+    let (rec, img) = writable(busy_image());
+    let before = rec.bytes();
+    busy_changes(&img);
+    let written = rec.op_count();
+    let at_flush = rec.bytes();
+    img.flush().unwrap();
+    let ops = rec.ops();
+    assert_order(&before, &ops);
+    let mut ops = ops[written..].to_vec();
+    ops.retain(|o| !matches!(o, Op::Punch { .. }));
+    // Repairs, S, tables, S, directory, S, switch, S.
+    let kinds = kinds(&ops);
+    assert!(
+        kinds.starts_with("wwSw") && kinds.ends_with("SwSwS"),
+        "{kinds}"
+    );
+    (ops, at_flush)
 }
 
 #[test]
 fn io_error_poisons() {
-    let (b, mut model) = busy_image();
-    let (rec, img) = writable(b);
-    let before = rec.bytes();
-    busy_changes(&img, &mut model);
-    let written = rec.op_count();
-    img.flush().unwrap();
-    let ops = rec.ops();
-    assert_order(&before, &ops);
-    let steps = kinds(&ops[written..]).trim_end_matches('p').len();
-    assert!(steps >= 9, "{}", kinds(&ops[written..]));
-
-    for errno in [EIO, ENOSPC] {
-        for step in 0..steps {
-            let (b, mut model) = busy_image();
-            let saved = model.clone();
-            let (rec, img) = writable(b);
-            busy_changes(&img, &mut model);
+    let (ops, at_flush) = busy_flush();
+    for (step, op) in ops.iter().enumerate() {
+        for errno in [EIO, ENOSPC, EDQUOT] {
+            if errno != EIO && *op != Op::Sync && !is_switch(op, &at_flush) {
+                continue; // see `flush_without_room_can_be_retried`
+            }
+            let (rec, img) = writable(busy_image());
+            let saved = read_windows(&img, &busy_windows());
+            busy_changes(&img);
+            let model = read_windows(&img, &busy_windows());
             rec.take_ops();
             rec.fail_nth(step, errno);
             is_io(img.flush(), errno);
@@ -1290,13 +1355,290 @@ fn io_error_poisons() {
             poisoned(img.flush());
             assert_eq!(rec.op_count(), after, "no further access");
             assert!(img.is_dirty());
-            assert_same(&read_all(&img), &model, "in-memory view");
+            let got = read_windows(&img, &busy_windows());
+            assert_same(&got, &model, "in-memory view");
             // The file itself is valid and holds every sector in its old or its new state.
             let disk = Image::from_storage(MemStorage::new(rec.bytes())).unwrap();
             assert_eq!(disk.check().unwrap().problems, [""; 0], "step {step}");
-            assert_old_or_new(&read_all(&disk), &[&saved, &model], "disk");
+            let got = read_windows(&disk, &busy_windows());
+            assert_old_or_new(&got, &[&saved, &model], "disk");
         }
     }
+}
+
+#[test]
+fn failed_sync_without_metadata_poisons_too() {
+    for errno in [EIO, ENOSPC, EDQUOT] {
+        let (rec, img) = writable(builder().full(0, &[1; CS]));
+        img.write_at(&[2; 10], 0).unwrap();
+        rec.fail_nth(0, errno);
+        is_io(img.flush(), errno);
+        rec.heal();
+        assert!(matches!(img.flush(), Err(Error::Poisoned)));
+    }
+}
+
+#[test]
+fn flush_without_room_can_be_retried() {
+    let (ops, at_flush) = busy_flush();
+    let plain = |o: &&Op| **o != Op::Sync && !is_switch(o, &at_flush);
+    let steps = ops.iter().filter(plain).count();
+    // Two repairs, the bitmap, three table sectors and one of the directory.
+    assert_eq!(steps, 7);
+    for step in 0..steps {
+        for written in [0, 100, 511] {
+            let (rec, img) = writable(busy_image());
+            let windows = busy_windows();
+            let content = |img: &Image<Recorder>| read_windows(img, &busy_windows());
+            let mut history = History::of_windows(&rec, &content(&img), windows);
+            busy_changes(&img);
+            let model = content(&img);
+            // One snapshot for all changes would be too coarse for crashes between them.
+            history.step(&model);
+            assert!(!flush_without_room(&rec, &img, step, written));
+            assert_same(&content(&img), &model, "after the failure");
+            history.step(&model);
+            // More of everything, partly undoing what the failed flush tried to save.
+            img.discard(0, CS64).unwrap();
+            history.step(&content(&img));
+            img.write_at(&[4; 900], 300).unwrap();
+            history.step(&content(&img));
+            img.write_at(&[5; 2000], CS64 + 100).unwrap();
+            assert_eq!(phys(&img, 1), busy_image().chunk_count() + 5);
+            history.step(&content(&img));
+            img.discard(3 * CS64 + 100, 2000).unwrap();
+            history.step(&content(&img));
+            img.discard(2048 * CS64, 5120).unwrap();
+            history.step(&content(&img));
+            img.write_at(&[6; 100], 2048 * CS64 + 1100).unwrap();
+            history.step(&content(&img));
+            img.write_at(&[7; 100], 2047 * CS64).unwrap();
+            history.step(&content(&img));
+            // It may fail again, at the same or another step.
+            assert!(!flush_without_room(&rec, &img, step / 2, written));
+            history.step(&content(&img));
+            history.flush(&img);
+            assert!(!img.is_dirty());
+            history.assert_crash_safe((step * 1000 + written) as u64);
+        }
+    }
+}
+
+#[test]
+fn flush_of_the_short_chunk_without_room_can_be_retried() {
+    let states = [1, 0, 2, 0, 1, 1];
+    let at = |sector: usize| (TAIL + sector * 512) as u64;
+    for kind in 0..5 {
+        for follow_up in 0..5 {
+            for step in 0.. {
+                let written = [0, 7, 100, 135][(step + follow_up) % 4];
+                let b = short(builder());
+                let b = match kind {
+                    0 => b,
+                    1 => b.unmapped(0),
+                    2 => b.partial(2, &[0xEE; CS], &states),
+                    3 => b.full(2, &[0xEE; CS]),
+                    _ => b.set_bitmap(2, &[0xFF; 16]),
+                };
+                let (rec, img) = writable(b);
+                let mut history = History::new(&rec, &read_all(&img));
+                if follow_up % 2 == 0 {
+                    img.discard(at(0), 5120).unwrap();
+                    history.step(&read_all(&img));
+                }
+                img.write_at(&[7; 700], at(1) + 88).unwrap();
+                history.step(&read_all(&img));
+                if flush_without_room(&rec, &img, step, written) {
+                    let in_place = kind == 3 && follow_up % 2 == 1;
+                    assert!(step >= 1 || in_place, "kind {kind}: only {step} steps");
+                    break;
+                }
+                history.step(&read_all(&img));
+                if follow_up == 1 {
+                    img.write_at(&[8; 700], at(4) + 88).unwrap();
+                    history.step(&read_all(&img));
+                }
+                if follow_up >= 2 {
+                    img.discard(at(0), 5120).unwrap();
+                    history.step(&read_all(&img));
+                }
+                if follow_up == 4 && flush_without_room(&rec, &img, step, written) {
+                    history.step(&read_all(&img));
+                    history.flushed.push(history.steps.len() - 1);
+                } else {
+                    history.step(&read_all(&img));
+                }
+                if follow_up >= 3 {
+                    img.write_at(&[9; 700], at(6) + 88).unwrap();
+                    history.step(&read_all(&img));
+                }
+                history.flush(&img);
+                history.assert_crash_safe((step * 100 + follow_up * 10 + kind) as u64);
+            }
+        }
+    }
+}
+
+#[test]
+fn torn_entry_of_the_short_chunk_is_never_trusted() {
+    // The new entry names chunk 0x101 or later. Cut in its last byte, the sector on disk names
+    // chunk 0x100, which belongs to somebody else and must not be touched by the next write.
+    let mut b = short(builder()).unmapped(2);
+    while b.chunk_count() < 0x100 {
+        b.alloc_chunk();
+    }
+    let b = b.full(0, &[0xAB; CS]).set_bitmap(2, &[]);
+    let (rec, img) = writable(b);
+    assert_eq!(phys(&img, 0), 0x100);
+    img.write_at(&[1; 10], TAIL as u64).unwrap();
+    assert!(phys(&img, 2) > 0x100);
+    // Entry 2 of the table ends at byte 24 of its first sector.
+    let mut hits = 0;
+    rec.fail_if(move |op| {
+        hits += usize::from(matches!(op, Op::Write { off, .. } if *off == CS64));
+        (hits == 1).then_some(Fault {
+            errno: ENOSPC,
+            written: 23,
+        })
+    });
+    is_io(img.flush(), ENOSPC);
+    rec.heal();
+    assert_eq!(u64_at(&rec.bytes(), CS + 16), STATUS_PARTIAL | 0x100);
+    img.discard(TAIL as u64, 5120).unwrap();
+    img.write_at(&[2; 10], TAIL as u64).unwrap();
+    img.flush().unwrap();
+    let mut model = vec![0; SHORT as usize * 512];
+    model[..CS].fill(0xAB);
+    model[TAIL..TAIL + 10].fill(2);
+    reopen(&rec, &model);
+}
+
+#[test]
+fn failure_to_give_a_chunk_back_poisons_unless_there_is_no_room() {
+    let (rec, img) = writable(builder().full(0, &[1; CS]));
+    let len = rec.bytes().len() as u64;
+    rec.fail_if(move |op| {
+        let errno = match op {
+            Op::Write { .. } => ENOSPC,
+            Op::SetLen(l) if *l == len => EIO,
+            _ => return None,
+        };
+        Some(Fault { errno, written: 0 })
+    });
+    is_io(img.write_at(&[2; 10], CS64), ENOSPC);
+    rec.heal();
+    assert!(matches!(img.write_at(&[2; 10], 0), Err(Error::Poisoned)));
+    assert!(matches!(img.flush(), Err(Error::Poisoned)));
+    assert_eq!(read(&img, 0, CS), [1; CS]);
+}
+
+// ---- stale entries of the inactive directory ----
+
+#[test]
+fn stale_inactive_entry_does_not_become_a_reference() {
+    let b = builder().full(0, &[1; CS]);
+    let next = b.chunk_count();
+    let (rec, img) = writable(b.raw_dir_entry(0, 1, next));
+    let before = rec.bytes();
+    img.write_at(&[2; 10], CS64).unwrap();
+    assert_eq!(phys(&img, 1), next);
+    img.flush().unwrap();
+    assert_eq!(img.active_directory().unwrap(), (1, 5), "no switch");
+    assert_order(&before, &rec.ops());
+    let mut model = vec![0; 8 * CS];
+    model[..CS].fill(1);
+    model[CS..CS + 10].fill(2);
+    reopen(&rec, &model);
+    writable_bytes(rec.bytes());
+}
+
+#[test]
+fn stale_inactive_entries_are_harmless_at_every_crash_point() {
+    // Directory words of sectors 0, 0 and 2; the last one with an additional far value.
+    for entry in [1, 62, 150] {
+        for ahead in 0..5 {
+            for table_1 in [false, true] {
+                let b = builder()
+                    .max_sectors(200 * 2048 * SECTORS)
+                    .size_sectors(2049 * SECTORS)
+                    .full(0, &[0xEE; CS]);
+                let value = b.chunk_count() + ahead;
+                let b = b
+                    .raw_dir_entry(0, entry, value)
+                    .raw_dir_entry(0, 151, u64::MAX >> 9);
+                let (rec, img) = writable(b);
+                let windows = vec![(0, 5 * CS), (2048 * CS64, CS)];
+                let content =
+                    |img: &Image<Recorder>| read_windows(img, &[(0, 5 * CS), (2048 * CS64, CS)]);
+                let mut history = History::of_windows(&rec, &content(&img), windows);
+                // In place only: the directory is left alone.
+                img.write_at(&[1; 100], 50).unwrap();
+                history.step(&content(&img));
+                history.flush(&img);
+                for c in 1..4u8 {
+                    img.write_at(&[c; 600], u64::from(c) * CS64).unwrap();
+                    history.step(&content(&img));
+                    if table_1 && c == 2 {
+                        img.write_at(&[9; 600], 2048 * CS64).unwrap();
+                        history.step(&content(&img));
+                    }
+                    history.flush(&img);
+                }
+                let version = if table_1 { 6 } else { 5 };
+                assert_eq!(img.active_directory().unwrap().1, version);
+                assert_order(&history.initial, &rec.ops());
+                history.assert_crash_safe(ahead);
+                writable_bytes(rec.bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn repairing_the_inactive_directory_changes_only_stale_sectors() {
+    let b = many_tables().full(0, &[1; CS]);
+    let next = b.chunk_count();
+    // Garbage with high bits is no chunk number and stays, unless it is in a repaired sector.
+    let b = b
+        .raw_dir_entry(0, 150, next + 1)
+        .raw_dir_entry(0, 151, u64::MAX)
+        .raw_dir_entry(0, 199, u64::MAX);
+    let (rec, img) = writable(b);
+    let before = rec.bytes();
+    // Without an allocation nothing is repaired.
+    img.write_at(&[2; 10], 0).unwrap();
+    img.discard(100, 100).unwrap();
+    img.discard(0, CS64).unwrap();
+    img.flush().unwrap();
+    assert_eq!(rec.bytes()[..CS], before[..CS]);
+    img.write_at(&[2; 10], CS64).unwrap();
+    rec.take_ops();
+    img.flush().unwrap();
+    assert_eq!(kinds(&rec.take_ops()), "wSwS");
+    let bytes = rec.bytes();
+    let mut want = before[..CS].to_vec();
+    want[0x200 + 1024..0x200 + 1536].fill(0); // like the active copy
+    assert_same(&bytes[..CS], &want, "chunk 0");
+    // Only once.
+    img.write_at(&[3; 10], 2 * CS64).unwrap();
+    rec.take_ops();
+    img.flush().unwrap();
+    assert_eq!(kinds(&rec.take_ops()), "SwS");
+    // A later switch brings the copy fully up to date.
+    img.write_at(&[4; 10], 150 * 2048 * CS64).unwrap();
+    img.flush().unwrap();
+    assert_eq!(img.active_directory().unwrap(), (0, 6));
+    let bytes = rec.bytes();
+    for t in 0..200 {
+        let want = match t {
+            0 => 1,
+            150 => phys(&img, 150 * 2048) - 1,
+            _ => 0,
+        };
+        assert_eq!(u64_at(&bytes, 0x208 + 8 * t), want, "entry {t}");
+    }
+    let img = Image::from_storage(MemStorage::new(bytes)).unwrap();
+    assert_eq!(img.check().unwrap().problems, [""; 0]);
 }
 
 #[test]
@@ -1491,11 +1833,25 @@ struct History {
     steps: Vec<(usize, Vec<u8>)>,
     /// Steps that ended with a completed flush.
     flushed: Vec<usize>,
+    /// The parts of the image that `steps` holds.
+    windows: Vec<(u64, usize)>,
+}
+
+fn read_windows<S: Storage>(img: &Image<S>, windows: &[(u64, usize)]) -> Vec<u8> {
+    let parts = windows.iter().map(|&(off, len)| read(img, off, len));
+    parts.collect::<Vec<_>>().concat()
 }
 
 impl History {
     fn new(rec: &Recorder, model: &[u8]) -> Self {
+        Self::of_windows(rec, model, vec![(0, model.len())])
+    }
+
+    /// For images too large to be compared as a whole: `model` and the content passed to
+    /// `step` are the `windows` one after the other.
+    fn of_windows(rec: &Recorder, model: &[u8], windows: Vec<(u64, usize)>) -> Self {
         History {
+            windows,
             initial: rec.bytes(),
             rec: rec.clone(),
             steps: vec![(0, model.to_vec())],
@@ -1523,26 +1879,34 @@ impl History {
             unreachable!()
         };
         if *saved == self.steps.len() - 1 {
-            reopen(&self.rec, &last.1);
+            let img = Image::from_storage(MemStorage::new(self.rec.bytes())).unwrap();
+            assert_eq!(img.check().unwrap().problems, [""; 0]);
+            let got = read_windows(&img, &self.windows);
+            assert_same(&got, &last.1, "reopened image");
         }
+        let short = self.rec.short_writes();
         let (mut current, mut synced) = (self.initial.clone(), self.initial.clone());
-        let mut loose: Vec<Op> = vec![];
+        // Changes since the last sync, and whether they are a torn metadata sector. A disk does
+        // not tear sectors, so such a one is dropped at a crash; but it must be replaced before
+        // the next sync, which would make it durable.
+        let mut loose: Vec<(Op, bool)> = vec![];
         for cut in 0..=ops.len() {
             if cut > 0 {
                 ops[cut - 1].apply(&mut current);
                 match &ops[cut - 1] {
-                    Op::Sync => loose.drain(..).for_each(|o| o.apply(&mut synced)),
+                    Op::Sync => loose.drain(..).for_each(|o| o.0.apply(&mut synced)),
                     // The disk gets whole sectors with their content at that time.
                     Op::Write { off, data } => {
                         let last = off + data.len() as u64;
+                        let torn = short.contains(&(cut - 1)) && data.len() < 512;
                         for pos in (off / 512 * 512..last).step_by(512) {
                             let start = pos as usize;
                             let end = (start + 512).min(current.len());
                             let data = current[start..end].to_vec();
-                            loose.push(Op::Write { off: pos, data });
+                            loose.push((Op::Write { off: pos, data }, torn));
                         }
                     }
-                    other => loose.push(other.clone()),
+                    other => loose.push((other.clone(), false)),
                 }
             }
             // The step running at the cut, and the last flush that had completed before it.
@@ -1564,8 +1928,8 @@ impl History {
             }
             for keep in subsets {
                 let mut file = synced.clone();
-                for (op, keep) in loose.iter().zip(&keep) {
-                    if *keep {
+                for ((op, torn), keep) in loose.iter().zip(&keep) {
+                    if *keep && !torn {
                         op.apply(&mut file);
                     }
                 }
@@ -1573,7 +1937,7 @@ impl History {
                 let img = Image::from_storage(MemStorage::new(file))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert_eq!(img.check().unwrap().problems, [""; 0], "{what}");
-                assert_old_or_new(&read_all(&img), &versions, &what);
+                assert_old_or_new(&read_windows(&img, &self.windows), &versions, &what);
             }
         }
     }
@@ -1877,6 +2241,8 @@ enum Step {
     Write(usize, u64, u64, Align, u64),
     Discard(usize, u64, u64, Align),
     Flush,
+    /// Flush that finds no room at the given call, with this many bytes still written.
+    Full(usize, usize),
     Reopen,
 }
 
@@ -1895,6 +2261,8 @@ struct Setup {
     chunks: u64,
     tail_sectors: u64,
     tables: u64,
+    /// Entries of the inactive directory beyond the end of the file: table, distance.
+    stale: Vec<(usize, u64)>,
 }
 
 impl Setup {
@@ -1988,13 +2356,24 @@ fn build(setup: &Setup, kinds: &[u8], truncate: bool, seed: u64) -> (Vec<u8>, Mo
     if let (true, Some(keep)) = (truncate, keep) {
         b = b.truncate_last_chunk(keep as u64);
     }
+    for &(table, ahead) in &setup.stale {
+        let value = b.chunk_count() + ahead;
+        b = b.raw_dir_entry(1, table % setup.tables as usize, value);
+    }
     (b.build(), model)
+}
+
+fn stale() -> impl Strategy<Value = Vec<(usize, u64)>> {
+    prop::collection::vec((0usize..3, 0u64..6), 0..3)
 }
 
 fn run_random(setup: &Setup, kinds: &[u8], truncate: bool, seed: u64, steps: &[Step]) {
     let (bytes, mut model) = build(setup, kinds, truncate, seed);
     let (mut rec, mut img) = writable_bytes(bytes);
     let mut opened = rec.bytes();
+    // A retry first completes the interrupted write, which `assert_order` does not know. The
+    // crash tests cover that.
+    let mut retried = false;
     for step in steps {
         match step {
             Step::Write(a, off, len, align, seed) => {
@@ -2009,9 +2388,13 @@ fn run_random(setup: &Setup, kinds: &[u8], truncate: bool, seed: u64, steps: &[S
                 model.write(off, &vec![0; len as usize]);
             }
             Step::Flush => img.flush().unwrap(),
+            Step::Full(n, written) => retried |= !flush_without_room(&rec, &img, *n, *written),
             Step::Reopen => {
                 img.flush().unwrap();
-                assert_order(&opened, &rec.ops());
+                if !retried {
+                    assert_order(&opened, &rec.ops());
+                }
+                retried = false;
                 (rec, img) = writable_bytes(rec.bytes());
                 opened = rec.bytes();
             }
@@ -2020,7 +2403,9 @@ fn run_random(setup: &Setup, kinds: &[u8], truncate: bool, seed: u64, steps: &[S
     }
     img.flush().unwrap();
     assert!(!img.is_dirty());
-    assert_order(&opened, &rec.ops());
+    if !retried {
+        assert_order(&opened, &rec.ops());
+    }
     let img = Image::from_storage(MemStorage::new(rec.bytes())).unwrap();
     assert_eq!(img.check().unwrap().problems, [""; 0]);
     model.compare(&img, "reopened");
@@ -2038,6 +2423,8 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|((a, o, l, al), s)| Step::Write(a, o, l, al, s)),
         3 => place.prop_map(|(a, o, l, al)| Step::Discard(a, o, l, al)),
         2 => Just(Step::Flush),
+        2 => (0usize..8, prop_oneof![Just(0usize), 1usize..512])
+            .prop_map(|(n, written)| Step::Full(n, written)),
         1 => Just(Step::Reopen),
     ]
 }
@@ -2050,7 +2437,8 @@ fn tail_sectors(per_chunk: u64) -> impl Strategy<Value = u64> {
 /// 512-byte sectors, 32 KiB chunks, one group per table, up to three tables.
 fn small_setup() -> impl Strategy<Value = Setup> {
     let chunks = prop_oneof![1u64..6, 2046u64..2051, 4095u64..4100];
-    (chunks, tail_sectors(64)).prop_map(|(chunks, tail_sectors)| Setup {
+    (chunks, tail_sectors(64), stale()).prop_map(|(chunks, tail_sectors, stale)| Setup {
+        stale,
         cs: CS64,
         block: 512,
         chunks,
@@ -2062,7 +2450,8 @@ fn small_setup() -> impl Strategy<Value = Setup> {
 /// 4096-byte sectors: one group of 16384 chunks per table of 144 KiB.
 fn block_4096_setup() -> impl Strategy<Value = Setup> {
     let chunks = prop_oneof![1u64..4, 16_383u64..16_386];
-    (chunks, tail_sectors(36)).prop_map(|(chunks, tail_sectors)| Setup {
+    (chunks, tail_sectors(36), stale()).prop_map(|(chunks, tail_sectors, stale)| Setup {
+        stale,
         cs: 147_456,
         block: 4096,
         chunks,
@@ -2074,7 +2463,8 @@ fn block_4096_setup() -> impl Strategy<Value = Setup> {
 /// Two groups per table (64 KiB would hold three; 36 KiB holds exactly two).
 fn two_groups_setup() -> impl Strategy<Value = Setup> {
     let chunks = prop_oneof![2046u64..2051, 4094u64..4099];
-    (chunks, tail_sectors(72)).prop_map(|(chunks, tail_sectors)| Setup {
+    (chunks, tail_sectors(72), stale()).prop_map(|(chunks, tail_sectors, stale)| Setup {
+        stale,
         cs: 36_864,
         block: 512,
         chunks,
@@ -2134,9 +2524,11 @@ proptest! {
         tail in tail_sectors(64),
         truncate: bool,
         seed: u64,
-        steps in prop::collection::vec(step(), 1..7),
+        stale in stale(),
+        steps in prop::collection::vec(step(), 1..8),
     ) {
-        let setup = Setup { cs: CS64, block: 512, chunks: 2, tail_sectors: tail, tables: 2 };
+        let (cs, block, chunks, tables) = (CS64, 512, 2, 2);
+        let setup = Setup { cs, block, chunks, tail_sectors: tail, tables, stale };
         let (bytes, _) = build(&setup, &kinds, truncate, seed);
         let (rec, img) = writable_bytes(bytes);
         let mut model = read_all(&img);
@@ -2155,6 +2547,13 @@ proptest! {
                     img.discard(off, len).unwrap();
                     model[off as usize..(off + len) as usize].fill(0);
                     history.step(&model);
+                }
+                Step::Full(n, written) => {
+                    let complete = flush_without_room(&rec, &img, *n, *written);
+                    history.step(&model);
+                    if complete {
+                        history.flushed.push(history.steps.len() - 1);
+                    }
                 }
                 Step::Flush | Step::Reopen => history.flush(&img),
             }

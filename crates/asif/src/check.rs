@@ -347,7 +347,8 @@ impl<S: Storage> Image<S> {
     /// logical size. The content of the metadata chunk is not parsed.
     ///
     /// The check looks at the file. Changes that were not [flushed](Image::flush) yet are not
-    /// part of it; chunks allocated for them are listed as unreferenced.
+    /// part of it; chunks allocated for them are listed as unreferenced. After a failed flush
+    /// the check sees what that flush has written, whether or not it is durable.
     pub fn check(&self) -> Result<Report, Error> {
         // Held to the end, so that no flush changes the structure during the scan.
         let state = self.state.read().map_err(poisoned)?;
