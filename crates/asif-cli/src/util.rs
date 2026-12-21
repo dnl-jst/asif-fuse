@@ -40,6 +40,12 @@ pub fn emit(text: &str) -> Result<(), Failure> {
         })
 }
 
+/// Report `message` on standard error as `asif: <message>`; a closed stderr is ignored
+/// (`eprintln!` would panic).
+pub fn print_error(message: &str) {
+    let _ = writeln!(io::stderr(), "asif: {message}");
+}
+
 /// `1536` -> `1.5 KiB`; plain bytes below 1 KiB.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];

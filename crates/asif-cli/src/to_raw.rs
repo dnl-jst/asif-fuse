@@ -5,11 +5,14 @@ use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use asif::{ChunkState, Error, FileStorage, Image, Storage};
+use signal_hook::consts::{SIGINT, SIGTERM};
 use tempfile::{Builder, NamedTempFile};
 
-use crate::util::Failure;
+use crate::util::{Failure, print_error};
 
 /// Failure of [`write_raw`], told apart so the message can name the right file.
 #[derive(Debug)]
@@ -18,17 +21,27 @@ pub enum RawError {
     Read(Error),
     /// The output could not be written.
     Write(io::Error),
+    /// The caller asked to stop.
+    Interrupted,
 }
 
 /// Write the full logical content of `image` into `out`, which must be empty and writable.
 ///
 /// Chunks with status 0 or 2 and all-zero blocks are not written, so the output stays sparse on
 /// file systems that support holes. The final length is exactly the logical image size.
-pub fn write_raw<S: Storage>(image: &Image<S>, out: &File) -> Result<(), RawError> {
+/// `stop` is asked before every chunk; once it returns true the conversion is abandoned.
+pub fn write_raw<S: Storage>(
+    image: &Image<S>,
+    out: &File,
+    stop: impl Fn() -> bool,
+) -> Result<(), RawError> {
     let geometry = image.geometry();
     let (chunk_size, block_size, size) = (geometry.chunk_size, geometry.block_size, image.size());
     let mut buf = vec![0u8; chunk_size as usize];
     for chunk in 0..size.div_ceil(chunk_size) {
+        if stop() {
+            return Err(RawError::Interrupted);
+        }
         match image.chunk_state(chunk).map_err(RawError::Read)? {
             ChunkState::Uninitialized | ChunkState::Unmapped => continue,
             ChunkState::Full(_) | ChunkState::Partial(_) => {}
@@ -88,6 +101,13 @@ pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failur
     let image = Image::from_storage(FileStorage::new(file)).map_err(|e| Failure::at(source, e))?;
     check_target(target, &source_meta, force)?;
 
+    // Registered before the temporary file exists, so a signal can never leave it behind.
+    let signal = Arc::new(AtomicUsize::new(0));
+    for s in [SIGINT, SIGTERM] {
+        signal_hook::flag::register_usize(s, Arc::clone(&signal), s as usize)
+            .map_err(|e| Failure::Message(format!("cannot install a signal handler: {e}")))?;
+    }
+
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -99,22 +119,43 @@ pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failur
         .tempfile_in(dir)
         .map_err(|e| Failure::at(dir, format!("cannot create a temporary file: {e}")))?;
 
-    write_raw(&image, tmp.as_file()).map_err(|e| match e {
-        RawError::Read(e) => Failure::at(source, e),
-        RawError::Write(e) => Failure::at(target, format!("cannot write: {e}")),
-    })?;
+    match write_raw(&image, tmp.as_file(), || received(&signal).is_some()) {
+        Ok(()) => {}
+        Err(RawError::Read(e)) => return Err(Failure::at(source, e)),
+        Err(RawError::Write(e)) => return Err(Failure::at(target, format!("cannot write: {e}"))),
+        Err(RawError::Interrupted) => return Ok(interrupted(tmp, target, &signal)),
+    }
     tmp.as_file()
         .sync_all()
         .map_err(|e| Failure::at(target, format!("cannot sync: {e}")))?;
+    if received(&signal).is_some() {
+        return Ok(interrupted(tmp, target, &signal));
+    }
     commit(tmp, target, force).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => already_exists(target),
         _ => Failure::at(target, format!("cannot move the result into place: {e}")),
     })?;
     // Make the new directory entry durable as well.
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| Failure::at(dir, format!("cannot sync the directory: {e}")))?;
+    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
+        Failure::at(
+            target,
+            format!("was written completely, but syncing the directory failed: {e}"),
+        )
+    })?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Number of the termination signal that arrived, if any.
+fn received(signal: &AtomicUsize) -> Option<usize> {
+    Some(signal.load(Ordering::Relaxed)).filter(|&s| s != 0)
+}
+
+/// Remove the unfinished file and end like a shell reports a signal: 128 plus its number.
+fn interrupted(tmp: NamedTempFile, target: &Path, signal: &AtomicUsize) -> ExitCode {
+    drop(tmp);
+    print_error(&format!("{}: interrupted, not written", target.display()));
+    let number = received(signal).unwrap_or_default();
+    ExitCode::from(u8::try_from(128 + number).unwrap_or(1))
 }
 
 fn already_exists(target: &Path) -> Failure {
@@ -186,7 +227,7 @@ mod tests {
     fn write_raw_works_on_any_storage() {
         let image = Image::from_storage(image().build_storage()).unwrap();
         let out = tempfile::tempfile().unwrap();
-        write_raw(&image, &out).unwrap();
+        write_raw(&image, &out, || false).unwrap();
         assert!(content(&out) == expected());
     }
 
@@ -194,7 +235,7 @@ mod tests {
     fn write_raw_sets_exact_length_when_the_tail_is_empty() {
         let image = Image::from_storage(ImageBuilder::new().build_storage()).unwrap();
         let out = tempfile::tempfile().unwrap();
-        write_raw(&image, &out).unwrap();
+        write_raw(&image, &out, || false).unwrap();
         assert_eq!(out.metadata().unwrap().len(), 8 * CS as u64);
         assert_eq!(out.metadata().unwrap().blocks(), 0);
     }
@@ -206,7 +247,7 @@ mod tests {
         // Fail every read of file contents past the first chunks (data of the full chunk).
         storage.fail_reads(0x8000, u64::MAX);
         let out = tempfile::tempfile().unwrap();
-        let e = write_raw(&image, &out).unwrap_err();
+        let e = write_raw(&image, &out, || false).unwrap_err();
         assert!(matches!(e, RawError::Read(Error::Io(_))), "{e:?}");
     }
 
@@ -214,10 +255,21 @@ mod tests {
     fn write_raw_write_failure_is_a_write_error() {
         let image = Image::from_storage(image().build_storage()).unwrap();
         let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-        match write_raw(&image, &full).unwrap_err() {
+        match write_raw(&image, &full, || false).unwrap_err() {
             RawError::Write(e) => assert_eq!(e.raw_os_error(), Some(28), "{e}"),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn write_raw_stops_before_the_next_chunk_when_asked() {
+        let image = Image::from_storage(image().build_storage()).unwrap();
+        let out = tempfile::tempfile().unwrap();
+        let asked = AtomicUsize::new(0);
+        // Let chunks 0 to 3 pass, stop before the partial chunk 4.
+        let e = write_raw(&image, &out, || asked.fetch_add(1, Ordering::Relaxed) == 4);
+        assert!(matches!(e, Err(RawError::Interrupted)), "{e:?}");
+        assert_eq!(out.metadata().unwrap().len(), CS as u64);
     }
 
     fn tmp_in(dir: &Path) -> NamedTempFile {

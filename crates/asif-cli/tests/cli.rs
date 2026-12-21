@@ -9,8 +9,9 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
-use common::{ImageBuilder, pseudo_random, sample};
+use common::{ImageBuilder, STATUS_FULL, pseudo_random, sample};
 
 const CS: usize = 32768;
 
@@ -115,6 +116,34 @@ fn usage_errors_exit_2() {
     assert_eq!(asif(["frobnicate"]).code, 2);
     assert_eq!(asif(["info"]).code, 2);
     assert_eq!(asif(["to-raw", "only-one"]).code, 2);
+}
+
+#[test]
+fn usage_errors_carry_the_program_prefix_on_stderr() {
+    let cases: [(&[&str], &str); 4] = [
+        (&[], "requires a subcommand"),
+        (&["frobnicate"], "frobnicate"),
+        (&["info"], "<IMAGE>"),
+        (&["info", "a", "--bogus"], "--bogus"),
+    ];
+    for (args, detail) in cases {
+        let r = asif(args);
+        assert_eq!(r.code, 2, "{args:?}: {}", r.err);
+        assert!(r.err.starts_with("asif: "), "{args:?}: {}", r.err);
+        assert!(!r.err.contains("error:"), "{args:?}: {}", r.err);
+        assert!(r.err.contains(detail), "{args:?}: {}", r.err);
+        assert_eq!(r.out, "", "{args:?}");
+    }
+}
+
+#[test]
+fn help_goes_to_stdout_and_succeeds() {
+    for args in [&["--help"][..], &["to-raw", "--help"], &["help"]] {
+        let r = asif(args);
+        assert_eq!(r.code, 0, "{args:?}");
+        assert!(r.out.contains("Usage: asif"), "{args:?}: {}", r.out);
+        assert_eq!(r.err, "", "{args:?}");
+    }
 }
 
 #[test]
@@ -635,4 +664,76 @@ fn to_raw_relative_target_in_current_directory() {
     );
     assert!(fs::read(d.path().join("rel.raw")).unwrap() == small_raw());
     assert_eq!(names(d.path()), ["a.asif", "rel.raw"]);
+}
+
+/// 8 GiB of allocated chunks whose data is one large hole: slow to convert, cheap to create.
+fn slow_image(dir: &Path) -> PathBuf {
+    const CHUNK: u64 = 1 << 20;
+    const CHUNKS: u64 = 8192;
+    let mut b = ImageBuilder::with_chunk_size(CHUNK).size_sectors(CHUNKS * CHUNK / 512);
+    for c in 0..CHUNKS {
+        b = b.raw_entry(c, STATUS_FULL | (2 + c));
+    }
+    let img = write_image(dir, "slow.asif", &b.build());
+    let f = fs::OpenOptions::new().write(true).open(&img).unwrap();
+    f.set_len((2 + CHUNKS) * CHUNK).unwrap();
+    img
+}
+
+#[test]
+fn to_raw_interrupted_by_a_signal_removes_the_temporary_file() {
+    for (signal, code) in [("INT", 130), ("TERM", 143)] {
+        let d = tmp();
+        let img = slow_image(d.path());
+        let out = d.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_asif"))
+            .arg("to-raw")
+            .arg(&img)
+            .arg(out.join("t.raw"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while names(&out).is_empty() {
+            assert!(Instant::now() < deadline, "no temporary file appeared");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(names(&out)[0].starts_with(".asif-to-raw-"));
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let o = child.wait_with_output().unwrap();
+        let err = String::from_utf8(o.stderr).unwrap();
+        assert_eq!(o.status.code(), Some(code), "{signal}: {err}");
+        assert!(err.contains("interrupted"), "{signal}: {err}");
+        assert_eq!(names(&out), Vec::<String>::new(), "{signal}");
+    }
+}
+
+#[test]
+fn to_raw_says_that_the_file_exists_when_only_the_directory_sync_fails() {
+    let d = tmp();
+    let img = write_image(d.path(), "a.asif", &small_image());
+    let out = d.path().join("out");
+    fs::create_dir(&out).unwrap();
+    // Creating and renaming files needs write and search permission, opening the directory for
+    // syncing needs read permission.
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::File::open(&out).is_ok() {
+        common::skip("running with privileges that ignore directory permissions");
+        return;
+    }
+    let target = out.join("t.raw");
+    let r = to_raw(&img, &target, &[]);
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(r.err.contains("t.raw: was written completely"), "{}", r.err);
+    assert!(r.err.contains("syncing the directory"), "{}", r.err);
+    assert!(fs::read(&target).unwrap() == small_raw());
+    assert_eq!(names(&out), ["t.raw"]);
 }
