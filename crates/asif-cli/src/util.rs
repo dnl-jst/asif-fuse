@@ -3,6 +3,8 @@
 use std::fmt::{self, Display};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 /// Why a command did not succeed.
 #[derive(Debug)]
@@ -52,6 +54,22 @@ pub fn print_error(message: &str) {
     let _ = writeln!(io::stderr(), "asif: {message}");
 }
 
+/// Do `work`, and `tell` the user from another thread if it takes longer than `limit`.
+pub fn tell_if_long<T>(limit: Duration, tell: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel::<()>();
+        // Without a thread there is no message, but the work is done all the same.
+        let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+            if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                tell();
+            }
+        });
+        let result = work();
+        drop(done);
+        result
+    })
+}
+
 /// `1536` -> `1.5 KiB`; plain bytes below 1 KiB.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -83,6 +101,23 @@ pub fn format_uuid(b: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_work_is_explained_while_it_lasts_and_short_work_never() {
+        let (tell, told) = std::sync::mpsc::channel();
+        // Only ends because of the message.
+        let work = || told.recv_timeout(Duration::from_secs(10)).is_ok();
+        let tell_now = || tell.send(()).unwrap();
+        assert!(tell_if_long(Duration::from_millis(20), tell_now, work));
+
+        let begin = std::time::Instant::now();
+        let never = || panic!("told although the work was short");
+        assert_eq!(tell_if_long(Duration::from_secs(10), never, || 7), 7);
+        assert!(
+            begin.elapsed() < Duration::from_secs(5),
+            "waited for the limit"
+        );
+    }
 
     #[test]
     fn human_size_uses_binary_units() {

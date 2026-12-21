@@ -204,6 +204,7 @@ fn a_killed_mount_command_is_cleaned_up_by_unmount_or_the_next_mount() {
         return;
     };
     // Record, lock file and private directory; one FUSE mount.
+    assert!(!err.contains("PR_SET_IO_FLUSHER"), "{err}");
     let want = "code 137\n3\n1\nunmount 0\n0\n0\ncode 137\ncode 1\n0\n0\n";
     assert_eq!(out, want, "{err}");
     assert!(
@@ -323,6 +324,17 @@ fn changes_survive_a_killed_writable_mount_command() {
         let want = ["mount 137", "unmount 0", "No problems found", "changed"];
         assert_eq!(out, want, "{when}: {err}");
         assert!(!err.contains("lost"), "{when}: {err}");
+        // Only real root may set it.
+        let warnings: Vec<_> = err
+            .lines()
+            .filter(|l| l.contains("PR_SET_IO_FLUSHER"))
+            .collect();
+        let [warning] = warnings[..] else {
+            panic!("{when}: {err}");
+        };
+        let start = format!("asif: {}: warning: ", f.root.join("a.asif").display());
+        assert!(warning.starts_with(&start), "{warning}");
+        assert!(warning.contains("Operation not permitted"), "{warning}");
         f.assert_nothing_left();
     }
 }

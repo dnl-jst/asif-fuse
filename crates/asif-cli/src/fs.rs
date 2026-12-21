@@ -360,7 +360,10 @@ impl<S: Storage> DiskFs<S> {
 }
 
 /// Whether a write contains the superblock of an APFS container, which completes a transaction.
-/// Only the magic number counts. A mistake costs time and nothing else.
+/// Only the magic number counts, so other data can look like one. Then the image is saved more
+/// often than needed. If that fails, for example because the disk is full, the write fails as
+/// well, and with [`Access::FileSystem`] changes count as lost from then on: the driver gives up,
+/// and the user is told. No damage goes unnoticed.
 fn is_apfs_commit(offset: u64, data: &[u8]) -> bool {
     const SECTOR: usize = 512;
     let first = offset.wrapping_neg() as usize % SECTOR;

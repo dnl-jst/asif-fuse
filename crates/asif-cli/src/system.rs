@@ -21,7 +21,7 @@ use crate::fs::Access;
 use crate::mounts::{self, MountEntry, MountIdentity};
 use crate::serve;
 use crate::state::{self, Process, Session, StateDir, start_time};
-use crate::util::{Failure, Result};
+use crate::util::{Failure, Result, print_error, tell_if_long};
 
 /// Where external programs are looked up. We run as root, so the caller has no say in it.
 const PROGRAM_DIRS: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -74,6 +74,8 @@ pub trait System {
     fn mounts(&self) -> io::Result<Vec<MountEntry>>;
     /// Write back all changes that the file system of exactly `mount` still holds in memory.
     fn sync(&self, mount: &MountEntry) -> io::Result<()>;
+    /// Do `work`, which saves changes to `image`, and tell the user if it takes long.
+    fn explain_saving<T>(&self, image: &Path, work: impl FnOnce() -> T) -> T;
     /// Unmount exactly `mount` unless it is in use. The error is a reason for the user.
     fn unmount(&self, mount: &MountEntry) -> std::result::Result<(), String>;
 
@@ -166,6 +168,16 @@ impl System for Host {
             Some(found) if found.entry().is_same(mount) => found.sync(),
             _ => Err(io::Error::other("the mount is no longer visible here")),
         }
+    }
+
+    fn explain_saving<T>(&self, image: &Path, work: impl FnOnce() -> T) -> T {
+        let tell = || {
+            print_error(&format!(
+                "{}: still saving the last changes, which can take a while on a slow disk",
+                image.display()
+            ));
+        };
+        tell_if_long(serve::LONG_SAVE, tell, work)
     }
 
     fn unmount(&self, mount: &MountEntry) -> std::result::Result<(), String> {

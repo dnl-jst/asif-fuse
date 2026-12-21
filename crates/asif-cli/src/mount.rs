@@ -452,7 +452,8 @@ impl Changes<'_> {
         if !self.expected {
             return Ok(m.clone());
         }
-        self.check(&m.point, sys.sync(m));
+        let saved = sys.explain_saving(&self.session.image, || sys.sync(m));
+        self.check(&m.point, saved);
         let now = mount_table(sys)?.into_iter().find(|x| x.is_same(m));
         let now = now.unwrap_or_else(|| m.clone());
         // After a failed transaction the driver gives up all changes since the last one and only
@@ -470,9 +471,10 @@ impl Changes<'_> {
     }
 
     /// Save what the kernel holds for a device.
-    fn save_device(&mut self, device: &Device, held: &dyn Held) {
+    fn save_device(&mut self, sys: &impl System, device: &Device, held: &dyn Held) {
         if self.expected {
-            self.check(&device.node, held.sync());
+            let saved = sys.explain_saving(&self.session.image, || held.sync());
+            self.check(&device.node, saved);
         }
     }
 }
@@ -498,7 +500,7 @@ fn remove_layers(
         };
         sys.unmount(&m).map_err(|e| Failure::at(&m.point, e))?;
         if let (Some(source), Some(held)) = (source, held) {
-            changes.save_device(&source, &*held);
+            changes.save_device(sys, &source, &*held);
         }
     }
     for device in &devices {
@@ -532,7 +534,7 @@ fn detach_loop(
     if !is_ours(sys, device, s)? {
         return Ok(());
     }
-    changes.save_device(device, &*held);
+    changes.save_device(sys, device, &*held);
     let args = [
         "losetup".into(),
         "--detach".into(),
@@ -855,6 +857,10 @@ mod tests {
         /// Whether that, or saving the devices with these names, fails.
         sync_fails: bool,
         flush_fails: Option<&'static str>,
+        /// Whether the user would learn that the present step takes long, and the steps for
+        /// which that is so.
+        explains: bool,
+        explained: Vec<String>,
     }
 
     #[derive(Clone)]
@@ -932,6 +938,8 @@ mod tests {
                 on_sync: None,
                 sync_fails: false,
                 flush_fails: None,
+                explains: false,
+                explained: vec![],
             };
             // Devices of the user, which must never be touched.
             w.loops
@@ -952,6 +960,9 @@ mod tests {
             let mut w = self.w();
             if w.crashed {
                 return None;
+            }
+            if w.explains {
+                w.explained.push(name.clone());
             }
             w.log.push(name);
             w.steps += 1;
@@ -1222,6 +1233,14 @@ mod tests {
                 Some(()) if !self.w().sync_fails => Ok(()),
                 _ => Err(io::Error::from_raw_os_error(5)),
             }
+        }
+
+        fn explain_saving<T>(&self, image: &Path, work: impl FnOnce() -> T) -> T {
+            assert_eq!(image, Path::new("/images/a.asif"));
+            self.w().explains = true;
+            let result = work();
+            self.w().explains = false;
+            result
         }
 
         fn unmount(&self, m: &MountEntry) -> std::result::Result<(), String> {
@@ -1612,6 +1631,9 @@ mod tests {
         assert_eq!(f.unmount_ok(), Vec::<String>::new());
         assert_eq!(f.take_log(), DOWN_WRITABLE);
         f.assert_clean("after unmount");
+        // The user learns why it takes long.
+        let saving = ["sync /mnt/a", "flush /dev/loop5p1", "flush /dev/loop5"];
+        assert_eq!(f.w().explained, saving);
 
         // Without partitions as well.
         let f = Fake::new();

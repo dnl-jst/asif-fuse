@@ -81,7 +81,14 @@ pub fn start(image: &Path, fuse_dir: &Path, access: Access) -> Result<u32> {
     let mut output = vec![];
     reader.read_to_end(&mut output).map_err(cannot)?;
     match startup_error(&output) {
-        None => Ok(child.id()),
+        None => {
+            // What comes before the ready line are warnings.
+            let text = String::from_utf8_lossy(&output);
+            for line in text.lines().filter(|&line| line != READY) {
+                print_error(line.strip_prefix("asif: ").unwrap_or(line));
+            }
+            Ok(child.id())
+        }
         Some(e) => {
             let _ = child.wait();
             Err(Failure::Message(e))
@@ -311,7 +318,14 @@ pub fn run_background(image: &Path, dir: &Path, access: Access) -> Result<ExitCo
         // first and wait for us. It also must not slow us down for the changes that are waiting
         // for us. All threads inherit this. Needs CAP_SYS_RESOURCE, which real root has;
         // without it everything works as long as memory is not short.
-        let _ = rustix::process::configure_io_flusher_behavior(true);
+        if let Err(e) = rustix::process::configure_io_flusher_behavior(true) {
+            print_error(&format!(
+                "{}: warning: writing may hang when memory is short, as PR_SET_IO_FLUSHER failed: \
+                 {}",
+                image.display(),
+                io::Error::from(e)
+            ));
+        }
     }
     let server = Server::launch(image, dir, access)?;
     let mut out = io::stdout().lock();
