@@ -33,13 +33,30 @@ const WRITER: FileHandle = FileHandle(1);
 /// How long the kernel may cache names and attributes. They never change.
 const TTL: Duration = Duration::from_secs(3600);
 
+/// Who may change the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    ReadOnly,
+    /// Programs that work with `disk.raw` themselves and see every error.
+    Programs,
+    /// The driver of a file system on a loop device. It writes long after the programs that use
+    /// the file system have made their changes, so they do not learn about errors.
+    FileSystem,
+}
+
+impl Access {
+    pub fn is_writable(self) -> bool {
+        self != Access::ReadOnly
+    }
+}
+
 /// The image that is served. Shared between the file system and the server, which has to save
 /// the last changes when the file system is gone.
 pub struct Disk<S: Storage = FileStorage> {
     image: Image<S>,
     /// For messages.
     path: PathBuf,
-    writable: bool,
+    access: Access,
     /// The failure that ended all writing.
     cause: OnceLock<String>,
     /// Why changes that no program can be told about are lost.
@@ -55,12 +72,12 @@ pub struct Unsaved {
 }
 
 impl<S: Storage> Disk<S> {
-    /// `writable` tells whether the image was opened for writing.
-    pub fn new(image: Image<S>, path: PathBuf, writable: bool) -> Self {
+    /// The image must have been opened for writing if `access` allows that.
+    pub fn new(image: Image<S>, path: PathBuf, access: Access) -> Self {
         Disk {
             image,
             path,
-            writable,
+            access,
             cause: OnceLock::new(),
             lost: OnceLock::new(),
         }
@@ -72,7 +89,11 @@ impl<S: Storage> Disk<S> {
     }
 
     pub fn is_writable(&self) -> bool {
-        self.writable
+        self.access.is_writable()
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
     }
 
     /// Whether changes are waiting to be saved.
@@ -103,13 +124,20 @@ impl<S: Storage> Disk<S> {
         })?;
         match self.lost.get() {
             None => Ok(()),
-            Some(cause) => Err(Unsaved {
-                reason: format!(
-                    "changes to {} made through a memory mapping are lost: {cause}",
-                    self.path.display()
-                ),
-                can_retry: false,
-            }),
+            Some(cause) => {
+                let path = self.path.display();
+                Err(Unsaved {
+                    reason: if self.access == Access::FileSystem {
+                        format!(
+                            "changes to {path} are lost, because the driver of the file system \
+                             could not write them: {cause}"
+                        )
+                    } else {
+                        format!("changes to {path} made through a memory mapping are lost: {cause}")
+                    },
+                    can_retry: false,
+                })
+            }
         }
     }
 
@@ -192,7 +220,11 @@ impl<S: Storage> DiskFs<S> {
         let (kind, perm, nlink, size) = match ino {
             INodeNo::ROOT => (FileType::Directory, 0o555, 2, 0),
             DISK => {
-                let perm = if self.disk.writable { 0o600 } else { 0o400 };
+                let perm = if self.disk.is_writable() {
+                    0o600
+                } else {
+                    0o400
+                };
                 (FileType::RegularFile, perm, 1, self.disk.image.size())
             }
             _ => return None,
@@ -217,7 +249,7 @@ impl<S: Storage> DiskFs<S> {
     }
 
     fn may_open(&self, flags: OpenFlags) -> bool {
-        self.disk.writable || flags.acc_mode() == OpenAccMode::O_RDONLY
+        self.disk.is_writable() || flags.acc_mode() == OpenAccMode::O_RDONLY
     }
 
     /// Up to `size` bytes at `offset`; less only at the end of the image.
@@ -235,6 +267,7 @@ impl<S: Storage> DiskFs<S> {
 impl<S: Storage> DiskFs<S> {
     /// `from_cache` tells that the kernel writes back a page that a program has changed through a
     /// memory mapping. It drops the page whatever the answer is, and usually nobody learns of it.
+    /// The driver of a file system does the same with the changes of its programs.
     fn write_disk(
         &self,
         offset: u64,
@@ -242,13 +275,30 @@ impl<S: Storage> DiskFs<S> {
         flags: OpenFlags,
         from_cache: bool,
     ) -> Result<(), Errno> {
-        let written = self.disk.image.write_at(data, offset);
+        // The APFS driver of Linux waits until its writes are answered and then writes a new
+        // superblock, but it never asks for a flush, not even for `fsync`. The superblock often
+        // goes to a chunk that exists, while the data can be in new chunks that only this process
+        // knows about until the next save. So this is the place to keep the promise.
+        let commit = is_apfs_commit(offset, data);
+        let of_driver = self.disk.access == Access::FileSystem;
+        if commit && of_driver && self.disk.has_lost_changes() {
+            // It would refer to data that is not there. The driver may not have noticed.
+            return Err(Errno::EIO);
+        }
+        let mut written = Ok(());
+        if commit {
+            written = self.disk.flush();
+        }
+        written = written.and_then(|()| self.disk.noted(self.disk.image.write_at(data, offset)));
+        if commit {
+            written = written.and_then(|()| self.disk.flush());
+        }
         if let Err(e) = &written
-            && from_cache
+            && (from_cache || of_driver)
         {
             let _ = self.disk.lost.set(e.to_string());
         }
-        self.disk.noted(written).map_err(errno)?;
+        written.map_err(errno)?;
         // The kernel usually asks for that itself, but does not promise to.
         let synchronous = OFlags::DSYNC.bits().cast_signed();
         if flags.0 & synchronous != 0 {
@@ -307,6 +357,15 @@ impl<S: Storage> DiskFs<S> {
             _ => Ok(attr),
         }
     }
+}
+
+/// Whether a write contains the superblock of an APFS container, which completes a transaction.
+/// Only the magic number counts. A mistake costs time and nothing else.
+fn is_apfs_commit(offset: u64, data: &[u8]) -> bool {
+    const SECTOR: usize = 512;
+    let first = offset.wrapping_neg() as usize % SECTOR;
+    let sectors = data.get(first..).unwrap_or_default().chunks(SECTOR);
+    sectors.into_iter().any(|s| s.get(32..36) == Some(b"NXSB"))
 }
 
 /// The error number for a failed access: the storage's own if it has one, `EIO` otherwise.
@@ -559,18 +618,26 @@ mod tests {
             action,
         };
         let image = Image::from_storage(storage).unwrap();
-        DiskFs::new(Arc::new(Disk::new(image, "/a.asif".into(), false)), 1, 2)
+        DiskFs::new(
+            Arc::new(Disk::new(image, "/a.asif".into(), Access::ReadOnly)),
+            1,
+            2,
+        )
     }
 
     /// Chunk 0 holds data; everything can be changed and made to fail.
     fn writable() -> (SimStorage, DiskFs<SimStorage>) {
+        writable_by(Access::Programs)
+    }
+
+    fn writable_by(access: Access) -> (SimStorage, DiskFs<SimStorage>) {
         let bytes = ImageBuilder::new()
             .dir_versions(1, 2)
             .full(0, &pseudo_random(1, CS))
             .build();
         let storage = SimStorage::new(bytes);
         let image = Image::from_storage_writable(storage.clone()).unwrap();
-        let disk = Disk::new(image, "/a.asif".into(), true);
+        let disk = Disk::new(image, "/a.asif".into(), access);
         (storage, DiskFs::new(Arc::new(disk), 1, 2))
     }
 
@@ -607,6 +674,104 @@ mod tests {
                 .unwrap();
             assert_eq!(!fs.disk.is_dirty(), saved, "{flags:o}");
         }
+    }
+
+    /// A block that looks like the superblock of an APFS container.
+    fn superblock(fill: u8) -> Vec<u8> {
+        let mut block = vec![fill; 4096];
+        block[32..36].copy_from_slice(b"NXSB");
+        block
+    }
+
+    #[test]
+    fn an_apfs_commit_is_saved_after_all_that_it_refers_to() {
+        let (storage, fs) = writable();
+        let w = OpenFlags(1);
+        // The superblock goes to a chunk that exists, the data to new ones: without any order
+        // it would be the first to survive.
+        for commit in 1..=2u8 {
+            for chunk in [2, 5] {
+                let off = chunk * CS as u64 + 4096 * u64::from(commit);
+                fs.write_disk(off, &[commit; 4096], w, false).unwrap();
+            }
+            assert!(fs.disk.is_dirty());
+            fs.write_disk(8192, &superblock(commit), w, false).unwrap();
+            assert!(!fs.disk.is_dirty(), "commit {commit} is not durable");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        storage.for_each_crash(|n, state| {
+            for bytes in state.images(n as u64) {
+                let image = Image::from_storage(MemStorage::new(bytes)).unwrap();
+                let read = |off| {
+                    let mut data = vec![0; 4096];
+                    image.read_at(&mut data, off).unwrap();
+                    data
+                };
+                // Every sector is old or new, and each of them could be the valid one.
+                let block = read(8192);
+                let newest = (1..=2)
+                    .rev()
+                    .find(|&c| block.as_chunks::<512>().0.contains(&[c; 512]));
+                let newest = newest.unwrap_or(0);
+                seen.insert(newest);
+                for (commit, chunk) in (1..=newest).flat_map(|c| [(c, 2), (c, 5)]) {
+                    let off = chunk * CS as u64 + 4096 * u64::from(commit);
+                    assert!(
+                        read(off) == [commit; 4096],
+                        "after {n} steps: {commit} {chunk}"
+                    );
+                }
+            }
+        });
+        assert_eq!(seen, [0, 1, 2].into());
+    }
+
+    #[test]
+    fn apfs_superblocks_are_found_wherever_they_can_be() {
+        let magic = |len: usize, at: usize| {
+            let mut data = vec![7; len];
+            data[at..at + 4].copy_from_slice(b"NXSB");
+            data
+        };
+        for (off, data, saved) in [
+            (0, magic(36, 32), true),
+            (0, magic(4096, 32), true),
+            (512, magic(512, 32), true),
+            (4096, magic(CS / 2, 512 * 9 + 32), true),
+            // Requests may begin anywhere.
+            (100, magic(4096, 512 - 100 + 32), true),
+            (513, magic(4096, 511 + 32), true),
+            (0, magic(4096, 0), false),
+            (0, magic(4096, 33), false),
+            (100, magic(4096, 32), false),
+            (0, b"NXSB".to_vec(), false),
+            (511, vec![], false),
+        ] {
+            let (_, fs) = writable();
+            fs.write_disk(CS as u64, &[1], OpenFlags(1), false).unwrap();
+            fs.write_disk(off, &data, OpenFlags(1), false).unwrap();
+            assert_eq!(!fs.disk.is_dirty(), saved, "{off}, {} bytes", data.len());
+        }
+    }
+
+    #[test]
+    fn an_apfs_commit_fails_before_the_superblock_if_the_rest_cannot_be_saved() {
+        let (storage, fs) = writable();
+        let w = OpenFlags(1);
+        let before = fs.read_disk(8192, 4096).unwrap();
+        fs.write_disk(CS as u64, &[1; 4096], w, false).unwrap();
+        storage.fail_if(|op| {
+            let metadata = matches!(op, Op::Write { data, .. } if data.len() == 512);
+            metadata.then_some(crate::common::Fault {
+                errno: 28,
+                written: 0,
+            })
+        });
+        assert_eq!(code(fs.write_disk(8192, &superblock(1), w, false)), 28);
+        assert!(fs.read_disk(8192, 4096).unwrap() == before);
+        storage.heal();
+        fs.write_disk(8192, &superblock(1), w, false).unwrap();
+        assert!(!fs.disk.is_dirty());
     }
 
     #[test]
@@ -752,6 +917,50 @@ mod tests {
             })
         });
         assert!(fs.disk.save().unwrap_err().can_retry);
+    }
+
+    #[test]
+    fn every_failed_write_of_a_file_system_driver_is_a_loss() {
+        let (storage, fs) = writable_by(Access::FileSystem);
+        let full = crate::common::Fault {
+            errno: 28,
+            written: 0,
+        };
+        storage.fail_if(move |_| Some(full));
+        let w = OpenFlags(1);
+        assert_eq!(code(fs.write_disk(CS as u64, &[1; 10], w, false)), 28);
+        storage.heal();
+        for _ in 0..2 {
+            assert_eq!(
+                code(fs.save()),
+                5,
+                "also the answer to a flush of the device"
+            );
+            let unsaved = fs.disk.save().unwrap_err();
+            assert!(!unsaved.can_retry);
+            let text = "changes to /a.asif are lost, because the driver of the file system could \
+                        not write them: I/O error: No space left";
+            assert!(unsaved.reason.starts_with(text), "{}", unsaved.reason);
+        }
+        // A commit that would refer to what is missing is refused, so the last one stays valid.
+        assert_eq!(code(fs.write_disk(0, &superblock(1), w, false)), 5);
+        assert!(fs.read_disk(0, 4096).unwrap() == pseudo_random(1, 4096));
+        fs.write_disk(0, &[1; 4096], w, false).unwrap();
+        // Programs that work with the disk themselves know what was written.
+        let (storage, programs) = writable();
+        storage.fail_if(move |_| Some(full));
+        programs
+            .write_disk(CS as u64, &[1; 10], w, true)
+            .unwrap_err();
+        storage.heal();
+        programs.write_disk(0, &superblock(1), w, false).unwrap();
+        // An incomplete commit as well, although everything is still in memory.
+        let (storage, fs) = writable_by(Access::FileSystem);
+        fs.write_disk(CS as u64, &[1; 10], w, false).unwrap();
+        storage.fail_if(move |op| (*op != Op::Sync).then_some(full));
+        assert_eq!(code(fs.write_disk(0, &superblock(1), w, false)), 28);
+        storage.heal();
+        assert!(fs.disk.has_lost_changes());
     }
 
     #[test]

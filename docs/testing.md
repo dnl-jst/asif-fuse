@@ -69,3 +69,62 @@ The script builds as the calling user, needs the sample images next to the repos
 | `asif attach` as root | OK |
 
 Not covered by this run: the apfs-fuse backend (not installed), util-linux before 2.40, other kernels, writing.
+
+## Read-write mounts through asif-fuse
+
+**Pending: the root tests for writing have not been run yet.** Neither have the nine tests above since the server and the unmount code were changed for writing. Nothing in this section is a result unless it says so.
+
+Tested without root, as part of `cargo test`:
+
+- The order of saving and unmounting, and a failure and a crash at every step (simulated system, `mount.rs`).
+- A real server that serves a writable mount, with `losetup` replaced: a crash of `asif mount` before and after the server is recorded, a server that dies, a full disk below the image (user namespace, `tests/mount.rs`).
+- That the server saves an APFS commit before it answers, at every possible crash (simulated disk, `fs.rs`) and with a killed server (`tests/attach.rs`).
+
+`sudo scripts/root-tests.sh root-tests.log` runs the old and the new tests. All of them write only to copies in the private directory of the script. Lines that begin with `|` show what the kernel and the driver did.
+
+| Check | Result |
+|---|---|
+| New files on copies of `klein.asif` and `gross.asif`: 200 small files, 20 MB, 110 MB (`klein` only), sparse, odd and decomposed names, deep directories, renamed and deleted files; compared after another mount, with all 506 original checksums | pending |
+| Existing files overwritten, truncated, extended, renamed, deleted | pending |
+| Owners in the image with and without `--keep-owner` | pending |
+| `fsync`, then the server is killed: `unmount` reports it, the file is complete | pending |
+| Server killed in the middle of writing: the file system is sound, synced files are complete | pending |
+| Full disk below the image: programs and `unmount` get errors, synced files are complete | pending |
+| Loop device passes flushes and discards on; `fstrim` | pending |
+| Server exempt from write-back (`PR_SET_IO_FLUSHER`) | pending |
+| File system in use or detached with `umount -l`: the server stays | pending |
+| Killed `asif mount`: `unmount` saves | pending |
+| Driver that falls back to reading: refused | pending |
+
+After each of them `asif check` must find no problem, and `apfsck` nothing that it does not find in the original.
+
+### How changes reach the image
+
+The following comes from reading the source of linux-apfs-rw 0.3.22, not from a test.
+
+The driver never sends a flush to its disk, not for `fsync`, `sync` or `umount`. It writes all blocks of a transaction, waits for the answers, and then writes a new container superblock. The server keeps the allocation of new chunks in memory until the next save, at most 5 seconds. Without further measures a killed server could leave a new superblock whose data is missing. So the server saves everything before it writes a block with the magic number of a container superblock, and once more after it. Thus `fsync` in APFS means that the image is saved.
+
+If a write of the driver fails, for example because the disk below the image is full, the server refuses all later superblocks, so the last complete transaction stays valid. The driver then makes the volume read-only and gives up everything since that transaction. The programs only learn this from `fsync` or their next change, so `asif unmount` checks every layer: it writes back the file system, looks whether it is still writable, saves the block devices, and asks the server. If anything may be lost, the exit status is not zero and the message names the image.
+
+Keep enough space free on the disk that holds the image: it grows while files are written, and APFS does not know when there is no more room.
+
+The driver has no support for `fstrim`. Deleted files therefore do not make the image smaller.
+
+`asif mount` sets `PR_SET_IO_FLUSHER` for the server of a writable mount. When memory is short, the kernel could otherwise make the server wait for memory that only becomes free once the server has written the changes of the APFS file system. The flag is meant for exactly such programs. It needs `CAP_SYS_RESOURCE`, which root has; if it cannot be set, the server works without it.
+
+### Owners
+
+This also comes from the source; the root test `owners_that_end_up_in_the_image` prints and checks it (pending). On the image, numbers are stored, and macOS uses 99 for files whose owner does not matter.
+
+| | Default (owner is the user of sudo) | `--keep-owner` |
+|---|---|---|
+| New file or directory | uid and gid of the process that creates it | the same |
+| Existing file, after writing or `chmod` | stored owner stays (99 in the sample images) | the same |
+| After `chown` | no lasting effect: the driver only changes it until the unmount | the new owner is stored |
+| Permissions after `chmod` | stored | stored |
+
+What that means on a Mac (expected from the documented behaviour of macOS, not tested):
+
+- Files with owner 99 seem to belong to whoever looks at them. That does not change by editing them on Linux.
+- New files from Linux carry the Linux user id, often 1000, and those that root creates carry 0. The first user of a Mac has 501, so such files belong to an unknown user there. With the usual permissions they can be read, but not changed, and a file with mode 0600 cannot be read.
+- Disk images are often mounted with "Ignore ownership on this volume". Then everything belongs to the user, whatever is stored.

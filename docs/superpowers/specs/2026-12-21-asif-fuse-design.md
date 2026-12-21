@@ -78,7 +78,7 @@ Cargo workspace with two packages **[Proposal]**:
 
 File permissions **[Proposal]**: Files from the Mac often carry a Mac user ID (99 or 501). `mount` therefore assigns them to the
 user who called `sudo`; `--keep-owner` keeps the stored owners. Which owners end up in the image
-when writing has to be tested.
+when writing is described in `docs/testing.md`.
 
 Multiple volumes **[Proposal]**: `--volume N`, default 0, is passed through. APFS volumes encrypted with FileVault
 are not supported.
@@ -140,6 +140,10 @@ blocked so that no entry reaches the disk before its data:
 
 `flush` runs on `fsync`, when the virtual file is closed, on unmount, on SIGTERM/SIGINT and additionally
 every few seconds when changes are pending. `asif unmount` waits for the last `flush` and reports errors.
+The APFS driver of Linux (`linux-apfs-rw` 0.3.22) never asks its disk for a flush, not even for `fsync` or `umount`: it waits until
+its writes are answered and then writes a new container superblock. The server therefore recognises that block by its magic
+number and saves before and after it, so an APFS transaction only becomes valid together with everything that it refers to.
+
 After a crash, the state of the last `flush` applies, apart from data overwritten directly afterwards, as with
 a normal hard disk. It is assumed that 512-byte writes are not torn: an overwrite of one
 aligned sector arrives completely or not at all, also if it fails with an error. After a failed `fdatasync`

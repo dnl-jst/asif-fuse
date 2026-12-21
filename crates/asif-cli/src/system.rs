@@ -2,9 +2,8 @@
 //! view of devices and mounts, the server and the recorded state. [`crate::mount`] only uses the
 //! [`System`] trait, so its sequence of steps can be tested without root.
 
-use std::any::Any;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -18,6 +17,7 @@ use rustix::fs::{OFlags, major, minor};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::attach;
+use crate::fs::Access;
 use crate::mounts::{self, MountEntry, MountIdentity};
 use crate::serve;
 use crate::state::{self, Process, Session, StateDir, start_time};
@@ -40,6 +40,19 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 
+/// A block device that is kept open.
+pub trait Held {
+    /// Write back what the kernel holds for the device, have the device save it, and report every
+    /// failure to write since it was opened.
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl Held for File {
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
 pub trait System {
     /// Whether the external program `name` is installed.
     fn has_program(&self, name: &str) -> bool;
@@ -53,12 +66,14 @@ pub trait System {
     fn list(&self, path: &Path) -> io::Result<Vec<OsString>>;
     /// Number (`major:minor`) of the block device `path`; `None` if there is no such device.
     fn block_device(&self, path: &Path) -> Option<String>;
-    /// Keep the loop device `path` open until the result is dropped. As long as it is open, the
-    /// kernel does not give it to another file.
-    fn hold(&self, path: &Path) -> io::Result<Box<dyn Any>>;
+    /// Keep the loop device or partition `path` open until the result is dropped. As long as it
+    /// is open, the kernel does not give it to another file.
+    fn hold(&self, path: &Path) -> io::Result<Box<dyn Held>>;
 
     /// The mount table, oldest mounts first.
     fn mounts(&self) -> io::Result<Vec<MountEntry>>;
+    /// Write back all changes that the file system of exactly `mount` still holds in memory.
+    fn sync(&self, mount: &MountEntry) -> io::Result<()>;
     /// Unmount exactly `mount` unless it is in use. The error is a reason for the user.
     fn unmount(&self, mount: &MountEntry) -> std::result::Result<(), String>;
 
@@ -133,7 +148,7 @@ impl System for Host {
             .then(|| format!("{}:{}", major(number), minor(number)))
     }
 
-    fn hold(&self, path: &Path) -> io::Result<Box<dyn Any>> {
+    fn hold(&self, path: &Path) -> io::Result<Box<dyn Held>> {
         let flags = OFlags::NONBLOCK.bits().cast_signed();
         let file = OpenOptions::new()
             .read(true)
@@ -144,6 +159,13 @@ impl System for Host {
 
     fn mounts(&self) -> io::Result<Vec<MountEntry>> {
         mounts::all()
+    }
+
+    fn sync(&self, mount: &MountEntry) -> io::Result<()> {
+        match MountIdentity::at(&mount.point)? {
+            Some(found) if found.entry().is_same(mount) => found.sync(),
+            _ => Err(io::Error::other("the mount is no longer visible here")),
+        }
     }
 
     fn unmount(&self, mount: &MountEntry) -> std::result::Result<(), String> {
@@ -171,7 +193,12 @@ impl System for Host {
     }
 
     fn start_server(&self, image: &Path, dir: &Path, writable: bool) -> Result<Process> {
-        let pid = serve::start(image, dir, writable)?;
+        let access = if writable {
+            Access::FileSystem
+        } else {
+            Access::ReadOnly
+        };
+        let pid = serve::start(image, dir, access)?;
         let start_time = start_time(pid)
             .map_err(|e| Failure::Message(format!("cannot identify the server: {e}")))?;
         Ok(Process { pid, start_time })
@@ -361,6 +388,8 @@ mod tests {
         let host = Host::new();
         let gone = mounts::parse(b"1 1 0:1 / /proc rw - proc proc rw\n").remove(0);
         let e = host.unmount(&gone).unwrap_err();
+        assert!(e.contains("no longer visible"), "{e}");
+        let e = host.sync(&gone).unwrap_err().to_string();
         assert!(e.contains("no longer visible"), "{e}");
         assert!(Path::new("/proc/self").exists());
     }

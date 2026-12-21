@@ -20,7 +20,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::attach::open_failure;
-use crate::fs::{Disk, DiskFs, Unsaved, mount_config};
+use crate::fs::{Access, Disk, DiskFs, Unsaved, mount_config};
 use crate::mounts::MountIdentity;
 use crate::state::{Process, Session, StateDir, Status, start_time};
 use crate::util::{Failure, Result, print_error};
@@ -30,6 +30,10 @@ pub const COMMAND: &str = "__serve";
 
 /// The option that allows writing, for users and for the background server.
 pub const WRITE_FLAG: &str = "experimental-write";
+
+/// The option for a background server whose image holds a file system that is mounted for
+/// writing, see [`Access::FileSystem`].
+pub const FILE_SYSTEM_FLAG: &str = "file-system";
 
 /// What the background server writes once the image is accessible.
 const READY: &str = "ready";
@@ -57,12 +61,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 ///
 /// Until the caller ends or waits for it, the server is its child, so the pid cannot be reused
 /// before the caller has built a [`Session`] from it.
-pub fn start(image: &Path, fuse_dir: &Path, writable: bool) -> Result<u32> {
+pub fn start(image: &Path, fuse_dir: &Path, access: Access) -> Result<u32> {
     let cannot = |e: io::Error| Failure::Message(format!("cannot start the server: {e}"));
     let (mut reader, writer) = io::pipe().map_err(cannot)?;
     let mut child = Command::new(std::env::current_exe().map_err(cannot)?)
         .arg(COMMAND)
-        .args(writable.then(|| format!("--{WRITE_FLAG}")))
+        .args(access.is_writable().then(|| format!("--{WRITE_FLAG}")))
+        .args((access == Access::FileSystem).then(|| format!("--{FILE_SYSTEM_FLAG}")))
         .arg(image)
         .arg(fuse_dir)
         .current_dir("/")
@@ -162,9 +167,12 @@ fn stop_within(state: &StateDir, s: &Session, timeout: Duration) -> Result<()> {
             }
         }
     }
-    let last_words = state.status(s.process())?.and_then(|s| s.last_words());
-    if let Some(reason) = last_words {
+    let status = state.status(s.process())?;
+    if let Some(reason) = status.as_ref().and_then(Status::last_words) {
         return Err(Failure::at(&s.target, reason));
+    }
+    if s.mount.is_some() && s.is_loss(status.as_ref()) {
+        return Err(Failure::at(&s.target, s.died()));
     }
     // A server removes its own record at the end, but not that of an `asif mount`.
     if s.writable && s.mount.is_none() {
@@ -289,7 +297,7 @@ fn has_ended(pidfd: &OwnedFd, timeout: Duration) -> Result<bool> {
 // ---------------------------------------------------------------- being the server
 
 /// Entry point of the background process: detach, serve, tell [`start`] about it.
-pub fn run_background(image: &Path, dir: &Path, writable: bool) -> Result<ExitCode> {
+pub fn run_background(image: &Path, dir: &Path, access: Access) -> Result<ExitCode> {
     let cannot = |e: io::Error| Failure::Message(format!("cannot detach the server: {e}"));
     close_inherited_descriptors().map_err(cannot)?;
     rustix::process::setsid().map_err(|e| cannot(e.into()))?;
@@ -297,7 +305,15 @@ pub fn run_background(image: &Path, dir: &Path, writable: bool) -> Result<ExitCo
     let null = OpenOptions::new().read(true).write(true).open("/dev/null");
     let null = null.map_err(cannot)?;
 
-    let server = Server::launch(image, dir, writable)?;
+    if access == Access::FileSystem {
+        // When memory is short, the kernel writes back changed files. If we then waited for
+        // memory in the middle of a request, it could decide to write to our own file system
+        // first and wait for us. It also must not slow us down for the changes that are waiting
+        // for us. All threads inherit this. Needs CAP_SYS_RESOURCE, which real root has;
+        // without it everything works as long as memory is not short.
+        let _ = rustix::process::configure_io_flusher_behavior(true);
+    }
+    let server = Server::launch(image, dir, access)?;
     let mut out = io::stdout().lock();
     // Fails if whoever started us is gone; then nobody knows about the mount.
     if let Err(e) = writeln!(out, "{READY}").and_then(|()| detach_stdio(&null)) {
@@ -313,10 +329,10 @@ pub fn run_background(image: &Path, dir: &Path, writable: bool) -> Result<ExitCo
 pub fn run_foreground(
     image: &Path,
     dir: &Path,
-    writable: bool,
+    access: Access,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<ExitCode> {
-    let server = Server::launch(image, dir, writable)?;
+    let server = Server::launch(image, dir, access)?;
     if let Err(e) = ready() {
         server.abandon();
         return Err(e);
@@ -391,11 +407,11 @@ struct Server<S: Storage = FileStorage> {
 type Ending = Arc<Mutex<bool>>;
 
 impl Server {
-    fn launch(image: &Path, dir: &Path, writable: bool) -> Result<Self> {
+    fn launch(image: &Path, dir: &Path, access: Access) -> Result<Self> {
         let state = StateDir::open_default()?;
         let process = Process::current()
             .map_err(|e| Failure::Message(format!("cannot identify this process: {e}")))?;
-        let content = if writable {
+        let content = if access.is_writable() {
             Image::open_writable(image)
         } else {
             Image::open(image)
@@ -408,7 +424,7 @@ impl Server {
         let on_signal = tx.clone();
         let ending = Ending::default();
         // The server itself may be busy with saving. Whoever asks shall know that it is alive.
-        let acknowledge = if writable {
+        let acknowledge = if access.is_writable() {
             Some((StateDir::open_default()?, Arc::clone(&ending)))
         } else {
             None
@@ -428,7 +444,7 @@ impl Server {
                 }
             }
         });
-        let disk = Arc::new(Disk::new(content, image.into(), writable));
+        let disk = Arc::new(Disk::new(content, image.into(), access));
         let fs = DiskFs::new(
             Arc::clone(&disk),
             rustix::process::getuid().as_raw(),
@@ -535,7 +551,11 @@ impl<S: Storage> Server<S> {
         let reasons: Vec<String> = reasons.into_iter().flatten().collect();
         *self.ending.lock().unwrap_or_else(PoisonError::into_inner) = true;
         if reasons.is_empty() {
-            self.state.remove_of_process(self.process)?;
+            if self.disk.access() == Access::FileSystem {
+                self.state.save_status(self.process, &Status::Ended)?;
+            } else {
+                self.state.remove_of_process(self.process)?;
+            }
             return Ok(ExitCode::SUCCESS);
         }
         let reason = reasons.join("; ");
@@ -864,7 +884,7 @@ mod tests {
 
     fn empty_disk() -> Arc<Disk<MemStorage>> {
         let image = Image::from_storage(ImageBuilder::new().build_storage()).unwrap();
-        Arc::new(Disk::new(image, "/a.asif".into(), false))
+        Arc::new(Disk::new(image, "/a.asif".into(), Access::ReadOnly))
     }
 
     fn disk_server(path: &Path, state: StateDir) -> Server<MemStorage> {
@@ -984,6 +1004,10 @@ mod tests {
     impl Writable {
         /// `None` after reporting a skip.
         fn start(save_interval: Duration) -> Option<Self> {
+            Self::start_for(Access::Programs, save_interval)
+        }
+
+        fn start_for(access: Access, save_interval: Duration) -> Option<Self> {
             if !fuse_available() {
                 return None;
             }
@@ -993,7 +1017,7 @@ mod tests {
             let bytes = ImageBuilder::new().dir_versions(1, 2).build();
             let storage = SimStorage::new(bytes);
             let image = Image::from_storage_writable(storage.clone()).unwrap();
-            let disk = Arc::new(Disk::new(image, "/a.asif".into(), true));
+            let disk = Arc::new(Disk::new(image, "/a.asif".into(), access));
             let me = Process::current().unwrap();
             let (requests, events) = mpsc::channel();
             let end = SessionEnd(requests.clone());
@@ -1064,6 +1088,32 @@ mod tests {
 
     const NEVER: Duration = Duration::from_secs(3600);
     const ENOSPC: i32 = 28;
+
+    /// The record of an `asif mount` stays, so it does not tell how the server has ended.
+    #[test]
+    fn the_server_of_a_mount_says_that_it_ended_in_order() {
+        for (access, want) in [
+            (Access::Programs, None),
+            (Access::FileSystem, Some(Status::Ended)),
+        ] {
+            let Some(s) = Writable::start_for(access, NEVER) else {
+                return;
+            };
+            s.disk.write(&[1; 100], 0);
+            s.stop(1);
+            assert!(s.result().is_ok());
+            assert_eq!(s.status(), want);
+            assert_eq!(s.saved(), [1; 100]);
+        }
+        let Some(s) = Writable::start_for(Access::FileSystem, NEVER) else {
+            return;
+        };
+        s.disk.write(&[1; 100], 0);
+        s.fail(5, |_| true);
+        s.stop(1);
+        s.result().unwrap_err();
+        assert!(matches!(s.status(), Some(Status::Failed(_))));
+    }
 
     fn is_metadata(op: &Op) -> bool {
         matches!(op, Op::Write { data, .. } if data.len() == 512)
@@ -1397,6 +1447,37 @@ m[0:100] = bytes([7]) * 100
         let unsaved = Status::Unsaved { request: 1, reason };
         state.save_status(s.process(), &unsaved).unwrap();
         assert!(words(&s).contains("may be lost: no room"));
+    }
+
+    #[test]
+    fn a_dead_server_of_a_mount_is_reported_unless_it_said_goodbye() {
+        let (_d, state) = state();
+        let (mut child, mut s) = process(IGNORES_TERM);
+        child.0.kill().unwrap();
+        (s.writable, s.mount) = (true, Some(crate::state::MountRecord::default()));
+        let words = |s: &Session| {
+            let e = stop_within(&state, s, SOON).err();
+            e.map(|e| e.to_string()).unwrap_or_default()
+        };
+        let died = "/image ended unexpectedly; changes since the last save may be lost";
+        state.save(&s).unwrap();
+        assert!(words(&s).contains(died), "{}", words(&s));
+        // It was alive after that request.
+        let reason = "in use".into();
+        let busy = Status::Busy { request: 1, reason };
+        state.save_status(s.process(), &busy).unwrap();
+        assert!(words(&s).contains(died), "{}", words(&s));
+        let failed = Status::Failed("no room".into());
+        state.save_status(s.process(), &failed).unwrap();
+        assert!(words(&s).ends_with("no room"), "{}", words(&s));
+        state.save_status(s.process(), &Status::Ended).unwrap();
+        assert_eq!(words(&s), "");
+        // Read-only, and before the server was recorded.
+        state.remove_status(s.process()).unwrap();
+        s.writable = false;
+        assert_eq!(words(&s), "");
+        (s.writable, s.pid) = (true, 0);
+        assert_eq!(words(&s), "");
     }
 
     #[test]

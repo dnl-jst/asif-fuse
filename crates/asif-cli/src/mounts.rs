@@ -68,7 +68,12 @@ impl MountEntry {
         self.fstype == FSTYPE
     }
 
-    /// Whether the file system was mounted for writing.
+    /// Whether `other` is the same mount, although its options may have changed.
+    pub fn is_same(&self, other: &MountEntry) -> bool {
+        (&self.id, &self.device, &self.point) == (&other.id, &other.device, &other.point)
+    }
+
+    /// Whether the file system can be written now. A driver can end that on its own.
     pub fn is_writable(&self) -> bool {
         self.options.split(|&b| b == b',').next() == Some(b"rw")
     }
@@ -78,6 +83,12 @@ impl MountEntry {
         let mut options = self.options.split(|&b| b == b',');
         let id = options.find_map(|o| o.strip_prefix(b"user_id="))?;
         str::from_utf8(id).ok()?.parse().ok()
+    }
+
+    /// For simulated drivers.
+    #[cfg(test)]
+    pub fn set_options(&mut self, options: &str) {
+        self.options = options.into();
     }
 
     /// Whether it is a FUSE file system. Those have no device number of their own origin; only
@@ -306,6 +317,20 @@ impl MountIdentity {
         // They hold the claim on the directory, which keeps out other `asif` commands of the
         // same user only: root and a user have separate state and do not exclude each other.
         self.is_top() && (self.connection.is_none() || self.is_connected())
+    }
+
+    /// Write back all changes that the file system still holds in memory.
+    pub fn sync(&self) -> io::Result<()> {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        let root = File::options()
+            .read(true)
+            .custom_flags(flags.bits().cast_signed())
+            .open(&self.entry.point)?;
+        // Compared after opening: if it is visible now, it is what was opened.
+        if !self.is_visible() {
+            return Err(io::Error::other("the mount is no longer visible here"));
+        }
+        Ok(rustix::fs::syncfs(&root)?)
     }
 
     /// Whether this mount exists under another one. Only meaningful while it exists at all.

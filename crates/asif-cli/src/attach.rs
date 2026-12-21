@@ -9,7 +9,7 @@ use std::time::Duration;
 use asif::Error;
 use rustix::io::Errno;
 
-use crate::fs::DISK_NAME;
+use crate::fs::{Access, DISK_NAME};
 use crate::mounts::{MountEntry, MountIdentity, SaveAnswer};
 use crate::state::{self, Session};
 use crate::system::Host;
@@ -29,8 +29,13 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Res
         print_error(&failure);
     }
 
+    let access = if writable {
+        Access::Programs
+    } else {
+        Access::ReadOnly
+    };
     if foreground {
-        return serve::run_foreground(&image, &target, writable, || {
+        return serve::run_foreground(&image, &target, access, || {
             record(std::process::id(), &image, &target, writable)?;
             drop(claim);
             warn_about_writing(&image, writable);
@@ -38,7 +43,7 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Res
             Ok(())
         });
     }
-    let pid = serve::start(&image, &target, writable)?;
+    let pid = serve::start(&image, &target, access)?;
     let session = record(pid, &image, &target, writable)?;
     if !serve::is_running(&session)? {
         // It may have ended before it was recorded.
@@ -56,12 +61,17 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Res
 
 fn warn_about_writing(image: &Path, writable: bool) {
     if writable {
-        print_error(&format!(
-            "warning: writing to ASIF images is experimental and can damage them; keep a backup \
-             copy of {}",
-            image.display()
-        ));
+        print_error(&write_warning(image));
     }
+}
+
+/// What everybody is told who writes to `image`.
+pub fn write_warning(image: &Path) -> String {
+    format!(
+        "warning: writing to ASIF images is experimental and can damage them; keep a backup copy \
+         of {}",
+        image.display()
+    )
 }
 
 /// Describe why `image` could not be opened.
@@ -251,8 +261,18 @@ pub fn end_server(s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
         }
         return Ok(stopped);
     }
+    let mount = our_mount(&s.fuse_dir)?;
+    if s.pid == 0
+        && s.writable
+        && let Some(mount) = &mount
+    {
+        // `asif mount` died before it could record the server, which may well be alive.
+        let (what, saved) = unmount_unrecorded(mount, &s.fuse_dir)?;
+        note(&format!("no server was recorded; {what}"));
+        return Ok(saved);
+    }
     let last_words = serve::stop(s);
-    let what = match our_mount(&s.fuse_dir)? {
+    let what = match mount {
         Some(mount) => release_mount(&mount, &s.fuse_dir)?,
         None => "the mount was already gone",
     };

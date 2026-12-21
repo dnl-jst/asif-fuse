@@ -75,8 +75,12 @@ enum Command {
         /// An existing, empty directory
         dir: PathBuf,
     },
-    /// Mount the APFS file system in an image read-only (needs root)
+    /// Mount the APFS file system in an image, read-only by default (needs root)
     Mount {
+        /// Allow changes to the files. EXPERIMENTAL: can damage the image, so keep a backup copy.
+        /// Needs the kernel module linux-apfs-rw
+        #[arg(long = serve::WRITE_FLAG)]
+        writable: bool,
         /// Number of the partition, if the image does not have exactly one with APFS
         #[arg(long, value_name = "N")]
         partition: Option<u32>,
@@ -101,6 +105,8 @@ enum Command {
     Serve {
         #[arg(long = serve::WRITE_FLAG)]
         writable: bool,
+        #[arg(long = serve::FILE_SYSTEM_FLAG, requires = "writable")]
+        file_system: bool,
         image: PathBuf,
         dir: PathBuf,
     },
@@ -145,18 +151,27 @@ fn main() -> ExitCode {
             dir,
         } => attach::attach(image, dir, *foreground, *writable),
         Command::Mount {
+            writable,
             partition,
             volume,
             keep_owner,
             image,
             dir,
-        } => mount::mount(image, dir, *partition, *volume, *keep_owner),
+        } => mount::mount(image, dir, *writable, *partition, *volume, *keep_owner),
         Command::Unmount { dir } => attach::unmount(dir),
         Command::Serve {
             writable,
+            file_system,
             image,
             dir,
-        } => serve::run_background(image, dir, *writable),
+        } => {
+            let access = match (writable, file_system) {
+                (false, _) => fs::Access::ReadOnly,
+                (true, false) => fs::Access::Programs,
+                (true, true) => fs::Access::FileSystem,
+            };
+            serve::run_background(image, dir, access)
+        }
         Command::Probe { save, path } => Ok(mounts::probe(path, save.as_deref())),
     };
     match result {

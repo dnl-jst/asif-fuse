@@ -41,7 +41,8 @@ impl Fixture {
             .unwrap();
         let mut container = vec![0; 4096];
         container[32..36].copy_from_slice(b"NXSB");
-        let image = ImageBuilder::new().full(0, &container).build();
+        let image = ImageBuilder::new().dir_versions(1, 2);
+        let image = image.full(0, &container).build();
         fs::write(root.join("a.asif"), image).unwrap();
         Fixture { root, _dir: dir }
     }
@@ -276,4 +277,165 @@ fn unmounting_a_mount_of_root_without_sudo_gives_a_hint() {
     );
     let e = unmount(&f.root.join("mnt"));
     assert!(e.ends_with("mnt: nothing is attached here\n"), "{e}");
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Shell functions for mounts whose `losetup` ends `asif mount` in the middle, as in a crash.
+/// `$1` of `crash_after` runs before that and finds the disk file in `$disk`.
+const CRASH: &str = "
+crash_after() {
+    replace losetup \"for disk; do :; done; [ \\$1 = --find ] || exit 1
+        $1
+        kill -KILL \\$PPID\"
+}
+# As if the crash had come right after the start of the server.
+forget_server() {
+    sed -i 's/\"pid\":[0-9]*/\"pid\":0/; s/\"start_time\":[0-9]*/\"start_time\":0/' state/*.json
+    grep -q '\"pid\":0,\"start_time\":0,' state/*.json || echo 'the record has another format'
+}
+writable='mount --experimental-write'
+";
+
+/// Whether the server was recorded before the crash.
+const RECORDED: [(&str, &str); 2] = [("recorded", ":"), ("not recorded", "forget_server")];
+
+#[test]
+fn changes_survive_a_killed_writable_mount_command() {
+    if is_root() || !knows_apfs() {
+        return;
+    }
+    for (when, forget) in RECORDED {
+        let f = Fixture::new();
+        let script = format!(
+            "{REPLACE}{CRASH}
+            crash_after 'printf changed | dd of=\"$disk\" bs=1 seek=100000 conv=notrunc 2>&1'
+            \"$asif\" $writable a.asif mnt; echo \"mount $?\"
+            {forget}
+            \"$asif\" unmount mnt; echo \"unmount $?\"
+            \"$asif\" check a.asif | tail -n 1
+            \"$asif\" to-raw a.asif raw; tail -c +100001 raw | head -c 7"
+        );
+        let Some((out, err)) = f.sh_as_root(&script) else {
+            return;
+        };
+        let out: Vec<&str> = out.lines().filter(|l| !l.contains("no server")).collect();
+        let want = ["mount 137", "unmount 0", "No problems found", "changed"];
+        assert_eq!(out, want, "{when}: {err}");
+        assert!(!err.contains("lost"), "{when}: {err}");
+        f.assert_nothing_left();
+    }
+}
+
+#[test]
+fn changes_that_could_not_be_written_are_reported_after_a_crash() {
+    if is_root() || !knows_apfs() {
+        return;
+    }
+    for (when, forget) in RECORDED {
+        let f = Fixture::new();
+        let script = format!(
+            "{REPLACE}{CRASH}
+            mkdir small; mount -t tmpfs -o size=1m none small; cp a.asif small
+            crash_after 'cat /dev/zero > {root}/small/fill 2>/dev/null
+                head -c 4096 /dev/zero | tr \"\\0\" x |
+                    dd of=\"$disk\" bs=4096 seek=24 conv=notrunc || :'
+            \"$asif\" $writable small/a.asif mnt; echo \"mount $?\"
+            {forget}
+            rm small/fill
+            \"$asif\" unmount mnt; echo \"unmount $?\"
+            \"$asif\" unmount mnt; echo \"again $?\"
+            \"$asif\" check small/a.asif | tail -n 1",
+            root = f.root.display()
+        );
+        let Some((out, err)) = f.sh_as_root(&script) else {
+            return;
+        };
+        let out: Vec<&str> = out.lines().filter(|l| !l.contains("no server")).collect();
+        let want = ["mount 137", "unmount 1", "again 1", "No problems found"];
+        assert_eq!(out, want, "{when}: {err}");
+        let lost = "small/a.asif are lost, because the driver of the file system could not write";
+        assert_eq!(err.matches(lost).count(), 1, "{when}: {err}");
+        assert!(err.contains("nothing is attached here"), "{when}: {err}");
+        f.assert_nothing_left();
+    }
+}
+
+#[test]
+fn a_dead_server_of_a_writable_mount_is_reported_by_every_command() {
+    if is_root() || !knows_apfs() {
+        return;
+    }
+    let f = Fixture::new();
+    let script = format!(
+        "{REPLACE}{CRASH}
+        mkdir other
+        crash_after \"pkill -KILL -f '__serve .*$root'\"
+        \"$asif\" $writable a.asif mnt; echo \"mount $?\"
+        echo '== other directory' >&2
+        \"$asif\" $writable a.asif other; echo \"other $?\"
+        echo '== unmount' >&2
+        \"$asif\" unmount mnt; echo \"unmount $?\"
+        echo '== same directory' >&2
+        \"$asif\" $writable a.asif other; echo \"same $?\"
+        replace losetup \"pkill -KILL -f '__serve .*$root'; exit 1\"
+        echo '== rollback' >&2
+        \"$asif\" $writable a.asif mnt; echo \"rollback $?\"
+        \"$asif\" unmount other; echo \"last $?\"
+        ls state | wc -l; grep -c \" $root\" /proc/self/mountinfo; :"
+    );
+    let Some((out, err)) = f.sh_as_root(&script) else {
+        return;
+    };
+    let codes: Vec<&str> = out.lines().filter(|l| !l.contains("/mnt: ")).collect();
+    let codes: Vec<&str> = codes
+        .into_iter()
+        .filter(|l| !l.contains("/other: "))
+        .collect();
+    let want = [
+        "mount 137",
+        "other 137",
+        "unmount 1",
+        "same 137",
+        "rollback 1",
+        "last 1",
+        "0",
+        "0",
+    ];
+    assert_eq!(codes, want, "{out}\n{err}");
+    let parts: Vec<&str> = err.split("== ").collect();
+    assert_eq!(parts.len(), 5, "{err}");
+    for part in &parts[1..] {
+        assert!(part.contains("a.asif ended unexpectedly"), "{part}");
+        assert!(part.contains("may be lost"), "{part}");
+    }
+    assert!(parts[4].contains("`losetup` failed"), "{err}");
+    f.assert_nothing_left();
+}
+
+#[test]
+fn without_the_kernel_module_nothing_is_mounted_for_writing() {
+    if is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    let before = fs::read(f.root.join("a.asif")).unwrap();
+    let script = format!(
+        "{REPLACE}
+        printf 'nodev\\tproc\\n\\text4\\n' > filesystems
+        mount --bind filesystems /proc/filesystems
+        replace modprobe 'echo deliberate >&2; exit 1'
+        \"$asif\" mount --experimental-write a.asif mnt; echo \"code $?\"
+        ls -A state mnt | grep -v :"
+    );
+    let Some((out, err)) = f.sh_as_root(&format!("{script}; :")) else {
+        return;
+    };
+    assert_eq!(out.trim_end(), "code 1", "{err}");
+    let want = "asif: writing needs the APFS kernel module; install linux-apfs-rw (";
+    assert!(err.contains(want), "{err}");
+    assert!(err.contains("deliberate"), "{err}");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(fs::read(f.root.join("a.asif")).unwrap() == before);
+    f.assert_nothing_left();
 }

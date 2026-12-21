@@ -5,6 +5,9 @@
 //! are taken down in reverse order by [`take_down`], which only relies on what exists and not on
 //! what was planned: the same code undoes a failed mount, cleans up after a crash and serves
 //! `asif unmount`.
+//!
+//! After writing, every layer saves its changes before the one below can go. Neither `umount` nor
+//! the driver tell when that fails, so each layer is asked separately, see [`Changes`].
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
@@ -21,8 +24,8 @@ use crate::fs::{DISK_INODE, DISK_NAME};
 use crate::gpt::{self, Location};
 use crate::mounts::MountEntry;
 use crate::state::{self, Process, Session, StateDir};
-use crate::system::{Host, Output, System};
-use crate::util::{Failure, Result};
+use crate::system::{Held, Host, Output, System};
+use crate::util::{Failure, Result, print_error};
 
 /// How long the kernel may take to show a partition or to release a loop device.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,6 +72,7 @@ struct Plan {
 pub fn mount(
     image: &Path,
     dir: &Path,
+    writable: bool,
     partition: Option<u32>,
     volume: u32,
     keep_owner: bool,
@@ -86,13 +90,16 @@ pub fn mount(
 
     let _claim = state::claim(&target, Duration::ZERO)?;
     attach::prepare_target(&target)?;
+    for failure in state::unseen_failures(&image, &target)? {
+        print_error(&failure);
+    }
     let caller = Process::current()
         .map_err(|e| Failure::Message(format!("cannot identify this process: {e}")))?;
     let fuse_dir = StateDir::open_default()?.private_dir(&target, caller)?;
     let host = Host::new();
     host.catch_signals()?;
     let options = MountOpts {
-        writable: false,
+        writable,
         volume,
         owner,
     };
@@ -105,6 +112,12 @@ pub fn mount(
         options,
     };
     bring_up(&host, &plan)?;
+    if writable {
+        print_error(&format!(
+            "{}; writing is experimental in the APFS driver of Linux as well",
+            attach::write_warning(&plan.image)
+        ));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -257,8 +270,16 @@ fn assemble(sys: &impl System, plan: &Plan, backend: Backend, s: &mut Session) -
     go_on()?;
 
     let args = mount_args(backend, &source.node, &plan.target, &plan.options)?;
-    run(sys, &args, MOUNT_LIMIT)
-        .map_err(|e| Failure::Message(format!("cannot mount the APFS file system: {e}")))?;
+    run(sys, &args, MOUNT_LIMIT).map_err(|e| {
+        // The driver itself only tells the kernel log.
+        let hint = if plan.options.writable {
+            "\nit may be that the driver only refuses to write to this volume; the kernel log \
+             (`dmesg`) usually has the reason"
+        } else {
+            ""
+        };
+        Failure::Message(format!("cannot mount the APFS file system: {e}{hint}"))
+    })?;
     // The directory may have been replaced by a link meanwhile, which `mount` follows.
     let table = mount_table(sys)?;
     let visible = table.iter().rfind(|m| m.point == plan.target);
@@ -266,10 +287,17 @@ fn assemble(sys: &impl System, plan: &Plan, backend: Backend, s: &mut Session) -
         let reason = "the APFS file system did not appear at this directory";
         return Err(Failure::at(&plan.target, reason));
     };
-    if visible.is_fuse() {
-        if let Some(record) = &mut s.mount {
-            record.file_system = Some(visible.device.clone());
-        }
+    if plan.options.writable && !visible.is_writable() {
+        let reason = "the driver mounted this volume read-only, although it was asked to write; \
+                      it cannot write to every kind of volume, and the kernel log (`dmesg`) \
+                      usually has the reason";
+        return Err(Failure::at(&plan.target, reason));
+    }
+    if let Some(record) = &mut s.mount
+        && (visible.is_fuse() || plan.options.writable)
+    {
+        record.file_system = visible.is_fuse().then(|| visible.device.clone());
+        record.was_writable = plan.options.writable;
         sys.save(s)?;
     }
     go_on()
@@ -343,7 +371,8 @@ pub fn is_intact(sys: &impl System, s: &Session) -> Result<bool> {
 /// Undo the mount of `s`, however much of it exists, and tell `note` about anything unusual.
 ///
 /// Stops at the first step that fails, so everything below stays usable; a further call
-/// continues there. The inner result is the failure that the server reported at its end.
+/// continues there. The inner result is what the user has to know about changes that may be lost,
+/// from the upper layers and from the server at its end.
 pub fn take_down(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
     let devices = our_devices(sys, s)?;
     let is_ours = |m: &MountEntry| devices.iter().any(|d| d.shows(sys, s, m));
@@ -378,14 +407,102 @@ pub fn take_down(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<
 
 /// Remove everything that belongs to `s`, wherever it is mounted.
 fn release(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
+    // A dead server cannot save anything. That it has died is reported in the end.
+    let expected = s.writable && sys.is_server_running(s)?;
+    let mut changes = Changes {
+        session: s,
+        expected,
+        losses: vec![],
+    };
+    let result = remove_layers(sys, s, &mut changes, note);
+    if changes.losses.is_empty() {
+        return result;
+    }
+    // Nobody could find out about them later, so they are reported whatever else has happened.
+    let losses = changes.losses.join("\n");
+    match result {
+        Ok(Ok(())) => Ok(Err(Failure::Message(losses))),
+        Ok(Err(last_words)) => Ok(Err(Failure::Message(format!("{losses}\n{last_words}")))),
+        Err(e) => Err(Failure::Message(format!("{e}\n{losses}"))),
+    }
+}
+
+/// Finds out whether the changes in the layers above the server get there.
+struct Changes<'a> {
+    session: &'a Session,
+    /// Whether there can be any that get there.
+    expected: bool,
+    /// Messages about changes that may be lost.
+    losses: Vec<String>,
+}
+
+impl Changes<'_> {
+    fn check(&mut self, layer: &Path, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            let image = self.session.image.display();
+            self.losses.push(format!(
+                "{}: the last changes to {image} may be lost: {e}",
+                layer.display()
+            ));
+        }
+    }
+
+    /// Save the file system `m` while it is still there to ask. Returns its present state.
+    fn save_file_system(&mut self, sys: &impl System, m: &MountEntry) -> Result<MountEntry> {
+        if !self.expected {
+            return Ok(m.clone());
+        }
+        self.check(&m.point, sys.sync(m));
+        let now = mount_table(sys)?.into_iter().find(|x| x.is_same(m));
+        let now = now.unwrap_or_else(|| m.clone());
+        // After a failed transaction the driver gives up all changes since the last one and only
+        // tells the kernel log.
+        let record = self.session.mount.as_ref();
+        if record.is_some_and(|r| r.was_writable) && !now.is_writable() {
+            self.losses.push(format!(
+                "{}: the APFS driver stopped writing after an error, so changes to {} may be \
+                 lost; the kernel log (`dmesg`) has the reason",
+                m.point.display(),
+                self.session.image.display()
+            ));
+        }
+        Ok(now)
+    }
+
+    /// Save what the kernel holds for a device.
+    fn save_device(&mut self, device: &Device, held: &dyn Held) {
+        if self.expected {
+            self.check(&device.node, held.sync());
+        }
+    }
+}
+
+fn remove_layers(
+    sys: &impl System,
+    s: &Session,
+    changes: &mut Changes,
+    note: &dyn Fn(&str),
+) -> Result<Result<()>> {
     let devices = our_devices(sys, s)?;
     for m in mount_table(sys)?.iter().rev() {
-        if devices.iter().any(|d| d.shows(sys, s, m)) {
-            sys.unmount(m).map_err(|e| Failure::at(&m.point, e))?;
+        let Some(device) = devices.iter().find(|d| d.shows(sys, s, m)) else {
+            continue;
+        };
+        let m = changes.save_file_system(sys, m)?;
+        // The unmount writes as well, and does not tell whether it could. But whoever has the
+        // device open learns about it.
+        let source = device.source_of(sys, &m).filter(|_| changes.expected);
+        let held = match &source {
+            Some(source) => Some(open_device(sys, source)?),
+            None => None,
+        };
+        sys.unmount(&m).map_err(|e| Failure::at(&m.point, e))?;
+        if let (Some(source), Some(held)) = (source, held) {
+            changes.save_device(&source, &*held);
         }
     }
     for device in &devices {
-        detach_loop(sys, device, s)?;
+        detach_loop(sys, device, s, changes)?;
     }
     let last_words = sys.end_server(s, note)?;
     sys.remove_dir(&s.fuse_dir)?;
@@ -393,18 +510,29 @@ fn release(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<Result
     Ok(last_words)
 }
 
-/// Release a loop device and wait until the kernel has let go of our disk file.
-fn detach_loop(sys: &impl System, device: &Device, s: &Session) -> Result<()> {
+fn open_device(sys: &impl System, device: &Device) -> Result<Box<dyn Held>> {
+    let failed = |e| Failure::at(&device.node, format!("cannot open: {e}"));
+    sys.hold(&device.node).map_err(failed)
+}
+
+/// Save a loop device, release it and wait until the kernel has let go of our disk file.
+fn detach_loop(
+    sys: &impl System,
+    device: &Device,
+    s: &Session,
+    changes: &mut Changes,
+) -> Result<()> {
     let is_bound = || device.is_bound_to(sys, &disk_file(s));
     // While it is open, it cannot get another backing file between the check and the command.
-    let held = match sys.hold(&device.node) {
+    let held = match open_device(sys, device) {
         Ok(held) => held,
         Err(_) if !is_bound()? => return Ok(()),
-        Err(e) => return Err(Failure::at(&device.node, format!("cannot open: {e}"))),
+        Err(e) => return Err(e),
     };
     if !is_ours(sys, device, s)? {
         return Ok(());
     }
+    changes.save_device(device, &*held);
     let args = [
         "losetup".into(),
         "--detach".into(),
@@ -480,13 +608,26 @@ impl Device {
         Some(text.trim_end().into())
     }
 
-    /// Whether `m` is a mount of the APFS file system of `s`, which is on this loop device.
-    fn shows(&self, sys: &impl System, s: &Session, m: &MountEntry) -> bool {
+    /// The loop device or its partitions.
+    fn with_partitions(&self, sys: &impl System) -> Vec<Self> {
         let mut devices = self.partitions(sys);
         devices.push(self.clone());
+        devices
+    }
+
+    /// What `m` is mounted from, if a driver in the kernel has mounted it from here.
+    fn source_of(&self, sys: &impl System, m: &MountEntry) -> Option<Self> {
+        let is_source = |d: &Device| d.number(sys).as_deref() == Some(m.device.as_str());
+        self.with_partitions(sys)
+            .into_iter()
+            .find(is_source)
+            .filter(|_| !m.is_fuse())
+    }
+
+    /// Whether `m` is a mount of the APFS file system of `s`, which is on this loop device.
+    fn shows(&self, sys: &impl System, s: &Session, m: &MountEntry) -> bool {
         if !m.is_fuse() {
-            let is_source = |d: &Device| d.number(sys).as_deref() == Some(m.device.as_str());
-            return devices.iter().any(is_source);
+            return self.source_of(sys, m).is_some();
         }
         // The kernel does not know what is behind a FUSE file system, and its source is just a
         // name. So it must come from root and, once that is recorded, have the right number. No
@@ -496,7 +637,7 @@ impl Device {
         };
         record.backend == Some(Backend::ApfsFuse)
             && m.is_fuse_of_root()
-            && devices.iter().any(|d| d.node == m.source)
+            && self.with_partitions(sys).iter().any(|d| d.node == m.source)
             && record.file_system.as_ref().is_none_or(|n| *n == m.device)
     }
 
@@ -626,7 +767,6 @@ fn package(name: &str) -> &str {
 mod tests {
     use super::*;
     use crate::mounts;
-    use std::any::Any;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
@@ -708,6 +848,13 @@ mod tests {
         /// Runs once when a loop device is opened.
         on_hold: Option<fn(&mut World)>,
         can_hold: bool,
+        /// What the driver mounts although it was asked to write.
+        falls_back: bool,
+        /// Runs when changes of the file system are written back.
+        on_sync: Option<fn(&mut World)>,
+        /// Whether that, or saving the devices with these names, fails.
+        sync_fails: bool,
+        flush_fails: Option<&'static str>,
     }
 
     #[derive(Clone)]
@@ -781,6 +928,10 @@ mod tests {
                 interrupt_at_step: None,
                 on_hold: None,
                 can_hold: true,
+                falls_back: false,
+                on_sync: None,
+                sync_fails: false,
+                flush_fails: None,
             };
             // Devices of the user, which must never be touched.
             w.loops
@@ -882,12 +1033,24 @@ mod tests {
         }
     }
 
-    struct Held(Fake, u32);
+    struct Open(Fake, PathBuf);
 
-    impl Drop for Held {
+    impl Held for Open {
+        fn sync(&self) -> io::Result<()> {
+            let name = self.1.display();
+            let done = self.0.step(format!("flush {name}"), |_| ());
+            let fails = self.0.w().flush_fails;
+            match done {
+                Some(()) if fails.is_none_or(|n| Path::new(n) != self.1) => Ok(()),
+                _ => Err(io::Error::from_raw_os_error(5)),
+            }
+        }
+    }
+
+    impl Drop for Open {
         fn drop(&mut self) {
             let mut w = self.0.w();
-            if let Some(l) = w.loops.get_mut(&self.1) {
+            if let Some(l) = w.loops.get_mut(&loop_number(&self.1)) {
                 l.held = l.held.saturating_sub(1);
             }
             w.release_unused();
@@ -896,7 +1059,7 @@ mod tests {
 
     fn loop_number(path: &Path) -> u32 {
         let text = path.to_str().unwrap().strip_prefix("/dev/loop").unwrap();
-        text.parse().unwrap()
+        text.trim_end_matches("p1").parse().unwrap()
     }
 
     fn failed(text: &str) -> Output {
@@ -957,10 +1120,14 @@ mod tests {
                     let point = w.mount_goes_to.unwrap_or(last);
                     let n = source.trim_start_matches("/dev/loop").replace("p1", "");
                     let major = if source.ends_with("p1") { 259 } else { 7 };
-                    w.mounts.push(match name {
+                    let mut mount = match name {
                         "mount" => entry(point, &format!("{major}:{n}"), "apfs", source),
                         _ => entry(point, "0:90", "fuse", source),
-                    });
+                    };
+                    if args.iter().any(|a| a.starts_with("readwrite,")) && !w.falls_back {
+                        mount.set_options("rw,vol=0");
+                    }
+                    w.mounts.push(mount);
                     done("")
                 }),
                 _ => panic!("unexpected program: {line}"),
@@ -1025,7 +1192,7 @@ mod tests {
             })
         }
 
-        fn hold(&self, path: &Path) -> io::Result<Box<dyn Any>> {
+        fn hold(&self, path: &Path) -> io::Result<Box<dyn Held>> {
             let hook = self.w().on_hold.take();
             if let Some(hook) = hook {
                 hook(&mut self.w());
@@ -1037,11 +1204,24 @@ mod tests {
             if let Some(l) = self.w().loops.get_mut(&n) {
                 l.held += 1;
             }
-            Ok(Box::new(Held(self.clone(), n)))
+            Ok(Box::new(Open(self.clone(), path.into())))
         }
 
         fn mounts(&self) -> io::Result<Vec<MountEntry>> {
             Ok(self.w().mounts.clone())
+        }
+
+        fn sync(&self, m: &MountEntry) -> io::Result<()> {
+            let done = self.step(format!("sync {}", m.point.display()), |w| {
+                assert!(w.mounts.iter().any(|x| x.is_same(m)), "not mounted");
+                if let Some(hook) = w.on_sync {
+                    hook(w);
+                }
+            });
+            match done {
+                Some(()) if !self.w().sync_fails => Ok(()),
+                _ => Err(io::Error::from_raw_os_error(5)),
+            }
         }
 
         fn unmount(&self, m: &MountEntry) -> std::result::Result<(), String> {
@@ -1084,7 +1264,7 @@ mod tests {
         }
 
         fn start_server(&self, image: &Path, dir: &Path, writable: bool) -> Result<Process> {
-            assert_eq!((image, writable), (Path::new(IMAGE), false));
+            assert_eq!(image, Path::new(IMAGE));
             self.do_step("start server".into(), |w| {
                 assert!(w.dirs.contains(dir));
                 let server = Process {
@@ -1093,7 +1273,11 @@ mod tests {
                 };
                 w.server = Some(server);
                 let dir = dir.to_str().unwrap();
-                w.mounts.push(entry(dir, "0:80", "fuse.asif", "asif"));
+                let mut mount = entry(dir, "0:80", "fuse.asif", "asif");
+                if writable {
+                    mount.set_options("rw,user_id=0");
+                }
+                w.mounts.push(mount);
                 server
             })
         }
@@ -1369,6 +1553,284 @@ mod tests {
         assert!(!f.is_intact());
         assert_eq!(f.unmount_ok(), ["no server"]);
         f.assert_clean("after unmount");
+    }
+
+    // ------------------------------------------------------------ writing
+
+    fn writable_plan() -> Plan {
+        let mut p = plan();
+        p.options.writable = true;
+        p
+    }
+
+    fn mounted_writable() -> Fake {
+        let f = Fake::new();
+        bring_up(&f, &writable_plan()).unwrap();
+        f.restart();
+        f
+    }
+
+    /// What `asif unmount` tells the user although it has removed everything.
+    fn losses(f: &Fake) -> String {
+        let e = f.unmount().0.unwrap().unwrap_err().to_string();
+        f.assert_clean(&e);
+        assert!(e.contains(IMAGE), "{e}");
+        assert!(e.contains("may be lost"), "{e}");
+        e
+    }
+
+    const UP_WRITABLE: [&str; 8] = [
+        "save",
+        "create directory",
+        "start server",
+        "save",
+        "losetup --find --show --partscan --sector-size 512 /run/asif-fuse/x.mnt/disk.raw",
+        "save",
+        "mount -t apfs -o readwrite,nosuid,nodev,vol=0,uid=1000,gid=1000 /dev/loop5p1 /mnt/a",
+        "save",
+    ];
+    /// Every layer is saved before the one below can go.
+    const DOWN_WRITABLE: [&str; 8] = [
+        "sync /mnt/a",
+        "unmount /mnt/a",
+        "flush /dev/loop5p1",
+        "flush /dev/loop5",
+        "losetup --detach /dev/loop5",
+        "end server",
+        "remove directory",
+        "forget",
+    ];
+
+    #[test]
+    fn changes_are_saved_layer_by_layer_from_the_top() {
+        let f = Fake::new();
+        bring_up(&f, &writable_plan()).unwrap();
+        assert_eq!(f.take_log(), UP_WRITABLE);
+        let s = f.w().record.clone().unwrap();
+        assert!(s.writable && s.mount.unwrap().was_writable);
+        assert!(f.is_intact());
+        assert_eq!(f.unmount_ok(), Vec::<String>::new());
+        assert_eq!(f.take_log(), DOWN_WRITABLE);
+        f.assert_clean("after unmount");
+
+        // Without partitions as well.
+        let f = Fake::new();
+        let mut p = writable_plan();
+        p.location = Location::WholeDisk;
+        bring_up(&f, &p).unwrap();
+        f.take_log();
+        f.unmount_ok();
+        let log = f.take_log();
+        assert_eq!(log[2..4], ["flush /dev/loop5", "flush /dev/loop5"]);
+        f.assert_clean("after unmount");
+    }
+
+    #[test]
+    fn a_driver_that_only_reads_is_refused() {
+        let f = Fake::new();
+        f.w().falls_back = true;
+        let e = bring_up(&f, &writable_plan()).unwrap_err().to_string();
+        assert!(e.starts_with("/mnt/a: "), "{e}");
+        assert!(e.contains("mounted this volume read-only"), "{e}");
+        assert!(e.contains("dmesg"), "{e}");
+        // Nothing was written, so nothing can be lost.
+        assert!(!e.contains("lost") && !e.contains("undoing"), "{e}");
+        f.assert_clean("rollback");
+    }
+
+    /// It only tells the kernel log that it would mount the volume for reading.
+    #[test]
+    fn a_refused_writable_mount_points_to_the_kernel_log() {
+        for (plan, hint) in [(plan(), false), (writable_plan(), true)] {
+            let f = Fake::with_fault(7, Fault::Fails);
+            let e = bring_up(&f, &plan).unwrap_err().to_string();
+            assert_eq!(e.contains("dmesg"), hint, "{e}");
+            f.assert_clean("refused");
+        }
+    }
+
+    #[test]
+    fn a_driver_that_gave_up_writing_is_reported() {
+        let give_up = |w: &mut World| {
+            let ours = w.mounts.iter_mut().find(|m| m.point == Path::new(TARGET));
+            ours.unwrap().set_options("ro,vol=0");
+        };
+        // Long before, and when the last changes are written back.
+        let f = mounted_writable();
+        give_up(&mut f.w());
+        assert!(losses(&f).contains("stopped writing"));
+        let f = mounted_writable();
+        f.w().on_sync = Some(give_up);
+        assert!(losses(&f).contains("stopped writing"));
+        // It is said again as long as the file system is there.
+        let f = mounted_writable();
+        give_up(&mut f.w());
+        f.w().busy = true;
+        for _ in 0..2 {
+            let e = f.unmount_err();
+            assert!(e.starts_with("/mnt/a: still in use\n"), "{e}");
+            assert!(e.contains("stopped writing"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_failure_to_save_a_layer_is_reported_but_the_rest_goes_on() {
+        for (what, change) in [
+            ("sync", (|w| w.sync_fails = true) as fn(&mut World)),
+            ("/dev/loop5p1", |w| w.flush_fails = Some("/dev/loop5p1")),
+            ("/dev/loop5:", |w| w.flush_fails = Some("/dev/loop5")),
+        ] {
+            let f = mounted_writable();
+            change(&mut f.w());
+            f.w().last_words = Some("final words");
+            let (result, _) = f.unmount();
+            let e = result.unwrap().unwrap_err().to_string();
+            assert_eq!(f.take_log(), DOWN_WRITABLE, "{what}");
+            f.assert_clean(what);
+            let what = if what == "sync" { "/mnt/a:" } else { what };
+            assert!(e.contains(what), "{what}: {e}");
+            assert!(
+                e.contains("/images/a.asif may be lost: Input/output error"),
+                "{e}"
+            );
+            assert!(e.ends_with("\nfinal words"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_loss_is_reported_even_if_a_later_step_fails() {
+        for at in [2, 5, 6, 7, 8] {
+            let f = mounted_writable();
+            f.w().sync_fails = true;
+            f.w().steps = 0;
+            f.w().fault = Some((at, Fault::Fails));
+            let e = f.unmount_err();
+            assert!(e.contains("simulated failure"), "{at}: {e}");
+            assert!(e.contains("/images/a.asif may be lost"), "{at}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_failure_at_any_step_of_a_writable_mount_leaves_nothing() {
+        for fault in [Fault::Fails, Fault::FailsAfterwards] {
+            for at in 1..=8 {
+                let f = Fake::with_fault(at, fault);
+                let e = bring_up(&f, &writable_plan()).unwrap_err().to_string();
+                assert!(e.contains("simulated failure"), "{fault:?} at {at}: {e}");
+                assert!(!e.contains("undoing"), "{fault:?} at {at}: {e}");
+                assert!(!e.contains("lost"), "{fault:?} at {at}: {e}");
+                f.assert_clean(&format!("{fault:?} at {at}"));
+            }
+        }
+    }
+
+    #[test]
+    fn unmount_saves_after_a_crash_at_any_step_of_a_writable_mount() {
+        for fault in [Fault::Crash, Fault::CrashAfterwards] {
+            for at in 1..=8 {
+                let f = Fake::with_fault(at, fault);
+                bring_up(&f, &writable_plan()).unwrap_err();
+                f.restart();
+                let context = format!("{fault:?} at {at}");
+                let is_mounted =
+                    |f: &Fake| f.w().mounts.iter().any(|m| m.point == Path::new(TARGET));
+                let mounted = is_mounted(&f);
+                if f.w().record.is_some() {
+                    f.unmount_ok();
+                }
+                let log = f.take_log();
+                assert_eq!(
+                    log.contains(&DOWN_WRITABLE[0].into()),
+                    mounted,
+                    "{context}: {log:?}"
+                );
+                f.assert_clean(&context);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_unmount_finishes_an_interrupted_one_and_saves_before() {
+        use Fault::*;
+        for fault in [Fails, FailsAfterwards, Crash, CrashAfterwards] {
+            for at in 1..=8 {
+                let f = mounted_writable();
+                f.w().steps = 0;
+                f.w().fault = Some((at, fault));
+                let (first, _) = f.unmount();
+                // Only the result counts for the loop device, not what losetup says.
+                let silent = (at, fault) == (5, FailsAfterwards);
+                assert_eq!(matches!(first, Ok(Ok(()))), silent, "{fault:?} at {at}");
+                f.restart();
+                if f.w().record.is_some() {
+                    f.unmount_ok();
+                    let log = f.take_log();
+                    let detach = log.iter().position(|l| l == DOWN_WRITABLE[4]);
+                    let flush = log.iter().rposition(|l| l == DOWN_WRITABLE[3]);
+                    assert!(
+                        detach.is_none() || flush.is_some_and(|n| Some(n) < detach),
+                        "{log:?}"
+                    );
+                }
+                f.assert_clean(&format!("{fault:?} at {at}"));
+            }
+        }
+    }
+
+    /// `umount -l` takes the file system out of the tree, but it lives on.
+    #[test]
+    fn a_detached_file_system_keeps_its_server() {
+        let f = mounted_writable();
+        f.w().mounts.retain(|m| m.point != Path::new(TARGET));
+        f.w().loops.get_mut(&5).unwrap().users = 1;
+        for _ in 0..2 {
+            let e = f.unmount_err();
+            assert!(e.contains("/dev/loop5: is still in use"), "{e}");
+            let log = f.take_log();
+            assert!(!log.contains(&"end server".into()), "{log:?}");
+        }
+        f.w().loops.get_mut(&5).unwrap().users = 0;
+        f.unmount_ok();
+        f.assert_clean("after the last user");
+    }
+
+    #[test]
+    fn nothing_is_written_back_through_a_dead_server() {
+        let f = mounted_writable();
+        f.w().server = None;
+        f.w().sync_fails = true;
+        f.w().last_words = Some("it died");
+        let (result, notes) = f.unmount();
+        assert_eq!(result.unwrap().unwrap_err().to_string(), "it died");
+        assert_eq!(notes, ["no server"]);
+        assert_eq!(f.take_log(), DOWN);
+        f.assert_clean("after unmount");
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_watched_is_not_unmounted() {
+        let f = mounted_writable();
+        f.w().can_hold = false;
+        let e = f.unmount_err();
+        assert!(e.contains("/dev/loop5p1: cannot open"), "{e}");
+        assert!(f.is_intact());
+    }
+
+    #[test]
+    fn writing_needs_the_kernel_module() {
+        for apfs_fuse in [false, true] {
+            let f = Fake::new();
+            f.w().filesystems = "\text4\n";
+            f.w().module_exists = false;
+            if apfs_fuse {
+                f.w().missing.remove("apfs-fuse");
+            }
+            let e = bring_up(&f, &writable_plan()).unwrap_err().to_string();
+            assert!(e.contains("install linux-apfs-rw"), "{e}");
+            assert!(!e.contains("apfs-fuse"), "{e}");
+            assert_eq!(f.take_log(), Vec::<String>::new());
+            f.assert_clean("nothing was started");
+        }
     }
 
     // ------------------------------------------------------------ foreign devices and mounts

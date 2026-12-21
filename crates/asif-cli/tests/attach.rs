@@ -2256,6 +2256,34 @@ fn a_killed_server_loses_nothing_that_was_synced() {
     }
 }
 
+/// The APFS driver of Linux never asks a disk to save anything, not even for `fsync`.
+#[test]
+fn an_apfs_commit_survives_a_killed_server_without_any_sync() {
+    let f = fixture!();
+    let img = f.image("a.asif", &writable_image());
+    let (pid, disk) = f.attach_writable(&img);
+    let mut want = fs::read(f.disk()).unwrap();
+    let mut superblock = pseudo_random(7, 4096);
+    superblock[32..36].copy_from_slice(b"NXSB");
+    for (at, data) in [
+        (CS, pseudo_random(8, 4096)),
+        (4 * CS, pseudo_random(9, CS)),
+        (4096, superblock),
+    ] {
+        disk.write_all_at(&data, at as u64).unwrap();
+        want[at..at + data.len()].copy_from_slice(&data);
+    }
+    // Long before the server saves on its own. Not with a program: when a new process closes its
+    // copy of `disk`, everything is saved.
+    let server = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    rustix::process::kill_process(server, rustix::process::Signal::KILL).unwrap();
+    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    drop(disk);
+    assert_eq!(f.unmount().code, 1);
+    f.assert_content(&img, &want);
+    f.assert_nothing_left();
+}
+
 #[test]
 fn a_full_disk_is_reported_and_nothing_is_lost() {
     let Some(f) = Fixture::alone() else { return };

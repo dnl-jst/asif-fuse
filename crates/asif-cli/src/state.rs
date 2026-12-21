@@ -52,6 +52,10 @@ pub struct MountRecord {
     /// Device number of the APFS file system if apfs-fuse has mounted it. The kernel module uses
     /// the number of the loop device or partition instead.
     pub file_system: Option<String>,
+    /// Whether the APFS file system was seen to be writable. If it is not any more, the driver
+    /// has given up.
+    #[serde(default)]
+    pub was_writable: bool,
 }
 
 /// Identity of a process that stays unique when its pid is reused.
@@ -63,7 +67,7 @@ pub struct Process {
 
 /// What a server has to say to whoever wants it to stop.
 ///
-/// A server that ends in order leaves nothing or `Failed`. After any other status it has died.
+/// A server that ends in order leaves nothing, `Ended` or `Failed`. After any other status it has died.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     /// It has received a request to stop and saves the changes to the image first. That takes as
@@ -84,6 +88,9 @@ pub enum Status {
     Unsaved { request: u64, reason: String },
     /// It ended, but not everything went well.
     Failed(String),
+    /// It ended and everything is saved. Only from the server of an `asif mount` for writing,
+    /// whose record stays.
+    Ended,
 }
 
 impl Status {
@@ -94,14 +101,14 @@ impl Status {
             Status::Busy { request, reason } | Status::Unsaved { request, reason } => {
                 (*request, Some(reason))
             }
-            Status::Failed(_) => (0, None),
+            Status::Failed(_) | Status::Ended => (0, None),
         }
     }
 
     /// What went wrong, if this is the last status of a server that has ended.
     pub fn last_words(&self) -> Option<String> {
         match self {
-            Status::Busy { .. } => None,
+            Status::Busy { .. } | Status::Ended => None,
             Status::Failed(reason) => Some(reason.clone()),
             Status::Unsaved { reason, .. } => Some(format!(
                 "the server ended before it had saved everything, so changes may be lost: {reason}"
@@ -173,6 +180,13 @@ impl Session {
 pub const DIED: &str = "ended unexpectedly; changes since the last save may be lost";
 
 impl Session {
+    /// Whether changes may be lost if this record still exists, but its server is gone and has
+    /// left `status`. Nothing was written before the server of an `asif mount` was recorded.
+    pub fn is_loss(&self, status: Option<&Status>) -> bool {
+        let started = self.mount.is_none() || self.pid != 0;
+        self.writable && started && status != Some(&Status::Ended)
+    }
+
     /// The message about a server for writing that did not end in order.
     pub fn died(&self) -> String {
         let image = self.image.display();
@@ -422,14 +436,12 @@ impl StateDir {
             if s.image != image || s.target == target || s.process().exists() {
                 continue;
             }
-            let last_words = match self.status(s.process()) {
-                Ok(status) => status.and_then(|s| s.last_words()),
-                Err(e) => {
-                    failures.push(e.to_string());
-                    None
-                }
-            };
-            let died = (s.writable && s.mount.is_none()).then(|| s.died());
+            let status = self.status(s.process()).unwrap_or_else(|e| {
+                failures.push(e.to_string());
+                None
+            });
+            let last_words = status.as_ref().and_then(Status::last_words);
+            let died = s.is_loss(status.as_ref()).then(|| s.died());
             let words = last_words.or(died);
             failures.extend(words.map(|words| format!("{}: {words}", s.target.display())));
         }
@@ -752,6 +764,7 @@ mod tests {
             fuse_device: Some("0:80".into()),
             backend: Some(Backend::ApfsFuse),
             file_system: Some("0:90".into()),
+            was_writable: true,
         });
         s.save(&a).unwrap();
         s.save(&session("/mnt/b")).unwrap();
@@ -1014,6 +1027,42 @@ mod tests {
             found.iter().any(|f| f.starts_with("/mnt/2: the server")),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_dead_server_of_a_mount_elsewhere_is_reported() {
+        let (_d, s) = dir();
+        let ours = Path::new("/images/a.asif");
+        for (n, status) in [
+            (1, None),
+            (2, Some(Status::Ended)),
+            (3, Some(Status::Failed("words".into()))),
+        ] {
+            let mut x = session(&format!("/mnt/{n}"));
+            (x.pid, x.writable) = (4_194_305 + n, true);
+            x.mount = Some(MountRecord::default());
+            s.save(&x).unwrap();
+            if let Some(status) = status {
+                s.save_status(x.process(), &status).unwrap();
+            }
+        }
+        // Nothing was written through these.
+        let mut x = session("/mnt/4");
+        (x.pid, x.start_time, x.writable) = (0, 0, true);
+        x.mount = Some(MountRecord::default());
+        s.save(&x).unwrap();
+        let mut x = session("/mnt/5");
+        x.pid = 4_194_310;
+        x.mount = Some(MountRecord::default());
+        s.save(&x).unwrap();
+        for _ in 0..2 {
+            let mut found = s.unseen_failures(ours, Path::new("/mnt/here")).unwrap();
+            found.sort();
+            assert_eq!(found.len(), 2, "{found:?}");
+            assert!(found[0].starts_with("/mnt/1: the server"), "{found:?}");
+            assert!(found[0].ends_with(DIED), "{found:?}");
+            assert_eq!(found[1], "/mnt/3: words");
+        }
     }
 
     #[test]
