@@ -252,85 +252,100 @@ fn truncated_bitmap_is_error() {
 #[test]
 fn rejects_bad_entries() {
     let data_ok = |b: ImageBuilder| b.full(5, &[1; 512]);
-    let cases: Vec<(&str, ImageBuilder)> = vec![
+    let cases: Vec<(&str, &str, ImageBuilder)> = vec![
         (
             "reserved bit 55",
+            "reserved bits set",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_FULL | 1 | (1 << 55)),
         ),
         (
             "reserved bit 58",
+            "reserved bits set",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_FULL | 1 | (1 << 58)),
         ),
         (
             "reserved bit 61",
+            "reserved bits set",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_FULL | 1 | (1 << 61)),
         ),
         (
             "status 0 with number",
+            "status 0 with a chunk number",
             data_ok(ImageBuilder::new()).raw_entry(0, 1),
         ),
         (
             "status 2 with number",
+            "status 2 with a chunk number",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_UNMAPPED | 1),
         ),
         (
             "status 1 without number",
+            "status 1 without a chunk number",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_FULL),
         ),
         (
             "status 3 without number",
+            "status 3 without a chunk number",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_PARTIAL),
         ),
         (
             "full beyond eof",
+            "entry 0 references chunk 1000 at or beyond end of file",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_FULL | 1000),
         ),
         (
             "partial beyond eof",
-            data_ok(ImageBuilder::new()).raw_entry(0, STATUS_PARTIAL | 1000),
+            "entry 0 references chunk 1000 at or beyond end of file",
+            data_ok(ImageBuilder::new())
+                .raw_entry(0, STATUS_PARTIAL | 1000)
+                .raw_bitmap_entry(0, 1),
         ),
         (
             "partial without bitmap",
+            "missing although a partial chunk needs it",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_PARTIAL | 1),
         ),
         (
             "bitmap bit 62",
+            "high bits set in table 0 group 0 bitmap",
             data_ok(ImageBuilder::new()).raw_bitmap_entry(0, STATUS_FULL | 1),
         ),
         (
             "bitmap bit 63",
+            "high bits set in table 0 group 0 bitmap",
             data_ok(ImageBuilder::new()).raw_bitmap_entry(0, 1 << 63 | 1),
         ),
         (
             "bitmap bit 58",
+            "high bits set in table 0 group 0 bitmap",
             data_ok(ImageBuilder::new()).raw_bitmap_entry(0, (1 << 58) | 1),
         ),
         (
             "bitmap beyond eof",
+            "bitmap references chunk 5000 at or beyond end of file",
             data_ok(ImageBuilder::new()).raw_bitmap_entry(0, 5000),
         ),
         (
             "full chunk number overflowing offset",
+            "references chunk 36028797018963967 at or beyond end of file",
             data_ok(ImageBuilder::new()).raw_entry(0, STATUS_FULL | ((1 << 55) - 1)),
         ),
     ];
-    for (name, b) in cases {
+    for (name, want, b) in cases {
+        let has = |r: Result<_, Error>| match r {
+            Err(Error::Corrupt(m)) => m.contains(want),
+            _ => false,
+        };
         let st = b.build_storage();
         let img = Image::from_storage(st).unwrap_or_else(|e| panic!("{name}: open failed: {e}"));
+        assert!(has(img.chunk_state(0).map(|_| ())), "{name}: chunk_state");
         assert!(
-            matches!(img.chunk_state(0), Err(Error::Corrupt(_))),
-            "{name}: chunk_state"
-        );
-        assert!(
-            matches!(img.read_at(&mut [0u8; 16], 0), Err(Error::Corrupt(_))),
+            has(img.read_at(&mut [0u8; 16], 0).map(|_| ())),
             "{name}: read_at"
         );
         // The whole table is invalid, not just the bad chunk.
         assert!(
-            matches!(
-                img.read_at(&mut [0u8; 16], 5 * CS as u64),
-                Err(Error::Corrupt(_))
-            ),
+            has(img.read_at(&mut [0u8; 16], 5 * CS as u64).map(|_| ())),
             "{name}: other chunk of same table"
         );
         // Repeated access fails the same way (no half-loaded state).
