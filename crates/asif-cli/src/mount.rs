@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use asif::Image;
+use serde::{Deserialize, Serialize};
 
 use crate::attach;
 use crate::fs::{DISK_INODE, DISK_NAME};
@@ -34,7 +35,7 @@ const TOOL_LIMIT: Duration = Duration::from_secs(30);
 const QUERY_LIMIT: Duration = Duration::from_secs(5);
 
 /// What reads the APFS file system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backend {
     /// The kernel module of linux-apfs-rw.
     Kernel,
@@ -172,6 +173,7 @@ fn bring_up(sys: &impl System, plan: &Plan) -> Result<()> {
         &plan.image,
         &plan.target,
         &plan.fuse_dir,
+        backend,
         plan.options.writable,
     );
     let Err(cause) = assemble(sys, plan, backend, &mut session) else {
@@ -260,9 +262,15 @@ fn assemble(sys: &impl System, plan: &Plan, backend: Backend, s: &mut Session) -
     // The directory may have been replaced by a link meanwhile, which `mount` follows.
     let table = mount_table(sys)?;
     let visible = table.iter().rfind(|m| m.point == plan.target);
-    if !visible.is_some_and(|m| device.shows(sys, m)) {
+    let Some(visible) = visible.filter(|m| device.shows(sys, s, m)) else {
         let reason = "the APFS file system did not appear at this directory";
         return Err(Failure::at(&plan.target, reason));
+    };
+    if visible.is_fuse() {
+        if let Some(record) = &mut s.mount {
+            record.file_system = Some(visible.device.clone());
+        }
+        sys.save(s)?;
     }
     go_on()
 }
@@ -328,7 +336,7 @@ pub fn is_intact(sys: &impl System, s: &Session) -> Result<bool> {
     let devices = our_devices(sys, s)?;
     let table = mount_table(sys)?;
     let visible = table.iter().rfind(|m| m.point == s.target);
-    let mounted = visible.is_some_and(|m| devices.iter().any(|d| d.shows(sys, m)));
+    let mounted = visible.is_some_and(|m| devices.iter().any(|d| d.shows(sys, s, m)));
     Ok(mounted && sys.is_server_running(s)?)
 }
 
@@ -338,7 +346,7 @@ pub fn is_intact(sys: &impl System, s: &Session) -> Result<bool> {
 /// continues there. The inner result is the failure that the server reported at its end.
 pub fn take_down(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
     let devices = our_devices(sys, s)?;
-    let is_ours = |m: &MountEntry| devices.iter().any(|d| d.shows(sys, m));
+    let is_ours = |m: &MountEntry| devices.iter().any(|d| d.shows(sys, s, m));
     let table = mount_table(sys)?;
     let (here, elsewhere): (Vec<_>, Vec<_>) = table.iter().partition(|m| m.point == s.target);
     if here.last().is_some_and(|top| !is_ours(top)) {
@@ -372,7 +380,7 @@ pub fn take_down(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<
 fn release(sys: &impl System, s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>> {
     let devices = our_devices(sys, s)?;
     for m in mount_table(sys)?.iter().rev() {
-        if devices.iter().any(|d| d.shows(sys, m)) {
+        if devices.iter().any(|d| d.shows(sys, s, m)) {
             sys.unmount(m).map_err(|e| Failure::at(&m.point, e))?;
         }
     }
@@ -472,17 +480,24 @@ impl Device {
         Some(text.trim_end().into())
     }
 
-    /// Whether the content of the mount `m` comes from this loop device.
-    fn shows(&self, sys: &impl System, m: &MountEntry) -> bool {
+    /// Whether `m` is a mount of the APFS file system of `s`, which is on this loop device.
+    fn shows(&self, sys: &impl System, s: &Session, m: &MountEntry) -> bool {
         let mut devices = self.partitions(sys);
         devices.push(self.clone());
-        devices.iter().any(|d| {
-            if m.is_fuse() {
-                m.source == d.node
-            } else {
-                d.number(sys).as_deref() == Some(m.device.as_str())
-            }
-        })
+        if !m.is_fuse() {
+            let is_source = |d: &Device| d.number(sys).as_deref() == Some(m.device.as_str());
+            return devices.iter().any(is_source);
+        }
+        // The kernel does not know what is behind a FUSE file system, and its source is just a
+        // name. So it must come from root and, once that is recorded, have the right number. No
+        // other file system can have that number as long as ours exists.
+        let Some(record) = &s.mount else {
+            return false;
+        };
+        record.backend == Some(Backend::ApfsFuse)
+            && m.is_fuse_of_root()
+            && devices.iter().any(|d| d.node == m.source)
+            && record.file_system.as_ref().is_none_or(|n| *n == m.device)
     }
 
     /// Whether this loop device has `file` as its backing file.
@@ -535,12 +550,26 @@ fn is_ours(sys: &impl System, device: &Device, s: &Session) -> Result<bool> {
     let Ok(output) = run(sys, &args, QUERY_LIMIT) else {
         return Ok(true);
     };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let fields: Vec<&str> = text.split_whitespace().collect();
-    let [inode, number] = fields[..] else {
+    let Some((inode, number)) = parse_backing(&output.stdout) else {
         return Ok(true);
     };
-    Ok(inode == DISK_INODE.to_string() && number == fuse_device)
+    Ok(inode == DISK_INODE && number == *fuse_device)
+}
+
+/// Inode and device number (`major:minor`) from the raw output of `losetup`; `None` if it does
+/// not contain both. Before util-linux 2.40 the number is padded with blanks, which the raw
+/// format shows as `\x20`.
+fn parse_backing(output: &[u8]) -> Option<(u64, String)> {
+    let text = str::from_utf8(output).ok()?.replace("\\x20", " ");
+    let mut fields = text.split_whitespace();
+    let (inode, number) = (fields.next()?, fields.next()?);
+    let (major, minor) = number.split_once(':')?;
+    let (major, minor): (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+    let inode = inode.parse().ok()?;
+    fields
+        .next()
+        .is_none()
+        .then(|| (inode, format!("{major}:{minor}")))
 }
 
 // ---------------------------------------------------------------- helpers
@@ -661,6 +690,8 @@ mod tests {
         busy: bool,
         /// Where `mount` really mounts, if not at the directory it was told.
         mount_goes_to: Option<&'static str>,
+        /// Output of the `losetup` query for new devices.
+        new_loops_say: &'static str,
         /// Instead of the device name.
         losetup_says: Option<&'static str>,
         server: Option<Process>,
@@ -683,7 +714,17 @@ mod tests {
     struct Fake(Rc<RefCell<World>>);
 
     fn entry(point: &str, device: &str, fstype: &str, source: &str) -> MountEntry {
-        let line = format!("1 1 {device} / {point} ro - {fstype} {source} ro");
+        entry_of(0, point, device, fstype, source)
+    }
+
+    /// Like [`entry`], but mounted by `user` if it is a FUSE file system.
+    fn entry_of(user: u32, point: &str, device: &str, fstype: &str, source: &str) -> MountEntry {
+        let options = if fstype.starts_with("fuse") {
+            format!("rw,user_id={user},group_id=0,allow_other")
+        } else {
+            "ro".into()
+        };
+        let line = format!("1 1 {device} / {point} ro - {fstype} {source} {options}");
         mounts::parse(line.as_bytes()).remove(0)
     }
 
@@ -694,7 +735,9 @@ mod tests {
 
         fn release_unused(&mut self) {
             let mounted: Vec<String> = self.mounts.iter().map(|m| m.device.clone()).collect();
-            let sources: Vec<PathBuf> = self.mounts.iter().map(|m| m.source.clone()).collect();
+            // Only the simulated apfs-fuse has this number and really uses its source.
+            let real = self.mounts.iter().filter(|m| m.device == "0:90");
+            let sources: Vec<PathBuf> = real.map(|m| m.source.clone()).collect();
             self.loops.retain(|n, l| {
                 let in_use = l.users + l.held > 0
                     || mounted.contains(&format!("7:{n}"))
@@ -706,7 +749,7 @@ mod tests {
 
         fn attach_loop(&mut self, file: &str) -> u32 {
             let n = (5..).find(|n| !self.loops.contains_key(n)).unwrap();
-            self.loops.insert(n, Loop::on(file, "2 0:80\n"));
+            self.loops.insert(n, Loop::on(file, self.new_loops_say));
             n
         }
     }
@@ -725,6 +768,7 @@ mod tests {
                 mounts: vec![entry("/", "259:77", "ext4", "/dev/nvme0n1p2")],
                 busy: false,
                 mount_goes_to: None,
+                new_loops_say: "2 0:80\n",
                 losetup_says: None,
                 server: None,
                 last_words: None,
@@ -1162,6 +1206,31 @@ mod tests {
     }
 
     #[test]
+    fn every_output_format_of_losetup_works() {
+        for query in [
+            "2 0:80\n",
+            "2 \\x20\\x20\\x20\\x20\\x20\\x20\\x200:80\\x20\n",
+            "",
+        ] {
+            let f = Fake::new();
+            f.w().new_loops_say = query;
+            bring_up(&f, &plan()).unwrap();
+            assert_eq!(f.take_log(), UP, "{query:?}");
+            assert!(f.is_intact(), "{query:?}");
+            f.unmount_ok();
+            assert_eq!(f.take_log(), DOWN, "{query:?}");
+            f.assert_clean(query);
+            // The rollback as well.
+            let (e, log) = refused(|w| {
+                w.new_loops_say = query;
+                w.fault = Some((7, Fault::Fails));
+            });
+            assert!(!e.contains("undoing"), "{e}");
+            assert!(log.contains(&DOWN[1].into()), "{log:?}");
+        }
+    }
+
+    #[test]
     fn a_container_without_partition_table_uses_the_whole_device() {
         let f = Fake::new();
         f.w().partitions_from = Duration::MAX;
@@ -1348,6 +1417,18 @@ mod tests {
             // The question had no answer.
             ("", true),
             ("0:80\n", true),
+            ("- 0:80\n", true),
+            ("2 unknown\n", true),
+            ("2 0:\n", true),
+            ("2 0:80:1\n", true),
+            ("2 0:81 1\n", true),
+            // Padded and escaped by util-linux before 2.40.
+            ("2 \\x20\\x20\\x20\\x20\\x20\\x20\\x200:80\\x20\n", true),
+            ("2 \\x20\\x20\\x20\\x20\\x20\\x20\\x200:81\\x20\n", false),
+            ("3 \\x20\\x20\\x20\\x20\\x20\\x20\\x200:80\\x20\n", false),
+            // Broken escapes are no answer.
+            ("2 \\x2\n", true),
+            ("2 \\xZZ0:81\n", true),
         ] {
             let f = mounted();
             f.w().mounts.retain(|m| m.point != Path::new(TARGET));
@@ -1410,6 +1491,89 @@ mod tests {
             assert_eq!(f.take_log(), Vec::<String>::new());
             assert!(f.w().mounts.contains(&other));
         }
+    }
+
+    /// A world whose only APFS driver is apfs-fuse.
+    fn with_apfs_fuse() -> Fake {
+        let f = Fake::new();
+        f.w().filesystems = "\text4\n";
+        f.w().module_exists = false;
+        f.w().missing.remove("apfs-fuse");
+        f
+    }
+
+    /// Anybody can mount a FUSE file system and choose its source name.
+    #[test]
+    fn a_fuse_mount_that_only_claims_our_device_is_foreign() {
+        for name in ["/dev/loop5p1", "/dev/loop5"] {
+            for fuse_driver in [false, true] {
+                let f = if fuse_driver {
+                    with_apfs_fuse()
+                } else {
+                    Fake::new()
+                };
+                let fake = entry_of(1000, "/home/user/x", "0:95", "fuse", name);
+                f.w().mounts.push(fake.clone());
+                let context = format!("{name}, apfs-fuse: {fuse_driver}");
+                // It survives a rollback and does not block unmounting.
+                f.w().fault = Some((7, Fault::Fails));
+                let e = bring_up(&f, &plan()).unwrap_err().to_string();
+                assert!(!e.contains("undoing"), "{context}: {e}");
+                assert!(f.w().mounts.contains(&fake), "{context}: rollback");
+                f.restart();
+                bring_up(&f, &plan()).unwrap();
+                f.unmount_ok();
+                assert!(f.w().mounts.contains(&fake), "{context}: unmount");
+                f.w().mounts.retain(|m| *m != fake);
+                f.assert_clean(&context);
+            }
+        }
+    }
+
+    #[test]
+    fn root_mounts_of_other_fuse_programs_are_foreign() {
+        // The kernel module was used, so no FUSE file system can be ours.
+        let f = mounted();
+        let other = entry("/mnt/x", "0:95", "fuse", "/dev/loop5p1");
+        f.w().mounts.push(other.clone());
+        f.unmount_ok();
+        assert!(f.w().mounts.contains(&other));
+        // Another one than the one that we have recorded.
+        let f = with_apfs_fuse();
+        bring_up(&f, &plan()).unwrap();
+        f.w().mounts.push(other.clone());
+        f.unmount_ok();
+        assert!(f.w().mounts.contains(&other));
+    }
+
+    #[test]
+    fn mounts_of_apfs_fuse_are_cleaned_up_at_every_step() {
+        // The last step records the device number of the new file system.
+        for fault in [Fault::Fails, Fault::FailsAfterwards] {
+            for at in 1..=8 {
+                let f = with_apfs_fuse();
+                f.w().fault = Some((at, fault));
+                bring_up(&f, &plan()).unwrap_err();
+                f.assert_clean(&format!("{fault:?} at {at}"));
+            }
+        }
+        for fault in [Fault::Crash, Fault::CrashAfterwards] {
+            for at in 1..=8 {
+                let f = with_apfs_fuse();
+                f.w().fault = Some((at, fault));
+                bring_up(&f, &plan()).unwrap_err();
+                f.restart();
+                if f.w().record.is_some() {
+                    f.unmount_ok();
+                }
+                f.assert_clean(&format!("{fault:?} at {at}"));
+            }
+        }
+        let f = with_apfs_fuse();
+        f.w().mount_goes_to = Some("/etc");
+        let e = bring_up(&f, &plan()).unwrap_err().to_string();
+        assert!(e.contains("did not appear"), "{e}");
+        f.assert_clean("mounted elsewhere");
     }
 
     #[test]

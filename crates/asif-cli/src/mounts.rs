@@ -35,6 +35,8 @@ pub struct MountEntry {
     fstype: Vec<u8>,
     /// What is mounted, as the file system or whoever mounted it calls it.
     pub source: PathBuf,
+    /// Options of the file system, as opposed to those of the mount.
+    options: Vec<u8>,
 }
 
 impl MountEntry {
@@ -47,6 +49,13 @@ impl MountEntry {
     /// `source` tells where the content comes from.
     pub fn is_fuse(&self) -> bool {
         self.fstype == b"fuse" || self.fstype.starts_with(b"fuse.")
+    }
+
+    /// Whether it is a FUSE file system that root has mounted. Every user can mount one and call
+    /// its source whatever they like, but the kernel tells who it was.
+    pub fn is_fuse_of_root(&self) -> bool {
+        let mut options = self.options.split(|&b| b == b',');
+        self.is_fuse() && options.any(|o| o == b"user_id=0")
     }
 }
 
@@ -72,6 +81,7 @@ fn parse_line(line: &[u8]) -> Option<MountEntry> {
         point: OsString::from_vec(unescape(point)).into(),
         fstype: fields.next()?.to_vec(),
         source: OsString::from_vec(unescape(fields.next()?)).into(),
+        options: fields.next().unwrap_or_default().to_vec(),
     })
 }
 
@@ -336,6 +346,47 @@ broken line
         assert_eq!(unescape(b"a\\999b"), b"a\\999b");
         assert_eq!(unescape(b"\\777"), b"\\777");
         assert_eq!(unescape(b"\\101\\040"), b"A ");
+    }
+
+    #[test]
+    fn the_kernel_tells_who_mounted_a_fuse_file_system() {
+        let by_root = |line: &str| parse(line.as_bytes())[0].is_fuse_of_root();
+        assert!(by_root(
+            "1 1 0:1 / /m ro - fuse /dev/loop5 rw,user_id=0,group_id=0"
+        ));
+        for line in [
+            "1 1 0:1 / /m ro - fuse /dev/loop5 rw,user_id=1000,group_id=0",
+            "1 1 0:1 / /m ro - fuse /dev/loop5 rw,user_id=01,group_id=0",
+            "1 1 0:1 / /m ro,user_id=0 - fuse user_id=0 rw,group_id=0",
+            "1 1 0:1 / /m ro - fuse /dev/loop5",
+            "1 1 0:1 / /m ro - apfs /dev/loop5 rw,user_id=0",
+        ] {
+            assert!(!by_root(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_user_cannot_pass_for_root_with_a_fuse_mount() {
+        if !crate::testing::fuse_available() || rustix::process::geteuid().is_root() {
+            return;
+        }
+        struct Empty;
+        impl fuser::Filesystem for Empty {}
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().canonicalize().unwrap();
+        let mut config = crate::fs::mount_config();
+        let name = "/dev/loop5p1,user_id=0";
+        let name = fuser::MountOption::FSName(name.into());
+        config.mount_options = vec![fuser::MountOption::RO, name];
+        let session = fuser::Session::new(Empty, &path, &config);
+        let Ok(session) = session.and_then(|s| s.spawn()) else {
+            crate::common::skip("this source name is refused");
+            return;
+        };
+        let entry = topmost(&path).unwrap().unwrap();
+        MountIdentity::at(&path).unwrap().unwrap().detach().unwrap();
+        drop(session);
+        assert!(entry.is_fuse() && !entry.is_fuse_of_root(), "{entry:?}");
     }
 
     #[test]

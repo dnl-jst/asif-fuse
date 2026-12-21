@@ -43,9 +43,11 @@ Purpose: `asif mount` and `asif unmount` with real loop devices and the real APF
 
 ```sh
 sudo scripts/root-tests.sh root-tests.log
+# with the sample images somewhere else
+sudo ASIF_TEST_IMAGES=/some/dir scripts/root-tests.sh root-tests.log
 ```
 
-The script builds as the calling user, needs the sample images next to the repository or in `ASIF_TEST_IMAGES`, and takes at most 15 minutes for the tests. It only removes processes, mounts and loop devices that belong to its own temporary directory.
+The script builds as the calling user, needs the sample images next to the repository or in `ASIF_TEST_IMAGES` (set behind `sudo`, which does not pass on the environment), and takes at most 15 minutes for the tests. It only removes processes, mounts and loop devices that belong to its own temporary directory. Its last line is `PASSED` only if every test ran; otherwise it names the number of skipped tests. With `ASIF_REQUIRE_ALL=1` behind `sudo`, skipped tests count as failures.
 
 | Component | Version |
 |---|---|

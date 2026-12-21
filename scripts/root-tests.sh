@@ -7,8 +7,12 @@
 # create lives in one private temporary directory, and cleaning up only touches processes, mounts
 # and loop devices that belong to it. The output also goes to LOGFILE, written as that user.
 #
-# ASIF_TEST_IMAGES: directory with the sample images (default: next to the repository).
-# Exit status: 0 if all tests passed. Skipped tests are listed at the end.
+# sudo does not pass on the environment, so set these variables behind it, as in
+# `sudo ASIF_TEST_IMAGES=/some/dir scripts/root-tests.sh`:
+#   ASIF_TEST_IMAGES  directory with the sample images (default: next to the repository)
+#   ASIF_REQUIRE_ALL  1: skipped tests count as failures, for CI
+#
+# Exit status: 0 if no test failed. The last line says how many were skipped.
 set -uo pipefail
 
 LIMIT=900 # seconds for all tests together
@@ -33,21 +37,31 @@ if [ $# = 1 ]; then
     # Opened by the user, so root never writes to a path that somebody else controls.
     as_user sh -c ': > "$1"' sh "$1" || die "cannot write to $1"
     exec 3>&1 4>&2
-    exec > >(as_user tee -i -- "$1") 2>&1
+    # In a session of its own: whatever ends us must not end it before we have cleaned up.
+    # With -p it goes on writing the file if the terminal is gone.
+    export -f as_user
+    export user home
+    exec > >(exec setsid bash -c 'as_user tee -i -p -- "$1"' bash "$1") 2>&1
     tee_pid=$!
 fi
 
 work=
 tests_pid=
 
-# Pids of asif servers that work in our directory.
-our_servers() {
-    local dir
+# Pids of everything that works for the tests: they all inherit our TMPDIR. Only asif starts its
+# programs without it, but as arguments these have paths in our directory.
+our_processes() {
+    local dir pid
     for dir in /proc/[0-9]*; do
-        tr '\0' '\n' 2>/dev/null < "$dir/cmdline" | awk -v work="$work/" '
-            NR == 2 && $0 == "__serve" { server = 1 }
-            index($0, work) == 1 { ours = 1 }
-            END { exit !(server && ours) }' && echo "${dir#/proc/}"
+        pid=${dir#/proc/}
+        if tr '\0' '\n' 2>/dev/null < "$dir/environ" | grep -qxF "TMPDIR=$work"; then
+            echo "$pid"
+        else
+            tr '\0' '\n' 2>/dev/null < "$dir/cmdline" | awk -v work="$work/" '
+                NR == 1 { sub(".*/", ""); known = /^(losetup|mount|apfs-fuse)$/ }
+                index($0, work) == 1 { ours = 1 }
+                END { exit !(known && ours) }' && echo "$pid"
+        fi
     done
 }
 
@@ -78,33 +92,47 @@ loops_of_others() {
     done
 }
 
+left_over() { our_processes; our_mounts '='; our_mounts '!='; our_loops; }
+
+# Remove everything that belongs to our directory. Fails if something had to be removed.
+remove_left_over() {
+    local item round found=0
+    # A process that we end may have started another one or finished its last step meanwhile, so
+    # look until there is nothing.
+    for round in 1 2 3 4 5 6 7 8 9 10; do
+        [ -n "$(left_over)" ] || return "$found"
+        found=1
+        # First the processes: without the servers blocked programs get an error and can end.
+        for item in $(our_processes); do
+            echo "left over: process $item ($(tr '\0' ' ' 2>/dev/null < "/proc/$item/cmdline"))"
+            kill -KILL "$item" 2>/dev/null
+        done
+        while IFS= read -r item; do
+            [ -z "$item" ] || { echo "left over: mount $item"; umount -l -- "$item"; }
+        done <<< "$(our_mounts '!=')"
+        for item in $(our_loops); do echo "left over: $item"; losetup --detach "$item"; done
+        while IFS= read -r item; do
+            [ -z "$item" ] || { echo "left over: mount $item"; umount -l -- "$item"; }
+        done <<< "$(our_mounts '=')"
+        sleep 0.5
+    done
+    return 1
+}
+
 clean_up() {
-    local status=$? item left
-    trap '' INT TERM HUP
+    local status=$?
+    # Nothing may interrupt this, not even a closed terminal.
+    trap '' INT TERM HUP PIPE
     trap - EXIT
     if [ -n "$tests_pid" ]; then
         kill -TERM "$tests_pid" 2>/dev/null
         wait "$tests_pid" 2>/dev/null
     fi
     if [ -n "$work" ]; then
-        if [ "$status" = 0 ] && [ -n "$(our_mounts '='; our_mounts '!='; our_loops)" ]; then
-            echo "root-tests: the tests passed, but left something behind"
-            status=1
-        fi
-        # First the servers: without them blocked programs get an error and can end.
-        for item in $(our_servers); do echo "left over: server $item"; kill -KILL "$item"; done
-        our_mounts '!=' | while IFS= read -r item; do
-            echo "left over: mount $item"; umount -l -- "$item"
-        done
-        for item in $(our_loops); do echo "left over: $item"; losetup --detach "$item"; done
-        our_mounts '=' | while IFS= read -r item; do
-            echo "left over: mount $item"; umount -l -- "$item"
-        done
-        sleep 0.2
-        left=$(our_mounts '='; our_mounts '!='; our_loops; our_servers)
-        if [ -n "$left" ]; then
-            echo "root-tests: could not remove: $left"
-            echo "root-tests: $work is kept"
+        remove_left_over
+        if [ -n "$(left_over)" ]; then
+            echo "root-tests: could not remove everything, $work is kept:"
+            left_over
             status=1
         else
             rm -rf --one-file-system -- "$work"
@@ -118,7 +146,9 @@ clean_up() {
 }
 trap clean_up EXIT
 trap 'exit 130' INT
-trap 'exit 143' TERM HUP
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 141' PIPE
 
 echo "== build as $user"
 messages=$(cd -- "$repo" && as_user cargo test --locked -p asif-cli --test mount_root --no-run \
@@ -160,10 +190,20 @@ if [ "$before" != "$after" ]; then
     echo "note: loop devices of other programs changed meanwhile:"
     diff <(echo "$before") <(echo "$after")
 fi
-if [ "$status" = 0 ]; then
-    echo "PASSED"
-else
-    echo "FAILED (status $status); last messages of the APFS driver:"
+if ! remove_left_over; then
+    echo "the tests left something behind"
+    [ "$status" != 0 ] || status=1
+fi
+if [ "$status" != 0 ]; then
+    echo "last messages of the APFS driver:"
     dmesg 2>/dev/null | grep -i apfs | tail -n 15
+    echo "FAILED (status $status), $skipped skipped"
+elif [ "$skipped" != 0 ] && [ "${ASIF_REQUIRE_ALL:-}" = 1 ]; then
+    echo "FAILED, $skipped skipped although ASIF_REQUIRE_ALL=1"
+    status=1
+elif [ "$skipped" != 0 ]; then
+    echo "PASSED, $skipped skipped"
+else
+    echo "PASSED"
 fi
 exit "$status"

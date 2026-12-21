@@ -16,6 +16,7 @@ use rustix::io::Errno;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::mount::Backend;
 use crate::util::{Failure, Result};
 
 /// An attached image.
@@ -46,6 +47,11 @@ pub struct Session {
 pub struct MountRecord {
     /// Device number (`major:minor`) of the FUSE file system, once it is mounted.
     pub fuse_device: Option<String>,
+    /// What mounts the APFS file system.
+    pub backend: Option<Backend>,
+    /// Device number of the APFS file system if apfs-fuse has mounted it. The kernel module uses
+    /// the number of the loop device or partition instead.
+    pub file_system: Option<String>,
 }
 
 /// Identity of a process that stays unique when its pid is reused.
@@ -85,7 +91,13 @@ impl Session {
 
     /// Describe an `asif mount` of `image` on `target` that has not done anything yet. The FUSE
     /// file system will be at `fuse_dir`, which no other session ever uses.
-    pub fn for_mount(image: &Path, target: &Path, fuse_dir: &Path, writable: bool) -> Self {
+    pub fn for_mount(
+        image: &Path,
+        target: &Path,
+        fuse_dir: &Path,
+        backend: Backend,
+        writable: bool,
+    ) -> Self {
         Session {
             pid: 0,
             start_time: 0,
@@ -94,7 +106,10 @@ impl Session {
             fuse_dir: fuse_dir.into(),
             loop_device: None,
             writable,
-            mount: Some(MountRecord::default()),
+            mount: Some(MountRecord {
+                backend: Some(backend),
+                ..MountRecord::default()
+            }),
         }
     }
 
@@ -552,7 +567,8 @@ mod tests {
 
     fn mount_session(target: &str) -> Session {
         let dir = Path::new("/run/state/x.mnt");
-        Session::for_mount(Path::new("/images/a.asif"), Path::new(target), dir, false)
+        let image = Path::new("/images/a.asif");
+        Session::for_mount(image, Path::new(target), dir, Backend::Kernel, false)
     }
 
     fn dir() -> (tempfile::TempDir, StateDir) {
@@ -599,6 +615,8 @@ mod tests {
         a.fuse_dir = "/run/naïve café".into();
         a.mount = Some(MountRecord {
             fuse_device: Some("0:80".into()),
+            backend: Some(Backend::ApfsFuse),
+            file_system: Some("0:90".into()),
         });
         s.save(&a).unwrap();
         s.save(&session("/mnt/b")).unwrap();
