@@ -2136,9 +2136,15 @@ fn e2fs(program: &str, args: &[&OsStr]) -> Option<Run> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Distributions hide these programs from normal users.
     let path = [path.as_os_str(), OsStr::new(":/usr/sbin:/sbin")];
+    let path = path.join(OsStr::new(""));
+    // Asks for the version only: running the program itself twice would do its work twice.
+    let probe = Command::new(program)
+        .arg("-V")
+        .env("PATH", &path)
+        .run_output();
     let mut c = Command::new(program);
-    c.args(args).env("PATH", path.join(OsStr::new("")));
-    match c.run_output() {
+    c.args(args).env("PATH", path);
+    match probe {
         Ok(_) => Some(finish(&mut c)),
         Err(_) => {
             common::skip(&format!("{program} is not installed"));
