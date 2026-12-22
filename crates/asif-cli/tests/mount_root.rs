@@ -554,7 +554,7 @@ fn unmount_leaves_a_replaced_loop_device_alone() {
         return;
     }
     let r = f.unmount();
-    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    assert_eq!((r.code, unexpected(&r.err)), (Some(0), vec![]));
     assert!(
         r.out.contains("no longer belongs to this image"),
         "{}",
@@ -1527,7 +1527,7 @@ fn a_writable_mount_in_use_is_not_given_up() {
     // The last changes are written when the file system goes, which nobody waits for.
     wait_until("the file system ends", || f.loops().is_empty());
     let r = f.unmount();
-    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    assert_eq!((r.code, unexpected(&r.err)), (Some(0), vec![]));
     f.assert_nothing_left();
 
     f.verify_image(&original, &copy);

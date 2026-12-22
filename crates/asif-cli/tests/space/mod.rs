@@ -92,6 +92,28 @@ fn object(blocks: &impl Blocks, block: u64, count: usize, what: &str) -> Result<
     Ok(data)
 }
 
+/// An object of `count` blocks at `block` in the ring `area`, read across its end.
+fn ring_object(
+    blocks: &impl Blocks,
+    area: &Range<u64>,
+    block: u64,
+    count: usize,
+) -> Result<Vec<u8>, String> {
+    let what = "the space manager";
+    if !area.contains(&block) || count as u64 > area.end - area.start {
+        return Err(format!(
+            "{what} in block {block:#x} is not in the checkpoint area"
+        ));
+    }
+    let len = area.end - area.start;
+    let parts = (0..count as u64).map(|i| area.start + (block - area.start + i) % len);
+    let data: Vec<u8> = parts.flat_map(|b| blocks.read(b, 1)).collect();
+    if !is_valid(&data) {
+        return Err(format!("{what} in block {block:#x} has a wrong checksum"));
+    }
+    Ok(data)
+}
+
 fn ring(base: u64, len: u32) -> Range<u64> {
     assert_eq!(base >> 63, 0, "the checkpoint area is not contiguous");
     base..base + u64::from(len)
@@ -125,7 +147,9 @@ pub fn check(blocks: &impl Blocks) -> Result<Space, String> {
         .find(|e| u32_at(e, 0) & 0xffff == SPACEMAN && u64_at(e, 24) == u64_at(newest, 152))
         .ok_or("no space manager in the checkpoint")?;
     let count = u32_at(entry, 8) as usize / BLOCK;
-    let manager = object(blocks, u64_at(entry, 32), count, "the space manager")?;
+    // Like everything in the checkpoint data area, it can wrap around at its end.
+    let data_area = ring(u64_at(newest, 120), u32_at(newest, 108));
+    let manager = ring_object(blocks, &data_area, u64_at(entry, 32), count)?;
 
     // The main device. A second one only exists in fusion drives.
     let (total, counted) = (u64_at(&manager, 48), u64_at(&manager, 72));
@@ -178,4 +202,118 @@ pub fn check(blocks: &impl Blocks) -> Result<Space, String> {
         free_blocks: free,
         bitmaps,
     })
+}
+
+/// A small container in memory, made up for the cases that the samples do not have.
+#[derive(Default)]
+struct Made(std::collections::HashMap<u64, Vec<u8>>);
+
+impl Blocks for Made {
+    fn read(&self, block: u64, count: usize) -> Vec<u8> {
+        let zero = vec![0; BLOCK];
+        let blocks = block..block + count as u64;
+        blocks
+            .flat_map(|b| self.0.get(&b).unwrap_or(&zero).clone())
+            .collect()
+    }
+}
+
+impl Made {
+    /// Store an object with its checksum, block by block from `blocks`.
+    fn put(&mut self, blocks: &[u64], mut data: Vec<u8>) {
+        data.resize(blocks.len() * BLOCK, 0);
+        const M: u64 = u32::MAX as u64;
+        let (mut a, mut b) = (0, 0);
+        for word in data[8..].chunks(4) {
+            a = (a + u64::from(u32_at(word, 0))) % M;
+            b = (b + a) % M;
+        }
+        let low = M - (a + b) % M;
+        let high = M - (a + low) % M;
+        data[..8].copy_from_slice(&(high << 32 | low).to_le_bytes());
+        for (block, part) in blocks.iter().zip(data.chunks(BLOCK)) {
+            self.0.insert(*block, part.to_vec());
+        }
+    }
+}
+
+fn set32(data: &mut [u8], at: usize, value: u32) {
+    data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn set64(data: &mut [u8], at: usize, value: u64) {
+    data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// A container whose space manager of two blocks lies in `manager_blocks` of the checkpoint data
+/// area, blocks 10 to 13.
+fn made_container(manager_blocks: [u64; 2], manager_at: u64) -> Made {
+    let mut made = Made::default();
+    let mut superblock = vec![0; BLOCK];
+    set32(&mut superblock, 24, u32::from(NX_SUPERBLOCK));
+    set64(&mut superblock, 16, 5);
+    superblock[32..36].copy_from_slice(b"NXSB");
+    set32(&mut superblock, 36, BLOCK as u32);
+    set32(&mut superblock, 104, 4);
+    set32(&mut superblock, 108, 4);
+    set64(&mut superblock, 112, 1);
+    set64(&mut superblock, 120, 10);
+    set64(&mut superblock, 152, 0x400);
+    made.put(&[0], superblock.clone());
+    made.put(&[1], superblock);
+
+    let mut map = vec![0; BLOCK];
+    set32(&mut map, 24, u32::from(CHECKPOINT_MAP));
+    set64(&mut map, 16, 5);
+    set32(&mut map, 36, 1);
+    set32(&mut map, 40, SPACEMAN);
+    set32(&mut map, 40 + 8, 2 * BLOCK as u32);
+    set64(&mut map, 40 + 24, 0x400);
+    set64(&mut map, 40 + 32, manager_at);
+    made.put(&[2], map);
+
+    // One chunk of 32768 blocks, 100 of them in use; its info in block 21, its bitmap in 20.
+    let mut manager = vec![0; 2 * BLOCK];
+    set32(&mut manager, 24, SPACEMAN);
+    set64(&mut manager, 48, 32768);
+    set32(&mut manager, 64, 1);
+    set64(&mut manager, 72, 32668);
+    // The list of chunk info blocks is in the second block of the manager.
+    set32(&mut manager, 80, BLOCK as u32 + 16);
+    set64(&mut manager, BLOCK + 16, 21);
+    made.put(&manager_blocks, manager);
+
+    let mut info = vec![0; BLOCK];
+    set32(&mut info, 36, 1);
+    set32(&mut info, 40 + 16, 32768);
+    set32(&mut info, 40 + 20, 32668);
+    set64(&mut info, 40 + 24, 20);
+    made.put(&[21], info);
+    let mut bitmap = vec![0; BLOCK];
+    bitmap[..12].fill(0xff);
+    bitmap[12] = 0x0f;
+    made.0.insert(20, bitmap);
+    made
+}
+
+#[test]
+fn a_space_manager_of_several_blocks_is_read_where_it_is() {
+    for (blocks, at) in [([11, 12], 11), ([13, 10], 13)] {
+        let found = check(&made_container(blocks, at)).unwrap();
+        let want = Space {
+            transaction: 5,
+            free_blocks: 32668,
+            bitmaps: vec![20],
+        };
+        assert_eq!(found, want, "{blocks:?}");
+    }
+}
+
+#[test]
+fn a_space_manager_outside_the_checkpoint_area_is_refused() {
+    for at in [9, 14, 30] {
+        let e = check(&made_container([11, 12], at)).unwrap_err();
+        let want = format!("block {at:#x} is not in the checkpoint area");
+        assert!(e.contains(&want), "{e}");
+    }
 }
