@@ -2220,6 +2220,92 @@ fn ext4_round_trip(f: &Fixture, img: &Path) {
     f.unmount_ok();
 }
 
+/// Our layer under a file system that is not APFS, and without root: an empty image of two
+/// tables gets an ext4 file system, and `debugfs` places files in it with many small writes.
+/// After attaching again, `e2fsck` finds nothing and every file is still the same.
+#[test]
+fn files_that_debugfs_places_in_ext4_survive_attaching_again() {
+    let f = fixture!();
+    // 100 MiB of 32 KiB chunks; the second table begins at 64 MiB.
+    let empty = ImageBuilder::new()
+        .dir_versions(1, 2)
+        .size_sectors(100 << 11)
+        .build();
+    let img = f.image("ext4.asif", &empty);
+    let (_, disk) = f.attach_writable(&img);
+    drop(disk);
+    let raw = f.disk();
+    let Some(r) = e2fs(
+        "mkfs.ext4",
+        &["-q".as_ref(), "-F".as_ref(), raw.as_os_str()],
+    ) else {
+        return;
+    };
+    assert_eq!(r.code, 0, "{}", r.err);
+
+    let host = f.root.join("host");
+    fs::create_dir(&host).unwrap();
+    let sizes = [0, 1, 4095, 4096, 4097, 32_768, 1_000_003, 5 << 20, 20 << 20];
+    let mut files = vec![];
+    let mut commands = String::from("mkdir dir\nmkdir dir/deep\nmkdir dir/deep/er\n");
+    for (n, &size) in sizes.iter().enumerate() {
+        let name = match n % 3 {
+            0 => format!("f{n}"),
+            1 => format!("dir/f{n}"),
+            _ => format!("dir/deep/er/f{n}"),
+        };
+        let content = pseudo_random(100 + n as u64, size);
+        fs::write(host.join(n.to_string()), &content).unwrap();
+        commands += &format!("write {}/{n} {name}\n", host.display());
+        files.push((name, content));
+    }
+    // Names with spaces and non-ASCII letters, and a file that is gone again.
+    let named = pseudo_random(7, 12_345);
+    fs::write(host.join("named"), &named).unwrap();
+    commands += &format!("write {}/named \"naïve café\"\n", host.display());
+    files.push(("naïve café".into(), named));
+    commands += &format!("write {}/0 gone\nrm gone\n", host.display());
+    let script = f.root.join("commands");
+    fs::write(&script, commands).unwrap();
+    let args = ["-w", "-f"].map(OsStr::new);
+    let r = e2fs(
+        "debugfs",
+        &[&args[..], &[script.as_os_str(), raw.as_os_str()]].concat(),
+    );
+    let r = r.unwrap();
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.err.contains("rror"), "{}", r.err);
+    f.unmount_ok();
+    let r = f.asif(&["check".as_ref(), img.as_os_str()]);
+    assert!(
+        r.code == 0 && r.out.contains("No problems found"),
+        "{}",
+        r.out
+    );
+
+    f.attach_ok(&img);
+    let fsck = ["-f", "-n"].map(OsStr::new);
+    let r = e2fs("e2fsck", &[&fsck[..], &[raw.as_os_str()]].concat()).unwrap();
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let out = f.root.join("out");
+    fs::create_dir(&out).unwrap();
+    let mut dumps = String::new();
+    for (n, (name, _)) in files.iter().enumerate() {
+        dumps += &format!("dump \"{name}\" {}/{n}\n", out.display());
+    }
+    dumps += &format!("dump gone {}/gone\n", out.display());
+    fs::write(&script, dumps).unwrap();
+    let args = [OsStr::new("-f"), script.as_os_str(), raw.as_os_str()];
+    e2fs("debugfs", &args).unwrap();
+    for (n, (name, content)) in files.iter().enumerate() {
+        let found = fs::read(out.join(n.to_string()));
+        assert!(found.is_ok(), "{name}: {found:?}");
+        assert_equal(&found.unwrap(), content);
+    }
+    assert!(!out.join("gone").exists());
+    f.unmount_ok();
+}
+
 #[test]
 fn a_killed_server_loses_nothing_that_was_synced() {
     const BLOCK: usize = 1000;
