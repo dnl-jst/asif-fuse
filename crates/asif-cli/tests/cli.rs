@@ -1423,8 +1423,11 @@ fn from_raw_and_to_raw_give_the_source_again() {
         assert_eq!(to_raw(&img, &again, &["--force"]).code, 0);
         let (want, got) = (fs::read(&raw).unwrap(), fs::read(&again).unwrap());
         assert!(want == got, "round {round}, {sectors} sectors");
-        // Chunks without data are not allocated.
-        let image = asif::Image::open(&img).unwrap();
+        // Chunks without data are not allocated. Without a lock: a child that another test starts
+        // in the meantime inherits the descriptor until it calls exec, and with it the lock, which
+        // could make the next round's `--force` find the image in use.
+        let file = fs::File::open(&img).unwrap();
+        let image = asif::Image::from_storage(asif::FileStorage::new(file)).unwrap();
         for (n, chunk) in want.chunks(MIB).enumerate() {
             let state = image.chunk_state(n as u64).unwrap();
             let empty = chunk.iter().all(|&b| b == 0);
