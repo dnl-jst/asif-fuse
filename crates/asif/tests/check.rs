@@ -105,6 +105,21 @@ fn partially_covered_last_table_counts_only_logical_chunks() {
 }
 
 #[test]
+fn an_absent_last_table_counts_only_logical_chunks() {
+    // 2048 + 10 logical chunks; table 1 is absent and contributes 10.
+    let r = check(
+        ImageBuilder::new()
+            .size_sectors((2048 + 10) * 64)
+            .full(0, &[1; CS]),
+    );
+    assert_clean(&r);
+    assert_eq!(
+        (r.uninitialized, r.full, r.unmapped, r.partial),
+        (2047 + 10, 1, 0, 0)
+    );
+}
+
+#[test]
 fn doubly_referenced_data_chunk() {
     // Table 1, data 2 and 3; chunk 1 is pointed at chunk 0's data.
     let r = check(
@@ -479,6 +494,17 @@ fn io_errors_are_errors_not_problems() {
     let st = ImageBuilder::new().full(0, &[1; CS]).build_storage();
     let img = Image::from_storage(st.clone()).unwrap();
     st.fail_reads(CS as u64, CS as u64 + 1); // the table
+    assert!(matches!(img.check(), Err(Error::Io(_))));
+}
+
+#[test]
+fn an_io_error_in_the_inactive_directory_is_an_error() {
+    let st = ImageBuilder::new()
+        .dir_versions(1, 2)
+        .full(0, &[1; CS])
+        .build_storage();
+    let img = Image::from_storage(st.clone()).unwrap();
+    st.fail_reads(0x200, 0x201);
     assert!(matches!(img.check(), Err(Error::Io(_))));
 }
 
