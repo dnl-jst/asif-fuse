@@ -159,6 +159,18 @@ fn help_goes_to_stdout_and_succeeds() {
     }
 }
 
+/// A crash while the target is replaced can leave the old file under the temporary name.
+#[test]
+fn the_help_on_force_says_where_an_old_file_can_be_left() {
+    for command in ["to-raw", "create", "from-raw"] {
+        let r = asif([command, "--help"]);
+        assert_eq!(r.code, 0, "{command}");
+        let help = r.out.split_whitespace().collect::<Vec<_>>().join(" ");
+        let note = "a file .asif-new-* left next to it can hold the old file";
+        assert!(help.contains(note), "{command}: {}", r.out);
+    }
+}
+
 #[test]
 fn closed_stdout_pipe_does_not_panic() {
     let d = tmp();

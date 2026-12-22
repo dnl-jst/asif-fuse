@@ -63,6 +63,9 @@ enum Command {
         /// The raw file to create
         target: PathBuf,
         /// Replace the target if it already exists
+        ///
+        /// If asif is killed while it replaces the target, a file .asif-new-* left next to it can
+        /// hold the old file.
         #[arg(long)]
         force: bool,
     },
@@ -76,6 +79,9 @@ enum Command {
         #[arg(long = "apfs", value_name = "NAME", value_parser = create::parse_volume_name)]
         volume: Option<String>,
         /// Replace the image if it already exists
+        ///
+        /// If asif is killed while it replaces the image, a file .asif-new-* left next to it can
+        /// hold the old file.
         #[arg(long)]
         force: bool,
         /// The ASIF image to create
@@ -88,6 +94,9 @@ enum Command {
         /// The ASIF image to create
         image: PathBuf,
         /// Replace the image if it already exists
+        ///
+        /// If asif is killed while it replaces the image, a file .asif-new-* left next to it can
+        /// hold the old file.
         #[arg(long)]
         force: bool,
     },

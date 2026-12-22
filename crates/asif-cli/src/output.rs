@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use tempfile::{Builder, NamedTempFile};
+use tempfile::{Builder, NamedTempFile, PersistError};
 
 use crate::attach::open_failure;
 use crate::util::{Failure, Result, print_error};
@@ -102,12 +102,13 @@ impl<'a> NewFile<'a> {
 
     /// Save the complete file and give it its name. Not successful if a signal came before.
     pub fn finish(self) -> Result<ExitCode> {
-        self.finish_with(exchange)
+        self.finish_with(exchange, noclobber)
     }
 
     fn finish_with(
         mut self,
         exchange: impl Fn(&Path, &Path) -> rustix::io::Result<()>,
+        noclobber: impl Fn(NamedTempFile, &Path) -> std::result::Result<(), PersistError>,
     ) -> Result<ExitCode> {
         let (target, force) = (self.target, self.force);
         self.file()
@@ -119,7 +120,7 @@ impl<'a> NewFile<'a> {
         if force {
             // Somebody may have put another file there meanwhile, and be using it.
             self.check_replaced(target)?;
-            self.replace(exchange)?;
+            self.replace(exchange, noclobber)?;
         } else {
             create(self.tmp, target)?;
         }
@@ -151,22 +152,33 @@ impl<'a> NewFile<'a> {
     /// The two are exchanged first, so that what was really there can be checked before it is
     /// gone. If it must not be replaced, it goes back. A crash in between can leave it under the
     /// temporary name.
-    fn replace(mut self, exchange: impl Fn(&Path, &Path) -> rustix::io::Result<()>) -> Result<()> {
+    fn replace(
+        mut self,
+        exchange: impl Fn(&Path, &Path) -> rustix::io::Result<()>,
+        noclobber: impl Fn(NamedTempFile, &Path) -> std::result::Result<(), PersistError>,
+    ) -> Result<()> {
         let target = self.target;
         let failed = |e| Failure::at(target, format!("cannot move the result into place: {e}"));
         match exchange(self.tmp.path(), target) {
             Ok(()) => {}
-            Err(Errno::NOENT) => return create(self.tmp, target),
+            Err(Errno::NOENT) => {
+                self.tmp = match noclobber(self.tmp, target) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if cannot_link(&e.error) => e.file,
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(give_up(e.file, already_exists(target)));
+                    }
+                    Err(e) => return Err(give_up(e.file, failed(e.error))),
+                };
+                // Neither exchanging nor linking works here. Then, as below, the last check is
+                // all there is.
+                self.check_replaced(target)?;
+                return self.rename(target);
+            }
             // The file system cannot do it. What gets to the target between the check in `finish`
             // and here is lost.
-            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-                return self
-                    .tmp
-                    .persist(target)
-                    .map(drop)
-                    .map_err(|e| failed(e.error));
-            }
-            Err(e) => return Err(failed(e.into())),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => return self.rename(target),
+            Err(e) => return Err(give_up(self.tmp, failed(e.into()))),
         }
         let old = self.tmp.path().to_owned();
         let Err(refused) = self.check_replaced(&old) else {
@@ -179,16 +191,60 @@ impl<'a> NewFile<'a> {
         let own = self.file().metadata().as_ref().map(id).ok();
         let back = exchange(&old, target);
         let there = fs::symlink_metadata(&old).as_ref().map(id).ok();
-        if back.is_err() || own.is_none() || there != own {
-            // By no means may dropping the temporary file delete what is not ours.
-            let _ = self.tmp.keep();
-            let old = old.display();
-            return Err(Failure::Message(format!(
-                "{refused}. While moving it back something went wrong; look for it at {old}"
-            )));
+        if back.is_ok() && own.is_some() && there == own {
+            return Err(refused);
         }
-        Err(refused)
+        // By no means may dropping the temporary file delete what is not ours.
+        let _ = self.tmp.keep();
+        let old = old.display();
+        Err(Failure::Message(match back {
+            Err(e) => format!("{refused}. Moving it back failed ({e}); look for it at {old}"),
+            // Another file got to the target before the exchange back, which put it here.
+            Ok(()) => format!(
+                "{refused}; it is back in place, but the file now at {old} is not the one that \
+                 was written: it probably got to {} meanwhile",
+                target.display()
+            ),
+        }))
     }
+
+    /// Rename the new file to `target`, replacing whatever is there.
+    fn rename(self, target: &Path) -> Result<()> {
+        self.tmp.persist(target).map(drop).map_err(|e| {
+            let reason = format!("cannot move the result into place: {}", e.error);
+            give_up(e.file, Failure::at(target, reason))
+        })
+    }
+}
+
+/// Whether persisting without replacing failed because the file system can neither do that nor
+/// make hard links.
+fn cannot_link(e: &io::Error) -> bool {
+    let errno = Errno::from_io_error(e);
+    matches!(
+        errno,
+        Some(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL)
+    )
+}
+
+/// Remove the temporary file after `failure`. If another file has taken its name meanwhile, that
+/// one is kept, and the message names it.
+fn give_up(tmp: NamedTempFile, failure: Failure) -> Failure {
+    let own = tmp.as_file().metadata().as_ref().map(id).ok();
+    let there = fs::symlink_metadata(tmp.path()).as_ref().map(id).ok();
+    if own.is_some() && there == own {
+        drop(tmp);
+        return failure;
+    }
+    let path = tmp.path().to_owned();
+    let _ = tmp.keep();
+    if there.is_none() {
+        return failure;
+    }
+    Failure::Message(format!(
+        "{failure}; another file has taken the name of the temporary file and was kept: {}",
+        path.display()
+    ))
 }
 
 /// The directory that contains `target`.
@@ -207,6 +263,11 @@ fn is_ignored(signal: i32) -> bool {
     mask.is_some_and(|m| m >> (signal - 1) & 1 == 1)
 }
 
+/// Give `tmp` the name `target`, which must not exist.
+fn noclobber(tmp: NamedTempFile, target: &Path) -> std::result::Result<(), PersistError> {
+    tmp.persist_noclobber(target).map(drop)
+}
+
 fn exchange(a: &Path, b: &Path) -> rustix::io::Result<()> {
     renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)
 }
@@ -214,8 +275,16 @@ fn exchange(a: &Path, b: &Path) -> rustix::io::Result<()> {
 /// Move the finished temporary file to `target`, which must not exist, not even if it has
 /// appeared since the caller last looked.
 fn create(tmp: NamedTempFile, target: &Path) -> Result<()> {
+    create_with(tmp, target, noclobber)
+}
+
+fn create_with(
+    tmp: NamedTempFile,
+    target: &Path,
+    noclobber: impl Fn(NamedTempFile, &Path) -> std::result::Result<(), PersistError>,
+) -> Result<()> {
     // On failure the error owns the temporary file and removes it when dropped.
-    let result = tmp.persist_noclobber(target).map(drop);
+    let result = noclobber(tmp, target);
     result.map_err(|e| match e.error.kind() {
         io::ErrorKind::AlreadyExists => already_exists(target),
         _ => Failure::at(
@@ -281,6 +350,7 @@ fn reserve(path: &Path, name: &Path) -> Result<Option<File>> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// A new file with content for `target`; returns after all checks but the last.
     fn written<'a>(target: &'a Path, source: Option<&Metadata>, force: bool) -> NewFile<'a> {
@@ -317,7 +387,9 @@ mod tests {
                 "symlink" => std::os::unix::fs::symlink(&other, &target).unwrap(),
                 _ => std::os::unix::fs::symlink("nowhere", &target).unwrap(),
             }
-            written(&target, None, true).replace(exchange).unwrap();
+            written(&target, None, true)
+                .replace(exchange, noclobber)
+                .unwrap();
             assert!(fs::symlink_metadata(&target).unwrap().is_file(), "{old}");
             assert_eq!(fs::read(&target).unwrap(), b"new", "{old}");
             assert_eq!(fs::read(&other).unwrap(), b"other", "{old}");
@@ -333,7 +405,7 @@ mod tests {
             let target = d.path().join("t");
             fs::write(&target, b"old").unwrap();
             let new = written(&target, None, true);
-            new.replace(|_, _| Err(error)).unwrap();
+            new.replace(|_, _| Err(error), noclobber).unwrap();
             assert_eq!(fs::read(&target).unwrap(), b"new");
             assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
         }
@@ -349,7 +421,9 @@ mod tests {
             let meta = fs::metadata(&source).unwrap();
             let new = written(&target, Some(&meta), true);
             put_source_at(&target, &source, way);
-            let e = new.finish_with(|_, _| Err(Errno::INVAL)).unwrap_err();
+            let e = new
+                .finish_with(|_, _| Err(Errno::INVAL), noclobber)
+                .unwrap_err();
             assert!(e.to_string().contains("same file as the source"), "{e}");
             assert_eq!(fs::read(&target).unwrap(), b"source", "{way}");
         }
@@ -366,20 +440,35 @@ mod tests {
             let new = written(&target, Some(&meta), true);
             fs::rename(&source, &target).unwrap();
             let calls = std::cell::Cell::new(0);
-            let e = new.replace(|a, b| {
-                calls.set(calls.get() + 1);
-                match (calls.get(), third) {
-                    (1, _) => return exchange(a, b),
-                    (_, false) => return Err(Errno::IO),
-                    _ => {}
-                }
-                fs::write(d.path().join("x"), b"third").unwrap();
-                fs::rename(d.path().join("x"), b).unwrap();
-                exchange(a, b)
-            });
+            let tmp = std::cell::RefCell::new(PathBuf::new());
+            let e = new.replace(
+                |a, b| {
+                    calls.set(calls.get() + 1);
+                    *tmp.borrow_mut() = a.to_owned();
+                    match (calls.get(), third) {
+                        (1, _) => return exchange(a, b),
+                        (_, false) => return Err(Errno::IO),
+                        _ => {}
+                    }
+                    fs::write(d.path().join("x"), b"third").unwrap();
+                    fs::rename(d.path().join("x"), b).unwrap();
+                    exchange(a, b)
+                },
+                noclobber,
+            );
             let e = e.unwrap_err().to_string();
+            let tmp = tmp.borrow().display().to_string();
             assert!(e.contains("same file as the source"), "{e}");
-            assert!(e.contains("look for it at"), "{e}");
+            if third {
+                // The source is back; the third file is where the source was.
+                assert!(e.contains("it is back in place"), "{e}");
+                assert!(e.contains(&format!("the file now at {tmp} is not")), "{e}");
+                assert_eq!(fs::read(&target).unwrap(), b"source");
+                assert_eq!(fs::read(&tmp).unwrap(), b"third");
+            } else {
+                assert!(e.contains(&format!("look for it at {tmp}")), "{e}");
+                assert_eq!(fs::read(&tmp).unwrap(), b"source");
+            }
             let files = fs::read_dir(d.path()).unwrap();
             let mut found: Vec<_> = files
                 .map(|f| fs::read(f.unwrap().path()).unwrap())
@@ -389,6 +478,81 @@ mod tests {
             let mut want = [&b"source"[..], other];
             want.sort();
             assert_eq!(found, want);
+        }
+    }
+
+    /// If the exchange fails and another file has taken the temporary name meanwhile, that file
+    /// is not deleted along with ours.
+    #[test]
+    fn a_failed_exchange_never_deletes_another_file() {
+        for other in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let target = d.path().join("t");
+            fs::write(&target, b"old").unwrap();
+            let new = written(&target, None, true);
+            let tmp = new.tmp.path().to_owned();
+            let e = new.replace(
+                |a, _| {
+                    if other {
+                        fs::write(d.path().join("x"), b"other").unwrap();
+                        fs::rename(d.path().join("x"), a).unwrap();
+                    }
+                    Err(Errno::IO)
+                },
+                noclobber,
+            );
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("cannot move the result into place"), "{e}");
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            if other {
+                let kept = format!(
+                    "another file has taken the name of the temporary file and was kept: {}",
+                    tmp.display()
+                );
+                assert!(e.contains(&kept), "{e}");
+                assert_eq!(fs::read(&tmp).unwrap(), b"other");
+                assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+            } else {
+                assert!(!e.contains("kept"), "{e}");
+                assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    /// File systems that can neither exchange, nor rename without replacing, nor link. With
+    /// `--force` a target that does not exist yet is then created by renaming, after the checks.
+    #[test]
+    fn force_creates_a_new_target_where_files_cannot_be_linked() {
+        let no_link = |tmp: NamedTempFile, _: &Path| {
+            Err(tempfile::PersistError {
+                error: io::Error::from_raw_os_error(Errno::PERM.raw_os_error()),
+                file: tmp,
+            })
+        };
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("t");
+        written(&target, None, true)
+            .replace(exchange, no_link)
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+
+        // The source that gets there at the last moment is still refused.
+        for way in WAYS {
+            let d = tempfile::tempdir().unwrap();
+            let (target, source) = (d.path().join("t"), d.path().join("s"));
+            fs::write(&source, b"source").unwrap();
+            let meta = fs::metadata(&source).unwrap();
+            let new = written(&target, Some(&meta), true);
+            let e = new.replace(exchange, |tmp, target| {
+                put_source_at(target, &source, way);
+                no_link(tmp, target)
+            });
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("same file as the source"), "{way}: {e}");
+            assert_eq!(fs::read(&target).unwrap(), b"source", "{way}");
+            let left = fs::read_dir(d.path()).unwrap().count();
+            assert_eq!(left, if way == "move" { 1 } else { 2 }, "{way}");
         }
     }
 
@@ -425,7 +589,7 @@ mod tests {
                 crate::common::skip("the temporary directory cannot exchange files");
                 return;
             }
-            let e = new.replace(exchange).unwrap_err().to_string();
+            let e = new.replace(exchange, noclobber).unwrap_err().to_string();
             assert!(e.contains(reason), "{what}: {e}");
             assert!(e.starts_with(target.to_str().unwrap()), "{what}: {e}");
             let after = fs::symlink_metadata(&target).unwrap();
