@@ -148,13 +148,13 @@ Found by comparing two volumes with the same UUIDs that different users had crea
 
 It also stores its own name, `mkapfs by eafer ()`, which stays, and random UUIDs. Host name, user name and paths are not in it.
 
-**Pending**: the following tests in `tests/mount_root.rs` need root and have not been run yet. `sudo scripts/root-tests.sh root-tests.log` includes them.
+Run on 2026-12-22 at commit e4d71be with `sudo scripts/root-tests.sh`: all 24 root tests passed, including these three, none skipped, nothing left behind. `apfsck`, also with `-c` and `-w`, found nothing in the new volumes after writing.
 
 | Test | Checks | Result |
 |---|---|---|
-| `a_new_apfs_volume_can_be_used` | `asif create --size 300m --apfs`, mounted writable twice, files compared after each mount, `asif check`, `apfsck`, counts of free blocks, owners with and without `--keep-owner` | pending |
-| `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | pending |
-| `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target; a warning for sectors of 4096 bytes | pending |
+| `a_new_apfs_volume_can_be_used` | `asif create --size 300m --apfs`, mounted writable twice, files compared after each mount, `asif check`, `apfsck`, counts of free blocks, owners with and without `--keep-owner` | OK |
+| `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | OK |
+| `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target; a warning for sectors of 4096 bytes | OK |
 
 **Pending**: no Mac has opened a new image yet. Until then `asif create` and `asif from-raw` say so.
 
