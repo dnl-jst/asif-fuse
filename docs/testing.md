@@ -156,9 +156,36 @@ Run on 2026-12-22 at commit e4d71be with `sudo scripts/root-tests.sh`: all 24 ro
 | `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | OK |
 | `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target; a warning for sectors of 4096 bytes | OK |
 
-**Pending**: no Mac has opened a new image yet. Until then `asif create` and `asif from-raw` say so.
+## On a Mac
 
-The image that Apple's tools create is only known as far as the two samples show it, and both were used after their creation. What cannot be seen in them:
+Run once on 2026-12-22 on macOS 27.3 (arm64), with the bundle that `mac-test/1-linux-paket.sh` (outside this repository) built at commit e4d71be. All images were copies. Five images were checked:
 
-- the first directory copy before its first use. It is version 2 now, and the other one version 1, so version 0 without entries is assumed;
-- the length of a file that was never used. Four complete chunks are assumed.
+| Image | Made |
+|---|---|
+| `klein-linux`, `gross-linux` | Apple's samples, then files changed, renamed, deleted and added through `asif mount --experimental-write` |
+| `neu` (300 MiB), `neu-gross` (200 GiB) | `asif create --apfs`, then files added the same way |
+| `aus-raw` | `asif from-raw` of Apple's RAW conversion of `klein` |
+
+| Check on the Mac | Result |
+|---|---|
+| `diskutil image info` reads all five | OK; its counters match `asif info` |
+| `diskutil image create from --format RAW` of `klein-linux`, `neu`, `aus-raw` | byte-identical to `asif to-raw` |
+| Mounted with `diskutil image attach`, all checksums written on Linux | OK (591, 591, 105, 105, 506) |
+| `diskutil verifyVolume` before and after the Mac wrote to it | OK for all five |
+| The Mac writes 53 files, ejects, mounts again: all checksums | OK |
+| Back on Linux: `asif check` of the images the Mac wrote to | no problems |
+
+With ownership ignored, which is what `diskutil image attach` does by default ("Owners: Disabled"), the user of the Mac could create, change and read everything. With ownership honoured (`diskutil enableOwnership`):
+
+- in the root folder of Apple's samples (owner 0:0, mode 0755) the user of the Mac could not create files; in the root folder of volumes from `asif create` (99:99) it could;
+- files and folders created on Linux carry the Linux user's ids (here 1000) and could be read but not changed, as expected.
+
+That the Mac reads what it wrote back on Linux through APFS is not tested yet (it needs root).
+
+Apple's tools also created three empty images (`--fs none`, 200 MB, 1 TB and a size that is not a multiple of four sectors). They show what the samples could not:
+
+- the first directory copy starts at version 0 **with the entry for table 33288**, like the second copy, and not empty;
+- an unused image is four chunks long;
+- a size that is not a multiple of 512 is rounded down to whole sectors.
+
+Compared byte by byte with an image from `asif create` of the same size, the only differences are the two UUIDs and that entry of the first directory copy, which is fixed in the next commit.
