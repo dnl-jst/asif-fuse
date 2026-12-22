@@ -63,6 +63,19 @@ fn difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
 }
 
+/// The options that Apple's image was created with: its size and both UUIDs.
+fn options_of(apple: &[u8]) -> CreateOptions {
+    let text = std::str::from_utf8(&apple[2 * CS + 0x200..][..351]).unwrap();
+    let text = text.split("<string>").nth(1).unwrap().split('<').next();
+    let digits: String = text.unwrap().split('-').collect();
+    let stable = u128::from_str_radix(&digits, 16).unwrap();
+    CreateOptions {
+        sector_count: u64::from_be_bytes(apple[0x30..0x38].try_into().unwrap()),
+        uuid: apple[0x20..0x30].try_into().unwrap(),
+        stable_uuid: stable.to_be_bytes(),
+    }
+}
+
 /// Everything that the sample image still has from its creation is the same in ours. Only the
 /// older directory copy has been replaced since then.
 fn compare_with_apple(name: &str) {
@@ -70,17 +83,8 @@ fn compare_with_apple(name: &str) {
     let storage = FileStorage::new(std::fs::File::open(path).unwrap());
     let mut apple = vec![0; 4 * CS];
     storage.read_exact_at(&mut apple, 0).unwrap();
-    let text = std::str::from_utf8(&apple[2 * CS + 0x200..][..351]).unwrap();
-    let text = text.split("<string>").nth(1).unwrap().split('<').next();
-    let digits: String = text.unwrap().split('-').collect();
-    let stable = u128::from_str_radix(&digits, 16).unwrap();
-    let options = CreateOptions {
-        sector_count: u64::from_be_bytes(apple[0x30..0x38].try_into().unwrap()),
-        uuid: apple[0x20..0x30].try_into().unwrap(),
-        stable_uuid: stable.to_be_bytes(),
-    };
     let ours = MemStorage::default();
-    create(ours.clone(), &options).unwrap();
+    create(ours.clone(), &options_of(&apple)).unwrap();
     let ours = ours.bytes();
     assert_eq!(difference(&ours[..DIR_A], &apple[..DIR_A]), None);
     let after_a = DIR_A + DIR_LEN;
@@ -97,6 +101,65 @@ fn a_new_image_is_identical_to_gross_before_it_was_used() {
     compare_with_apple("gross.asif");
 }
 
+/// Every file of four chunks that begins like an ASIF image, in the directory with the samples and
+/// up to two levels below it. Apple's tools leave an unused image at exactly this length, while
+/// the samples and images with content are longer.
+fn unused_apple_images() -> Vec<std::path::PathBuf> {
+    let repo = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
+    let mut dirs = vec![(common::test_images_dir(), 0)];
+    let mut found = Vec::new();
+    while let Some((dir, depth)) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let ours = std::fs::canonicalize(&path).is_ok_and(|p| p == repo);
+                if depth < 2 && !ours {
+                    dirs.push((path, depth + 1));
+                }
+            } else if meta.len() == 4 * CS as u64 {
+                let mut magic = [0; 4];
+                let file = std::fs::File::open(&path).unwrap();
+                if std::os::unix::fs::FileExt::read_exact_at(&file, &mut magic, 0).is_ok()
+                    && &magic == b"shdw"
+                {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Images that Apple's tools created without content are identical to ours, once the two UUIDs
+/// are the same. Without such images, for example `diskutil image create blank --fs none`, the
+/// test is skipped.
+#[test]
+fn a_new_image_is_identical_to_an_unused_apple_image() {
+    let found = unused_apple_images();
+    if found.is_empty() {
+        common::skip(&format!(
+            "no unused image of Apple's (four chunks long) in or below {}",
+            common::test_images_dir().display()
+        ));
+        return;
+    }
+    for path in found {
+        let apple = std::fs::read(&path).unwrap();
+        let ours = MemStorage::default();
+        create(ours.clone(), &options_of(&apple)).unwrap();
+        let ours = ours.bytes();
+        assert_eq!(ours.len(), apple.len(), "{}", path.display());
+        assert_eq!(difference(&ours, &apple), None, "{}", path.display());
+    }
+}
+
 #[test]
 fn every_byte_of_a_new_image_is_known() {
     let mut want = vec![0; 4 * CS];
@@ -110,6 +173,8 @@ fn every_byte_of_a_new_image_is_known() {
     put(0x38, &0x800_0000_0000u64.to_be_bytes());
     put(0x40, &[0, 0x10, 0, 0, 2, 0, 0, 0]);
     put(0x48, &METADATA.to_be_bytes());
+    // Both directory copies map the table of the metadata; only the version differs.
+    put(DIR_A + 8 + 8 * 33_288, &1u64.to_be_bytes());
     put(DIR_B, &1u64.to_be_bytes());
     put(DIR_B + 8 + 8 * 33_288, &1u64.to_be_bytes());
     put(CS + 8 * 16_390, &0xC000_0000_0000_0002u64.to_be_bytes());

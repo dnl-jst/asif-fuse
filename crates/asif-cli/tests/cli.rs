@@ -862,6 +862,10 @@ fn create_refuses_impossible_sizes_and_creates_nothing() {
         ("0g", "must not be 0"),
         ("511", "multiple of 512"),
         ("1025", "multiple of 512"),
+        (
+            "100000769",
+            "Apple's tools would round it down to 100000768",
+        ),
         ("4096t", "at most 4503599626321920 bytes"),
         ("4503599626321921", "at most 4503599626321920 bytes"),
         ("4503599626322432", "at most 4503599626321920 bytes"),

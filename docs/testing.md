@@ -188,4 +188,4 @@ Apple's tools also created three empty images (`--fs none`, 200 MB, 1 TB and a s
 - an unused image is four chunks long;
 - a size that is not a multiple of 512 is rounded down to whole sectors.
 
-Compared byte by byte with an image from `asif create` of the same size, the only differences are the two UUIDs and that entry of the first directory copy, which is fixed in the next commit.
+Compared byte by byte with an image from `asif create` of the same size, the only differences were the two UUIDs and that entry of the first directory copy. `asif create` now writes the entry too, and `cargo test` compares every unused Apple image that it finds next to the repository (any ASIF file of four chunks, up to two directory levels down) with a new image that has the same size and UUIDs: they are identical. `asif create` still refuses sizes that are not a multiple of 512, and its message names the size Apple's tools would use instead.

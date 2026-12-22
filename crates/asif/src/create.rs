@@ -75,10 +75,12 @@ pub fn create<S: Storage>(storage: S, options: &CreateOptions) -> Result<Image<S
 
     // Everything that is not written below is zero.
     storage.set_len(start(CHUNKS))?;
-    // The first directory copy keeps version 0 and no entries.
-    let directory = DIRECTORY_OFFSETS[1];
-    put_word(directory, 1)?;
-    put_word(directory + 8 + 8 * slot.table as u64, TABLE)?;
+    // As in Apple's images, both directory copies map the table of the metadata, and the second
+    // one is active with version 1. The first keeps version 0.
+    for (directory, version) in DIRECTORY_OFFSETS.into_iter().zip([0, 1]) {
+        put_word(directory, version)?;
+        put_word(directory + 8 + 8 * slot.table as u64, TABLE)?;
+    }
 
     let entry = |index: usize| start(TABLE) + 8 * index as u64;
     let data = ChunkState::Partial(METADATA).encode();

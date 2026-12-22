@@ -49,7 +49,11 @@ pub fn sector_count(bytes: u64) -> std::result::Result<u64, String> {
         return Err(too_large());
     }
     if !bytes.is_multiple_of(SECTOR) {
-        return Err(format!("the size {bytes} is not a multiple of {SECTOR}"));
+        return Err(format!(
+            "the size {bytes} is not a multiple of {SECTOR} (Apple's tools would round it down \
+             to {})",
+            bytes / SECTOR * SECTOR
+        ));
     }
     Ok(bytes / SECTOR)
 }
