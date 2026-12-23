@@ -598,7 +598,7 @@ mod tests {
 
         let target = d.path().join("u");
         fs::write(&target, b"old").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(&target).is_ok() {
             return crate::common::skip("files without permissions can be opened (root?)");
         }
