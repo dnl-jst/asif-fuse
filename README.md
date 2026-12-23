@@ -77,12 +77,79 @@ Everything is read-only unless you pass `--experimental-write` to `attach` or `m
   [apfsprogs](https://github.com/linux-apfs/apfsprogs). No root needed.
 
 Tested with: kernel 7.3.9, linux-apfs-rw 0.3.22, apfsprogs 0.2.1, util-linux 2.42.4 on x86_64
-(the root tests). CI runs the tests without root on Ubuntu 24.04. apfs-fuse, older
-util-linux versions and other kernels have not been tested with the real driver.
+(the root tests). CI runs the tests without root on Ubuntu 24.04, and in containers on Debian
+stable and oldstable, Ubuntu LTS, Fedora, Alpine and with Rust 1.89, where FUSE and user
+namespaces are not available. apfs-fuse, older util-linux versions and other kernels have not been
+tested with the real driver.
 
 ## Installation
 
-There are no packages yet. Build from source:
+From the first [release](https://github.com/dnl-jst/asif-fuse/releases) on, each release has
+static binaries for x86_64 and aarch64 (they run on any Linux distribution) and packages built
+from them. The packages contain the program, man pages (`man asif`), completions for bash, zsh
+and fish, the license and this README. They depend on `fuse3`, util-linux (on Debian and Ubuntu
+also `mount`) and `kmod`; the APFS driver and apfsprogs are only recommended or suggested, under
+the names each distribution uses, as far as it has them.
+
+To check a download: `sha256sum -c SHA256SUMS --ignore-missing`, and for the build provenance
+`gh attestation verify FILE --repo dnl-jst/asif-fuse`. Use the file names of the release in the
+commands below (they are for version 0.1.0 on x86_64).
+
+### Debian and Ubuntu
+
+```sh
+sudo apt install ./asif-fuse_0.1.0_amd64.deb
+```
+
+apt also installs the recommended `apfs-dkms` (the kernel module linux-apfs-rw, for
+`asif mount`) unless told not to. For `asif create --apfs`: `sudo apt install apfsprogs`.
+
+### Fedora
+
+```sh
+sudo dnf install ./asif-fuse-0.1.0-1.x86_64.rpm
+```
+
+dnf also installs the recommended `apfs-fuse`, which lets `asif mount` mount read-only. Fedora has
+no package of linux-apfs-rw or apfsprogs (checked for Fedora 45); build them from source for
+writing and for `asif create --apfs`.
+
+### openSUSE
+
+```sh
+sudo zypper install --allow-unsigned-rpm ./asif-fuse-0.1.0-1.x86_64.rpm
+```
+
+For `asif create --apfs`: `sudo zypper install apfsprogs`. openSUSE's main repositories have no
+package of linux-apfs-rw or apfs-fuse (checked for Leap 16.0 and Tumbleweed); build one of them
+from source for `asif mount`.
+
+### Arch Linux
+
+The package `asif-fuse` in the AUR builds the release from source, for example:
+
+```sh
+git clone https://aur.archlinux.org/asif-fuse.git
+cd asif-fuse
+makepkg -si
+```
+
+The optional dependencies are `linux-apfs-rw-dkms` and `apfsprogs` from `extra` and
+`apfs-fuse-git` from the AUR. The PKGBUILD is also in this repository:
+[packaging/aur/PKGBUILD](packaging/aur/PKGBUILD).
+
+### Other distributions
+
+```sh
+tar -xzf asif-fuse-0.1.0-x86_64-linux-musl.tar.gz
+cd asif-fuse-0.1.0-x86_64-linux-musl
+sudo install -m 0755 asif /usr/local/bin/asif
+sudo install -m 0644 man/*.1 /usr/local/share/man/man1/
+```
+
+Install `fusermount3` (often in a package `fuse3`), util-linux and kmod as well.
+
+### From source
 
 ```sh
 git clone https://github.com/dnl-jst/asif-fuse.git
@@ -94,7 +161,24 @@ sudo install -m 0755 target/release/asif /usr/local/bin/asif
 
 `cargo install --path crates/asif-cli --locked` works too, but puts `asif` into
 `~/.cargo/bin`, which `sudo` usually does not search. For `asif mount`, call it by its full
-path then: `sudo ~/.cargo/bin/asif mount ...`.
+path then: `sudo ~/.cargo/bin/asif mount ...`. `asif __generate-docs DIR` writes the man pages
+and completions into `DIR`.
+
+### Secure Boot and module signing
+
+linux-apfs-rw is a kernel module from outside the kernel. With Secure Boot, the kernel only loads
+modules signed with a key it trusts, so an unsigned module fails to load (`modprobe apfs` reports
+"Key was rejected by service") and `asif mount` says that the kernel does not know APFS. DKMS
+packages can sign the module with a Machine Owner Key (MOK), which you enroll once with
+`mokutil --import` and confirm at the next boot; see your distribution's documentation on DKMS and
+Secure Boot. `asif attach` and apfs-fuse need no kernel module.
+
+### Why there is no Flatpak
+
+Flatpak runs programs in a sandbox, and asif-fuse needs exactly what the sandbox withholds: a FUSE
+mount visible outside it for `asif attach`, and root, loop devices and kernel mounts for
+`asif mount`. A Flatpak would either not work or need so many exceptions that the sandbox would
+mean nothing.
 
 ## Usage
 
@@ -240,11 +324,22 @@ in user namespaces. Without FUSE or user namespaces those tests report themselve
 `ASIF_REQUIRE_FUSE=1` and `ASIF_REQUIRE_USERNS=1` make that a failure, as in CI. Some tests use Apple's
 sample images, which are not in this repository; they report themselves as skipped without
 them. The tests that need root are run with `sudo scripts/root-tests.sh LOG`; read the script
-before you run it. [docs/testing.md](docs/testing.md) records what was run, when, on which
-system, and with which result, including fuzzing, mutation testing and coverage.
+before you run it. `scripts/container-tests.sh` runs the tests on other distributions and builds
+and installs the packages, with plain docker and without privileges. [docs/testing.md](docs/testing.md) records what was run, when, on which
+system, and with which result, including fuzzing, mutation testing and coverage, and
+[how to run each of them](docs/testing.md#how-to-run-the-tests).
+
+## Support
+
+There is **no guaranteed support**. Issues are read as time allows, without promised response
+times; please use the issue templates, and never attach images with private data. Security
+problems go through private reporting, see [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
+- [CHANGELOG.md](CHANGELOG.md): the changes of each release
+- [SECURITY.md](SECURITY.md): reporting security problems
+- [MAINTAINING.md](MAINTAINING.md): maintenance, releases and packages
 - [docs/testing.md](docs/testing.md): what was tested, how, and the results
 - [docs/macos-verification.md](docs/macos-verification.md): checking an image on a Mac
 - [docs/format-sources.md](docs/format-sources.md): where the knowledge of the format comes from

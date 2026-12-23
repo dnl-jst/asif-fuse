@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/dnl-jst/asif-fuse/security/advisories/new
+    about: Report vulnerabilities privately, never in a public issue. See SECURITY.md.
+  - name: Questions and ideas
+    url: https://github.com/dnl-jst/asif-fuse/blob/main/CONTRIBUTING.md
+    about: How to report results, review code or contribute. There is no guaranteed support.

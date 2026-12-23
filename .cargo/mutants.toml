@@ -1,0 +1,47 @@
+# Configuration of cargo-mutants (https://mutants.rs).
+#
+# Only mutants that were judged equivalent are excluded: no test can tell them apart from the
+# original. Each was found by a full run and examined; see "Mutation testing" in docs/testing.md.
+# The names include line and column, so an exclusion stops working when the code above it moves.
+# The mutant then shows up as missed again: check whether it is still equivalent and update its
+# line here.
+
+exclude_re = [
+    # --- Library (crates/asif) ---
+
+    # `|` and `^` agree where the two sides have no bit in common: the status and the chunk number.
+    '^crates/asif/src/entry\.rs:54:46: replace \| with \^ in ChunkState::encode$',
+    '^crates/asif/src/entry\.rs:56:49: replace \| with \^ in ChunkState::encode$',
+    # The cleared and the set state bits have no bit in common.
+    '^crates/asif/src/write\.rs:130:51: replace \| with \^ in mark_allocated$',
+    # Two separate flags of fallocate.
+    '^crates/asif/src/storage\.rs:65:40: replace \| with \^ in <impl Storage for FileStorage>::punch_hole$',
+    # `<=` only adds a count of 0 in the equal case.
+    "^crates/asif/src/check\\.rs:163:18: replace < with <= in Checker<'a, S>::count_absent$",
+    # `<=` sets the file length to the length it already has.
+    '^crates/asif/src/write\.rs:437:21: replace < with <= in Image<S>::fill_up$',
+    # Only a power failure shows a missing sync. The order of writes and syncs is tested with the
+    # simulated disk (crates/asif/tests/crash.rs), which records every sync.
+    '^crates/asif/src/storage\.rs:56:9: replace <impl Storage for FileStorage>::sync_data -> io::Result<\(\)> with Ok\(\(\)\)$',
+
+    # --- Command line (crates/asif-cli) ---
+
+    # Open flags and modes have no bit in common, and `^` binds more tightly than `|`, so the
+    # value stays the same.
+    '^crates/asif-cli/src/state\.rs:327:56: replace \| with \^ in StateDir::open$',
+    '^crates/asif-cli/src/state\.rs:327:75: replace \| with \^ in StateDir::open$',
+    '^crates/asif-cli/src/state\.rs:508:78: replace \| with \^ in StateDir::claim$',
+    '^crates/asif-cli/src/state\.rs:547:56: replace \| with \^ in StateDir::lock$',
+    '^crates/asif-cli/src/state\.rs:556:55: replace \| with \^ in StateDir::read$',
+    '^crates/asif-cli/src/state\.rs:577:17: replace \| with \^ in StateDir::write$',
+    '^crates/asif-cli/src/state\.rs:580:35: replace \| with \^ in StateDir::write$',
+    # The two halves of a 64-bit value have no bit in common.
+    '^crates/asif-cli/src/gpt\.rs:361:28: replace \| with \^ in le64$',
+    # The variant bits were cleared just before they are set.
+    '^crates/asif-cli/src/util\.rs:77:26: replace \| with \^ in random_uuid$',
+    # The limit of the unit loop is never reached: no u64 reaches 1024 EiB.
+    '^crates/asif-cli/src/util\.rs:111:49: replace - with \+ in human_size$',
+    # Where a write is cut at the end of an image chunk: a different cut writes the same bytes in
+    # other pieces.
+    '^crates/asif-cli/src/from_raw\.rs:134:40: replace \+ with \* in copy_raw$',
+]

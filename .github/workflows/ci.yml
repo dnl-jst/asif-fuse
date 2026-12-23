@@ -1,12 +1,16 @@
 name: CI
 
 on:
+  # Branches only: for a tag, the release workflow runs this workflow itself.
   push:
+    branches: ["**"]
   pull_request:
   # Weekly: the audit against the latest advisories, and the long fuzzing runs.
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
+  # The release workflow requires all of these tests to pass.
+  workflow_call:
 
 permissions:
   contents: read
@@ -107,8 +111,11 @@ jobs:
 
   fuzz:
     name: fuzz (${{ matrix.target }})
-    # Weekly, on its own schedule, or by hand; fuzzing needs a nightly compiler.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Ten minutes per target weekly and by hand, a short run on pull requests. Fuzzing needs a
+    # nightly compiler.
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -125,8 +132,10 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-fuzz
-      - name: Fuzz for 10 minutes
-        run: cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time=600
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && 90 || 600 }}
+        run: cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="$SECONDS_PER_TARGET"
       - name: Keep what was found
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -135,3 +144,81 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 30
+
+  lint:
+    name: lint workflows and scripts
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ACTIONLINT: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: docker run --rm --volume "$PWD:/repo:ro" --workdir /repo "$ACTIONLINT" -color
+      # scripts/root-tests.sh is not checked yet: shellcheck reports style findings there.
+      - name: shellcheck
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" --workdir /repo --entrypoint shellcheck
+          "$ACTIONLINT" scripts/container-tests.sh scripts/release-check.sh
+          packaging/containers/install-rust.sh
+
+  containers:
+    name: containers (${{ matrix.name }})
+    # cargo test on other distributions, musl and the minimum Rust version; without FUSE and user
+    # namespaces, so those tests report themselves as skipped there (they run in "test" above).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [debian-stable, debian-oldstable, ubuntu-lts, fedora, alpine, msrv]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test in the container
+        run: scripts/container-tests.sh test "${{ matrix.name }}"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## ${{ matrix.name }}'
+            echo
+            echo '```'
+            cat "target/containers/${{ matrix.name }}-test/summary.txt" 2>/dev/null || echo "no summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: containers-${{ matrix.name }}
+          path: target/containers/
+          retention-days: 14
+
+  packages:
+    name: packages
+    # The packages of a release, built and installed the same way, for x86_64; release.yml also
+    # does this for aarch64.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static binary and the packages
+        run: scripts/container-tests.sh package
+      - name: Install them on Debian, Ubuntu, Fedora and openSUSE
+        run: scripts/container-tests.sh install
+      - name: Check and build the PKGBUILD on Arch Linux
+        run: scripts/container-tests.sh aur
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: packages
+          path: target/containers/
+          retention-days: 14

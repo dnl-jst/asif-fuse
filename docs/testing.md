@@ -1,6 +1,75 @@
 # Testing log
 
-Results of tests that need root and therefore do not run as part of `cargo test`.
+How to run each kind of test, followed by the results of tests that do not run as part of
+`cargo test`: those that need root, the runs on a Mac, fuzzing, mutation testing, coverage and the
+container tests.
+
+## How to run the tests
+
+All commands run from the root of the repository.
+
+**Without root**, everything that `cargo test` can do on this computer. Tests that need FUSE, user
+namespaces, `mkfs.apfs`, e2fsprogs or Apple's sample images report `skipped: <reason>` without
+them; the two variables turn missing FUSE or user namespaces into failures, as in CI:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+ASIF_REQUIRE_FUSE=1 ASIF_REQUIRE_USERNS=1 cargo test --workspace --locked
+# Apple's sample images somewhere else than next to the repository:
+ASIF_TEST_IMAGES=/some/dir cargo test --workspace --locked
+```
+
+**In containers** (`scripts/container-tests.sh --help` explains everything): the tests on Debian
+stable and oldstable, Ubuntu LTS, Fedora, Alpine and with the minimum Rust version; the static
+binary and the packages; installing them on Debian, Ubuntu, Fedora and openSUSE; the PKGBUILD on
+Arch Linux. Needs only `docker` (rootful or rootless), never `--privileged`; results go to
+`target/containers/`. CI runs the same commands.
+
+```sh
+scripts/container-tests.sh                        # everything
+scripts/container-tests.sh test                   # all test containers
+scripts/container-tests.sh test alpine msrv       # some of them
+scripts/container-tests.sh package                # static binary, tarball, .deb, .rpm
+scripts/container-tests.sh install                # needs "package" first
+scripts/container-tests.sh aur                    # namcap and makepkg on Arch Linux
+```
+
+**With root** (loop devices and the real APFS driver; read the script before you run it):
+
+```sh
+sudo scripts/root-tests.sh root-tests.log
+sudo ASIF_TEST_IMAGES=/some/dir scripts/root-tests.sh root-tests.log
+```
+
+**Fuzzing** (nightly compiler and `cargo install cargo-fuzz`; findings go to `fuzz/artifacts/`):
+
+```sh
+cargo +nightly fuzz run open_read -- -max_total_time=600
+cargo +nightly fuzz run write_ops -- -max_total_time=600
+cargo +nightly fuzz run open_read fuzz/artifacts/open_read/crash-...   # reproduce a finding
+```
+
+**Mutation testing** (`cargo install cargo-mutants`; the mutants judged equivalent are excluded
+in `.cargo/mutants.toml`; results in `mutants.out/`):
+
+```sh
+cargo mutants --workspace --list                  # what would be mutated
+cargo mutants --workspace                         # all; many hours
+cargo mutants --package asif                      # the library only
+cargo mutants --workspace --file crates/asif-cli/src/gpt.rs
+git diff main... > changes.diff && cargo mutants --workspace --in-diff changes.diff
+```
+
+**Coverage** (`cargo install cargo-llvm-cov`, and `rustup component add llvm-tools-preview`):
+
+```sh
+cargo llvm-cov clean --workspace
+cargo llvm-cov --workspace --locked --summary-only
+cargo llvm-cov --workspace --locked --show-missing-lines
+cargo llvm-cov --workspace --locked --html           # target/llvm-cov/html/index.html
+```
 
 ## APFS baseline (2026-12-21)
 
@@ -299,3 +368,45 @@ The summary above counts 51 lines of the library as not run, but `cargo llvm-cov
 | `write.rs:575`, `write.rs:577` | Bitmap of the short last chunk without table or bitmap chunk: only loaded when its validated table says that it is partial, which requires a bitmap chunk. |
 
 `flush.rs` is now completely run. Its one line that was not run belonged to a case that cannot happen: a new bitmap chunk for the short last chunk whose table had no pending change. `publish` records the new bitmap entry as a change of that table, and only a successful save clears both. The branch became an `expect` that names this rule. Removing the de-duplication there makes `a_new_bitmap_chunk_of_the_short_chunk_and_other_table_changes` fail (the bitmap sector is then written twice).
+
+## Container tests (2026-12-23)
+
+`scripts/container-tests.sh all` on the system above (rootful docker 29.10.2, x86_64), from
+commit `7c9bc8b`: every step passed. No container had FUSE or user namespaces, and none had
+`mkfs.apfs` or Apple's sample images, so in each of the six test containers 158 of the 620
+tests that passed reported themselves as skipped. They are not counted as run; the tests behind
+them run in CI on Ubuntu 24.04 (FUSE, user namespaces) and with root (`scripts/root-tests.sh`).
+
+| Container | System | Rust | util-linux | cargo test |
+|---|---|---|---|---|
+| `debian-stable` | Debian 13 (trixie) | 1.100.1 | 2.41.5 | 620 passed, 158 of them skipped |
+| `debian-oldstable` | Debian 12 (bookworm) | 1.100.1 | 2.38.1 | 620 passed, 158 of them skipped |
+| `ubuntu-lts` | Ubuntu 26.04.1 LTS | 1.100.1 | 2.41.3 | 620 passed, 158 of them skipped |
+| `fedora` | Fedora 45 | 1.100.1 | 2.42.4 | 620 passed, 158 of them skipped |
+| `alpine` | Alpine 3.25 (musl) | 1.100.1 | 2.42.4 | 620 passed, 158 of them skipped |
+| `msrv` | Debian 13 (trixie) | 1.89.0 | 2.41.5 | 620 passed, 158 of them skipped |
+
+The skip reports in `debian-stable`: 106 times no `/dev/fuse`, 13 times no `mkfs.apfs`, 14 times
+no user namespace, 25 times a missing sample image or reference reader. The other containers
+have the same, except that in two of them the parallel test output cut the text of one report.
+
+The first run on Alpine found four tests that expected glibc's wording of `EIO` and `ELOOP`
+("Input/output error", "Too many levels of symbolic links"); musl says "I/O error" and "Symbolic
+link loop". The tests now compare the error numbers. The first runs on Debian and Fedora failed
+because the base images lack `kill`, `pkill`, `script`, `setpriv` and `fallocate`, which the tests
+call; the Dockerfiles install them.
+
+Packages, built from the static x86_64 binary (`static-pie linked`, no program interpreter, no
+shared libraries):
+
+| Step | Result |
+|---|---|
+| `package` | `asif-fuse-0.1.0-x86_64-linux-musl.tar.gz`, `asif-fuse_0.1.0_amd64.deb`, `asif-fuse-0.1.0-1.x86_64.rpm` |
+| `install` on Debian 13, Debian 12, Ubuntu 26.04 | `.deb` installed with its dependencies, `asif --version`, `asif create --size 16m`, `asif check` and `asif info` work, all files present, removed again; `apfs-dkms` and `apfsprogs` are offered by all three |
+| `install` on Fedora 45 | the same with the `.rpm`; `apfs-fuse` is offered |
+| `install` on openSUSE Leap 16.0 | the same with the `.rpm`; `apfsprogs` is offered |
+| `aur` on Arch Linux | `namcap PKGBUILD`: nothing. `makepkg` with `check()` from a `git archive` of HEAD: built and tested. `namcap` on the package: four warnings and no error (the static binary "uses" no `ld-linux`, and `fuse3`, `util-linux` and `kmod` are programs it calls, not libraries it links). Installed, used and removed with pacman. |
+
+Not run here: the aarch64 packages (the release workflow builds and installs them on an aarch64
+runner). A cross build of the binary for `aarch64-unknown-linux-musl` with `rust-lld` in the
+package container was statically linked.
