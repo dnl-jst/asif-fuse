@@ -164,9 +164,12 @@ impl<S: Storage> Image<S> {
                     // or zeros.
                     let sector = short.bitmap_index / WORDS;
                     self.put_table_sector(state, short.table, sector)?;
-                    if let Some(changed) = tables.get_mut(&short.table) {
-                        changed.remove(&sector);
-                    }
+                    // Written now, so not again below. `publish` recorded the new bitmap entry
+                    // as a change of this table, and a successful flush clears both together.
+                    let changed = tables.get_mut(&short.table);
+                    changed
+                        .expect("the new bitmap entry is a pending change")
+                        .remove(&sector);
                 }
                 self.sync(&mut state.pending)?;
             }
