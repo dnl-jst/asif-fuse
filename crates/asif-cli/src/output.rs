@@ -594,7 +594,7 @@ mod tests {
         let target = d.path().join("t");
         std::os::unix::fs::symlink(&target, &target).unwrap();
         let e = check_target(&target, &target, None, true).unwrap_err();
-        assert!(e.to_string().contains("symbolic links"), "{e}");
+        assert!(e.to_string().contains("(os error 40)"), "{e}");
 
         let target = d.path().join("u");
         fs::write(&target, b"old").unwrap();

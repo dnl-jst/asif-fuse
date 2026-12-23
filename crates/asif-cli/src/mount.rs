@@ -1670,7 +1670,7 @@ mod tests {
             let what = if what == "sync" { "/mnt/a:" } else { what };
             assert!(e.contains(what), "{what}: {e}");
             assert!(
-                e.contains("/images/a.asif may be lost: Input/output error"),
+                e.contains("/images/a.asif may be lost: ") && e.contains("(os error 5)"),
                 "{e}"
             );
             assert!(e.ends_with("\nfinal words"), "{e}");

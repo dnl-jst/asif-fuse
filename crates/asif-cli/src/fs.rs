@@ -873,8 +873,13 @@ mod tests {
         assert_eq!(code(fs.write_disk(0, &[1], OpenFlags(1), false)), 5);
         let unsaved = fs.disk.save().unwrap_err();
         assert!(!unsaved.can_retry);
-        let text = "the last changes to /a.asif could not be saved: I/O error: Input/output";
+        let text = "the last changes to /a.asif could not be saved: I/O error: ";
         assert!(unsaved.reason.starts_with(text), "{}", unsaved.reason);
+        assert!(
+            unsaved.reason.ends_with("(os error 5)"),
+            "{}",
+            unsaved.reason
+        );
     }
 
     #[test]

@@ -2566,7 +2566,7 @@ fn a_failed_final_save_is_reported_by_unmount() {
     drop(disk);
     let r = f.unmount();
     assert_eq!(r.code, 1);
-    for part in ["mnt: ", "a.asif could not be saved", "Input/output error"] {
+    for part in ["mnt: ", "a.asif could not be saved", "(os error 5)"] {
         assert!(r.err.contains(part), "{part}: {}", r.err);
     }
     f.assert_nothing_left();
@@ -2592,12 +2592,12 @@ fn a_failed_periodic_save_is_kept_and_reported() {
     wait_until("the timer has noted the failure", || recorded().is_some());
     faulty.storage.heal();
     let status = recorded().unwrap();
-    assert!(status.contains("Input/output error"), "{status}");
+    assert!(status.contains("(os error 5)"), "{status}");
     assert_eq!(errno_of(disk.sync_all()), Some(EIO));
     drop(disk);
     let r = f.unmount();
     assert_eq!(r.code, 1);
-    assert!(r.err.contains("Input/output error"), "{}", r.err);
+    assert!(r.err.contains("(os error 5)"), "{}", r.err);
     f.assert_nothing_left();
 }
 
@@ -2898,7 +2898,7 @@ impl fuser::Filesystem for Closed {
 fn unmount_without_record_keeps_a_mount_that_it_cannot_ask() {
     let f = fixture!();
     f.image("bait", b"");
-    for (link, reason) in [(false, "Permission denied"), (true, "symbolic links")] {
+    for (link, reason) in [(false, "Permission denied"), (true, "(os error 40)")] {
         let mut config = fuser::Config::default();
         config.mount_options = vec![fuser::MountOption::Subtype("asif".into())];
         let guard = starting();

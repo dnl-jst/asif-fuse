@@ -603,7 +603,7 @@ broken line
         refused(&d.path().join("missing"), &device, "No such file");
         let link = d.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        refused(&link, &device, "symbolic links");
+        refused(&link, &device, "(os error 40)");
         // Opening it would wait for a reader.
         let pipe = d.path().join("pipe");
         let mode = rustix::fs::Mode::RWXU;
