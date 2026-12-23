@@ -255,18 +255,47 @@ Not run: `attach.rs`, `serve.rs`, `fs.rs`, `mount.rs`, `mounts.rs`, `volume.rs` 
 
 ### Coverage
 
-`cargo llvm-cov --workspace` without root, on the tree of commit 17aa20c (the counts include the unit tests inside the source files):
+`cargo llvm-cov --workspace` without root, after `cargo llvm-cov clean --workspace` (the counts include the unit tests inside the source files):
 
 | Crate | Lines | Not run | Covered |
 |---|---|---|---|
-| `asif` | 1945 | 52 | 97.3% |
-| `asif-cli` | 7969 | 318 | 96.0% |
-| Together | 9914 | 370 | 96.3% |
+| `asif` | 1946 | 51 | 97.4% |
+| `asif-cli` | 7973 | 317 | 96.0% |
+| Together | 9919 | 368 | 96.3% |
 
 What is not run, grouped:
 
-- **Checks that cannot fail after earlier checks** (most of the library's 52 lines): overflow checks behind values that the header and the geometry have already limited (chunks of at most 64 MiB, a bounded number of sectors), "partial chunk without bitmap chunk" and "without table" where the table was already validated, a poisoned lock, which needs a panic while it is held.
+- **Checks that cannot fail after earlier checks** (most of the library's 51 lines, listed one by one below): overflow checks behind values that the header and the geometry have already limited (chunks of at most 64 MiB, a bounded number of sectors), "partial chunk without bitmap chunk" and "without table" where the table was already validated, a poisoned lock, which needs a panic while it is held.
 - **Paths that need root**: block devices as source (`from_raw.rs`), real loop devices and kernel mounts (`mount.rs`, `mounts.rs`, `system.rs`), the APFS driver. These are run by `scripts/root-tests.sh`, see above.
 - **Failures of the system that tests do not provoke**: a failed write, sync or rename of the output, `getrandom`, installing a signal handler, reading the mount table or `/proc`, a closed standard output in some places.
 - **Races**: a source that changes its size between two checks, a file that appears between the last check and the rename, a server that ends while it is asked.
 - **Test code**: messages of assertions that hold, and branches that report a skipped test (no holes in the temporary directory, `mkfs.apfs` missing, permissions that root ignores).
+
+Every line of the library that is not run, from `cargo llvm-cov --show-missing-lines`:
+
+| Line | Why it is not run |
+|---|---|
+| `check.rs:57` | `Bits::insert` of a chunk number beyond the file: every number is checked against the length of the file first (`check_chunk_start`). |
+| `check.rs:69` | `message` of an error that is not `Corrupt`: it only receives errors of `decode_ref`, which are always `Corrupt`. |
+| `check.rs:178` | The chunks of a group, four times the block size, always fit in `usize`. |
+| `check.rs:360` | The number of chunks of the file always fits in a 64-bit `usize`. |
+| `check.rs:379` | A directory entry with high bits set: opening refuses such a directory (`validate_directory`), and writing never stores one. |
+| `entry.rs:97` | A table fills at most one chunk of at most 64 MiB, so its entries always fit. |
+| `entry.rs:110`, `entry.rs:113` | Size and end of a range of entries: the count is bounded as above, and the offset is that of a chunk inside the file. |
+| `entry.rs:132` | Offset of a table: its chunk number was checked to lie inside the file. |
+| `entry.rs:145` | Like `check.rs:178`. |
+| `geometry.rs:62`, `geometry.rs:65` | Chunks per table and their bytes: bounded by the 64 MiB chunk limit of `Header::parse`, as the comment there says. |
+| `geometry.rs:81` | Length of the directory: the number of tables follows from a maximum size that `Header::parse` limits. |
+| `header.rs:209` | Message of a test assertion that holds. |
+| `image.rs:96-98` | `poisoned`: a lock is only poisoned by a panic while it is held. |
+| `image.rs:116` | The number of tables always fits in a 64-bit `usize`. |
+| `image.rs:288`, `image.rs:295` | Physical offset of a read: the chunk number was checked to lie inside the file, so the offset cannot overflow. |
+| `image.rs:323` | Partial chunk without bitmap chunk: `validate_table` refuses such a table when it is loaded. |
+| `image.rs:380` | Message of a test assertion that holds. |
+| `storage.rs:145-151` | A test that reports itself as skipped where the file system cannot punch holes; the one used can. |
+| `write.rs:326` | Position in a chunk: chunk numbers lie inside the file or just behind its end. |
+| `write.rs:522` | `unreachable!`: a missing bitmap chunk was appended just before. |
+| `write.rs:542` | Sector states of a partial chunk without a table: only asked for chunks whose entry, in a loaded table, says partial. |
+| `write.rs:575`, `write.rs:577` | Bitmap of the short last chunk without table or bitmap chunk: only loaded when its validated table says that it is partial, which requires a bitmap chunk. |
+
+`flush.rs` is now completely run. Its one line that was not run belonged to a case that cannot happen: a new bitmap chunk for the short last chunk whose table had no pending change. `publish` records the new bitmap entry as a change of that table, and only a successful save clears both. The branch became an `expect` that names this rule. Removing the de-duplication there makes `a_new_bitmap_chunk_of_the_short_chunk_and_other_table_changes` fail (the bitmap sector is then written twice).
