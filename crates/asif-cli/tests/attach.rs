@@ -880,8 +880,9 @@ fn server_is_fully_detached() {
     let f = fixture!();
     let img = f.image("a.asif", &small_image());
     let secret = f.image("inherited", b"x");
-    // `finish` captures stdout and stderr like `$(...)` and would report a hang.
-    let mut c = Command::new("sh");
+    // `finish` captures stdout and stderr like `$(...)` and would report a hang. bash, because
+    // dash (`sh` on Debian and Ubuntu) only redirects descriptors 0 to 9, and 23 is above them.
+    let mut c = Command::new("bash");
     c.arg("-c")
         .arg("exec 7<\"$1\" 23<\"$1\"; exec \"$0\" attach \"$2\" \"$3\"")
         .arg(env!("CARGO_BIN_EXE_asif"))
@@ -1082,14 +1083,14 @@ fn use_in_another_mount_namespace_is_reported() {
     holder.args(["--user", "--mount", "sh", "-c", "echo; exec sleep 600"]);
     let holder = holder.stdout(Stdio::piped()).stderr(Stdio::null()).start();
     let Ok(holder) = holder else {
-        common::skip("unshare is not installed");
+        common::skip_without_namespaces("unshare is not installed");
         return;
     };
     let mut holder = KillOnDrop(holder);
     let mut line = [0u8; 1];
     let stdout = holder.0.stdout.as_mut().unwrap();
     if stdout.read(&mut line).unwrap() == 0 {
-        common::skip("user namespaces are not available");
+        common::skip_without_namespaces("user namespaces are not available");
         return;
     }
     let r = f.unmount();
@@ -2444,21 +2445,19 @@ fn a_full_disk_is_reported_and_nothing_is_lost() {
         echo "unmount: $?"
         cat small/a.asif > after.asif
     "#;
+    let options = ["--user", "--map-root-user", "--mount"];
+    if !common::namespaces_usable(&options) {
+        return;
+    }
     let mut c = Command::new("unshare");
-    c.args(["--user", "--map-root-user", "--mount", "sh", "-c", script])
+    c.args(options)
+        .args(["sh", "-c", script])
         .current_dir(&f.root)
         .env("ASIF", env!("CARGO_BIN_EXE_asif"));
     f.isolate(&mut c);
-    if Command::new("unshare")
-        .arg("--version")
-        .run_output()
-        .is_err()
-    {
-        return common::skip("unshare is not installed");
-    }
     let r = finish(&mut c);
-    if r.code == 77 || r.err.contains("unshare failed") {
-        return common::skip(&format!("no private tmpfs: {}", r.err.trim()));
+    if r.code == 77 {
+        return common::skip_without_namespaces(&format!("no private tmpfs: {}", r.err.trim()));
     }
     let results: Vec<&str> = r.out.lines().collect();
     let want = ["write: 1", "sync: 1", "unmount: 1", "sync: 0", "unmount: 0"];
@@ -2919,6 +2918,10 @@ fn unmount_without_record_keeps_a_mount_that_it_cannot_ask() {
 
 #[test]
 fn unmount_without_record_refuses_the_mount_of_another_user() {
+    let options = ["--user", "--map-root-user"];
+    if !common::namespaces_usable(&options) {
+        return;
+    }
     let f = fixture!();
     let img = f.image("a.asif", &writable_image());
     for writable in [false, true] {
@@ -2930,20 +2933,10 @@ fn unmount_without_record_refuses_the_mount_of_another_user() {
         fs::remove_file(f.state_files().remove(0)).unwrap();
         // Root of a user namespace is somebody else than the user who has mounted.
         let mut c = Command::new("unshare");
-        c.args(["--user", "--map-root-user", env!("CARGO_BIN_EXE_asif")]);
+        c.args(options).arg(env!("CARGO_BIN_EXE_asif"));
         c.arg("unmount").arg(&f.mnt);
         f.isolate(&mut c);
-        if Command::new("unshare")
-            .arg("--version")
-            .run_output()
-            .is_err()
-        {
-            return common::skip("unshare is not installed");
-        }
         let r = finish(&mut c);
-        if r.err.contains("unshare failed") {
-            return common::skip(&format!("no user namespaces: {}", r.err.trim()));
-        }
         assert_eq!(r.code, 1);
         let user = rustix::process::getuid().as_raw();
         let hint = format!("attached by the user with ID {user}; run `asif unmount` as that user");

@@ -69,7 +69,7 @@ impl Fixture {
         let wrapper = ["unshare", "--user", "--map-root-user", "--mount"];
         let probe = self.sh(&wrapper, "mount -t tmpfs none mnt && [ -w /dev/fuse ]");
         if !probe.status.success() {
-            common::skip(&format!(
+            common::skip_without_namespaces(&format!(
                 "no user namespace with mounts: {}",
                 String::from_utf8_lossy(&probe.stderr).trim()
             ));

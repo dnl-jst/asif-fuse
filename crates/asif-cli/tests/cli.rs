@@ -1332,7 +1332,7 @@ fn in_namespace(dir: &Path, script: &str) -> Option<(String, String)> {
     let probe =
         run("mkdir probe && mount -t tmpfs none probe; r=$?; umount probe; rmdir probe; exit $r");
     if probe.code != 0 {
-        common::skip(&format!(
+        common::skip_without_namespaces(&format!(
             "no user namespace with mounts: {}",
             probe.err.trim()
         ));

@@ -266,7 +266,7 @@ fn run_stuck(kind: &str, end: End) -> Option<(String, String, String)> {
         true
     };
     if !wait_for("namespace", 10) {
-        common::skip("no user namespace with mounts and FUSE");
+        common::skip_without_namespaces("no user namespace with mounts and FUSE");
         return None;
     }
     let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();

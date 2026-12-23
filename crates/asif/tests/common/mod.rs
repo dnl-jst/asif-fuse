@@ -16,6 +16,38 @@ pub fn skip(reason: &str) {
     let _ = writeln!(io::stderr(), "skipped: {reason}");
 }
 
+/// Report a test skipped because user namespaces (`unshare --user`) cannot be used here, for
+/// example on Ubuntu, where AppArmor restricts them. `ASIF_REQUIRE_USERNS=1`, which CI sets,
+/// makes that a failure, so such tests are never skipped unseen there.
+pub fn skip_without_namespaces(reason: &str) {
+    assert!(
+        std::env::var_os("ASIF_REQUIRE_USERNS").is_none_or(|v| v != "1"),
+        "ASIF_REQUIRE_USERNS=1, but {reason}"
+    );
+    skip(reason);
+}
+
+/// True if `unshare` with these options can run a program; otherwise false after reporting a
+/// skip with [`skip_without_namespaces`].
+pub fn namespaces_usable(options: &[&str]) -> bool {
+    let run = std::process::Command::new("unshare")
+        .args(options)
+        .arg("true")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let reason = match run {
+        Ok(o) if o.status.success() => return true,
+        Ok(o) => format!(
+            "unshare {} does not work here: {}",
+            options.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => format!("unshare cannot be started: {e}"),
+    };
+    skip_without_namespaces(&reason);
+    false
+}
+
 /// Directory holding the Apple sample images: `ASIF_TEST_IMAGES`, else the directory that
 /// contains the repository.
 pub fn test_images_dir() -> PathBuf {

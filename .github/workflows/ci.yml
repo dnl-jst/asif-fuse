@@ -9,8 +9,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # FUSE tests (added in later tasks) must fail instead of skip when FUSE is unavailable.
+  # Tests with FUSE or user namespaces must fail instead of skip when those are unavailable.
   ASIF_REQUIRE_FUSE: "1"
+  ASIF_REQUIRE_USERNS: "1"
 
 jobs:
   test:
@@ -33,6 +34,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev e2fsprogs
+      - name: Allow user namespaces
+        # Ubuntu 24.04 lets AppArmor refuse them to unprivileged users; tests use them to mount
+        # small file systems and to act as another user without root.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
