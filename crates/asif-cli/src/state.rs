@@ -254,9 +254,7 @@ pub fn remove(s: &Session) -> Result<()> {
 
 /// The session that serves `image` (a canonical path) now, if it is recorded.
 pub fn serving(image: &Path) -> Result<Option<Session>> {
-    let mut sessions = StateDir::open_default()?.sessions()?;
-    sessions.retain(|s| s.image == image && s.process().exists());
-    Ok(sessions.pop())
+    StateDir::open_default()?.serving(image)
 }
 
 /// See [`StateDir::unseen_failures`].
@@ -400,6 +398,13 @@ impl StateDir {
         }
         names.retain(|n| n.ends_with(suffix));
         Ok(names)
+    }
+
+    /// See [`serving`].
+    pub fn serving(&self, image: &Path) -> Result<Option<Session>> {
+        let mut sessions = self.sessions()?;
+        sessions.retain(|s| s.image == image && s.process().exists());
+        Ok(sessions.pop())
     }
 
     /// All readable records.
@@ -800,6 +805,70 @@ mod tests {
         assert_eq!(s.load(&a.target).unwrap(), a);
     }
 
+    /// Servers and helpers that `asif` starts must not inherit the state directory or its locks.
+    #[test]
+    fn descriptors_of_the_state_directory_are_not_inherited() {
+        let (_d, s) = dir();
+        let cloexec = |fd: std::os::fd::BorrowedFd<'_>| {
+            let flags = rustix::io::fcntl_getfd(fd).unwrap();
+            flags.contains(rustix::io::FdFlags::CLOEXEC)
+        };
+        assert!(cloexec(s.dir.as_fd()), "directory");
+        assert!(cloexec(s.lock().unwrap().as_fd()), "lock");
+        let claim = s.claim("x.lock", Duration::ZERO).unwrap().unwrap();
+        assert!(cloexec(claim._file.as_fd()), "claim");
+    }
+
+    /// A symbolic link in place of a lock file is not followed: whoever planted it does not
+    /// get a file created elsewhere.
+    #[test]
+    fn a_claim_never_follows_a_symbolic_link() {
+        let (d, s) = dir();
+        let elsewhere = d.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, d.path().join("state/y.lock")).unwrap();
+        assert!(s.claim("y.lock", Duration::ZERO).is_err());
+        assert!(!elsewhere.exists());
+    }
+
+    /// A temporary file left by a crash is reused: a longer one leaves nothing behind, and a
+    /// symbolic link in its place is not followed.
+    #[test]
+    fn a_leftover_temporary_record_is_replaced() {
+        let (d, s) = dir();
+        let a = session("/mnt/a");
+        let tmp = d
+            .path()
+            .join(format!("state/{}.tmp", record_name(&a.target)));
+        std::fs::write(&tmp, vec![b'x'; 10_000]).unwrap();
+        s.save(&a).unwrap();
+        assert_eq!(s.load(&a.target).unwrap(), a);
+
+        let elsewhere = d.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+        assert!(s.save(&a).is_err());
+        assert!(!elsewhere.exists());
+    }
+
+    /// Only a session of the image whose server still runs counts.
+    #[test]
+    fn serving_finds_the_live_session_of_the_image() {
+        let (_d, s) = dir();
+        let me = Process::current().unwrap();
+        let image = Path::new("/images/a.asif");
+        let live = |target: &str, image: &str| Session {
+            pid: me.pid,
+            start_time: me.start_time,
+            image: image.into(),
+            ..session(target)
+        };
+        s.save(&live("/mnt/other", "/images/b.asif")).unwrap();
+        s.save(&session("/mnt/dead")).unwrap(); // image a, but no such process
+        assert_eq!(s.serving(image).unwrap(), None);
+        let found = live("/mnt/a", "/images/a.asif");
+        s.save(&found).unwrap();
+        assert_eq!(s.serving(image).unwrap(), Some(found));
+    }
+
     #[test]
     fn remove_damaged_keeps_valid_records() {
         let (d, s) = dir();
@@ -1134,6 +1203,9 @@ mod tests {
         assert!(e.contains("belongs to another user"), "{e}");
         let e = check_directory(1000, 0o710, 1000).unwrap_err();
         assert!(e.contains("accessible to other users"), "{e}");
+        // The message shows the permissions without the type of the file.
+        let e = check_directory(1000, 0o40755, 1000).unwrap_err();
+        assert!(e.contains("(mode 0755, expected 0700)"), "{e}");
         check_directory(1000, 0o40700, 1000).unwrap();
     }
 
