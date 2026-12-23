@@ -125,8 +125,13 @@ inside_package() {
     cargo build --release --locked --target "$target" -p asif-cli 2>&1 | tee /out/build.log
     bin=$CARGO_TARGET_DIR/$target/release/asif
     file "$bin" | tee -a /out/build.log
-    if readelf -lW "$bin" | grep -q 'program interpreter'; then die "$bin is not static: it has a program interpreter"; fi
-    if readelf -dW "$bin" | grep -q '(NEEDED)'; then die "$bin is not static: it needs shared libraries"; fi
+    # Output is captured before grep looks at it: with pipefail, `cmd | grep -q` can fail when grep
+    # stops reading at the first match and cmd gets SIGPIPE.
+    local headers dynamic
+    headers=$(readelf -lW "$bin") || die "readelf cannot read the program headers of $bin"
+    dynamic=$(readelf -dW "$bin") || die "readelf cannot read the dynamic section of $bin"
+    if grep -q 'program interpreter' <<< "$headers"; then die "$bin is not static: it has a program interpreter"; fi
+    if grep -q '(NEEDED)' <<< "$dynamic"; then die "$bin is not static: it needs shared libraries"; fi
     "$bin" --version
     version=$("$bin" --version | awk '{ print $2 }')
     [ "$version" = "$(workspace_field version .)" ] || die "asif --version says $version"
@@ -202,8 +207,10 @@ inside_package() {
 # Run the installed program, and make sure that the package brought all of its files.
 smoke_test() {
     local files=$1
-    asif --version
-    asif --version | grep -q '^asif [0-9]' || die "unexpected output of asif --version"
+    local reported
+    reported=$(asif --version) || die "asif --version failed"
+    echo "$reported"
+    grep -q '^asif [0-9]' <<< "$reported" || die "unexpected output of asif --version: $reported"
     rm -f /tmp/smoke.asif
     asif create --size 16m /tmp/smoke.asif
     asif check /tmp/smoke.asif
@@ -253,7 +260,9 @@ inside_install() {
             local family=${id%%-*}
             if [ "$family" = fedora ]; then
                 for dep in $(rpm_offered "$family"); do
-                    dnf -q repoquery --latest-limit 1 "$dep" | grep -q . || die "$dep is not offered here"
+                    local found
+                    found=$(dnf -q repoquery --latest-limit 1 "$dep") || die "dnf repoquery $dep failed"
+                    [ -n "$found" ] || die "$dep is not offered here"
                     echo "offered here: $dep"
                 done
                 dnf install -y --setopt=install_weak_deps=False --setopt=tsflags= "${pkg[0]}"
