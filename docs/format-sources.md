@@ -46,7 +46,10 @@ themselves, both written for this project:
   `mkfs.apfs` to 99:99 and refuses volumes whose structures are not as expected.
 - Some tests compare the free space data of a volume with its bitmaps.
 
-Both follow the on-disk structures that Apple documents publicly in the "Apple File System
-Reference" (a document, not code). The behaviour of the Linux driver described in
+The owner change follows the on-disk structures that Apple documents publicly in the "Apple
+File System Reference" (a document, not code), as its source code says. The free space tests
+name no source for the structures they read; they only compare numbers that must agree with
+each other (the free blocks that the space manager counts in total and per chunk, and the bits
+in each bitmap), and they were checked by damaging those numbers on purpose. The behaviour of the Linux driver described in
 [testing.md](testing.md#how-changes-reach-the-image) was learned by reading its source; none of
 it was copied.

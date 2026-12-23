@@ -265,13 +265,13 @@ Not run: `attach.rs`, `serve.rs`, `fs.rs`, `mount.rs`, `mounts.rs`, `volume.rs` 
 
 What is not run, grouped:
 
-- **Checks that cannot fail after earlier checks** (most of the library's 51 lines, listed one by one below): overflow checks behind values that the header and the geometry have already limited (chunks of at most 64 MiB, a bounded number of sectors), "partial chunk without bitmap chunk" and "without table" where the table was already validated, a poisoned lock, which needs a panic while it is held.
+- **Checks that cannot fail after earlier checks** (most of the library's lines that are not run, listed one by one below): overflow checks behind values that the header and the geometry have already limited (chunks of at most 64 MiB, a bounded number of sectors), "partial chunk without bitmap chunk" and "without table" where the table was already validated, a poisoned lock, which needs a panic while it is held.
 - **Paths that need root**: block devices as source (`from_raw.rs`), real loop devices and kernel mounts (`mount.rs`, `mounts.rs`, `system.rs`), the APFS driver. These are run by `scripts/root-tests.sh`, see above.
 - **Failures of the system that tests do not provoke**: a failed write, sync or rename of the output, `getrandom`, installing a signal handler, reading the mount table or `/proc`, a closed standard output in some places.
 - **Races**: a source that changes its size between two checks, a file that appears between the last check and the rename, a server that ends while it is asked.
 - **Test code**: messages of assertions that hold, and branches that report a skipped test (no holes in the temporary directory, `mkfs.apfs` missing, permissions that root ignores).
 
-Every line of the library that is not run, from `cargo llvm-cov --show-missing-lines`:
+The summary above counts 51 lines of the library as not run, but `cargo llvm-cov --show-missing-lines` names only 32 distinct lines (`check.rs` 5, `entry.rs` 5, `geometry.rs` 3, `header.rs` 1, `image.rs` 8, `storage.rs` 5, `write.rs` 5) from the same run. Where the difference of 19 comes from (how llvm-cov counts lines in its summary) was not investigated. Every one of the 32 named lines is listed here:
 
 | Line | Why it is not run |
 |---|---|
@@ -292,7 +292,7 @@ Every line of the library that is not run, from `cargo llvm-cov --show-missing-l
 | `image.rs:288`, `image.rs:295` | Physical offset of a read: the chunk number was checked to lie inside the file, so the offset cannot overflow. |
 | `image.rs:323` | Partial chunk without bitmap chunk: `validate_table` refuses such a table when it is loaded. |
 | `image.rs:380` | Message of a test assertion that holds. |
-| `storage.rs:145-151` | A test that reports itself as skipped where the file system cannot punch holes; the one used can. |
+| `storage.rs:145-146`, `148`, `150-151` | A test that reports itself as skipped where the file system cannot punch holes; the one used can. |
 | `write.rs:326` | Position in a chunk: chunk numbers lie inside the file or just behind its end. |
 | `write.rs:522` | `unreachable!`: a missing bitmap chunk was appended just before. |
 | `write.rs:542` | Sector states of a partial chunk without a table: only asked for chunks whose entry, in a loaded table, says partial. |

@@ -79,8 +79,9 @@ expect.
 ```sh
 echo "written on the Mac" > /Volumes/TEST/from-mac.txt
 cp -R /some/folder /Volumes/TEST/
-(cd /Volumes/TEST && find . -type f ! -name .DS_Store -print0 \
-  | xargs -0 shasum -a 256) > after-mac.sha256 2>/dev/null
+(cd /Volumes/TEST && find . \( -name .fseventsd -o -name .Spotlight-V100 -o -name .Trashes \
+  -o -name .TemporaryItems \) -prune -o -type f ! -name .DS_Store -print0 \
+  | xargs -0 shasum -a 256) > after-mac.sha256
 diskutil eject /Volumes/TEST
 ```
 
@@ -94,8 +95,9 @@ diskutil verifyVolume /Volumes/TEST
 diskutil eject /Volumes/TEST
 ```
 
-`after-mac.sha256` may contain files inside folders that macOS manages itself, such as
-`.fseventsd`, which can change between two mounts; a mismatch there alone does not count.
+The folders that macOS manages itself (`.fseventsd`, `.Spotlight-V100`, `.Trashes`,
+`.TemporaryItems`) and `.DS_Store` files are left out of the list, as they can change between
+two mounts.
 
 ## 4. Back on Linux: check what the Mac wrote
 

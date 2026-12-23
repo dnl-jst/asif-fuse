@@ -15,10 +15,13 @@ commits, the models were Claude Opus 5.5 (most commits) and Claude Sonnet 5.5 (a
 **The maintainer** (one person) directed the project:
 
 - chose the goal and the main decisions: Rust, FUSE plus a loop device, read-only by default,
-  writing only behind `--experimental-write`, creating new images, GPL, English only, a clear
-  "no warranty" notice and this disclosure;
-- approved or corrected the design, the plan and later rulings (for example the owner 99:99 for
-  new volumes, the scope of container tests, rewriting the unpublished history once);
+  writing only behind `--experimental-write`, creating new images, an open-source license
+  (GPL-3.0-or-later was proposed by the AI and approved), English only, a clear "no warranty"
+  notice and this disclosure;
+- approved or corrected the design, the plan and some later rulings (for example the scope of
+  container tests and rewriting the unpublished history once); other rulings, such as the
+  owner 99:99 for new volumes, were made by the coordinating AI session and recorded in its
+  ledger;
 - ran every test that needs root or `sudo` personally, with the script
   `scripts/root-tests.sh`; the AI never had root on that machine;
 - checked images written on Linux on a real Mac once (macOS 27.3);
@@ -72,20 +75,25 @@ result is recorded in [testing.md](testing.md); this is only the overview.
 - **Root tests** (`scripts/root-tests.sh`), run by the maintainer: real loop devices and the
   real Linux APFS driver, reading and writing, killed processes, a full disk. Three runs, the
   last with 24 of 24 tests passed.
-- **A real Mac**, once, by the maintainer: macOS read, converted, verified and wrote to five
-  images made or written on Linux, and asif-fuse checked them afterwards.
+- **A real Mac**, once, by the maintainer: macOS read, verified and wrote to five images
+  made or written on Linux and converted three of them to raw images, and asif-fuse checked
+  them afterwards.
 - **Differential tests** against an independent Python reader of the format (kept outside the
   repository).
 - **Fuzzing** of opening and reading, and of sequences of writes and failures (10 minutes per
   target, no findings).
-- **Mutation testing** with `cargo mutants`: every surviving mutant was either answered with a
-  new test or explained as indistinguishable.
-- **Coverage** with `cargo llvm-cov` (96.3% of lines without root), with a reason for every
-  line of the library that the tests do not run.
+- **Mutation testing** with `cargo mutants`, of the library and of the command-line modules
+  that can be judged without root: every surviving mutant there was either answered with a new
+  test or explained as indistinguishable. The server, FUSE and mount code (`attach.rs`,
+  `serve.rs`, `fs.rs`, `mount.rs`, `mounts.rs`, `volume.rs`, `system.rs`, about 740 mutants)
+  was not mutation-tested.
+- **Coverage** with `cargo llvm-cov` (96.3% of lines without root), with a reason for each of
+  the 32 lines of the library that `cargo llvm-cov --show-missing-lines` names as not run (its
+  summary counts 51; the difference was not investigated).
 
 Not done yet: an automated round trip on macOS in CI (Task 12), tests on other distributions
-in containers (Task 14), reading what the Mac wrote back through APFS on Linux, and human code
-review.
+in containers (Task 14), mutation testing of the server, FUSE and mount code, reading what the
+Mac wrote back through APFS on Linux, and human code review.
 
 ## Problems that reviews and tests found
 
