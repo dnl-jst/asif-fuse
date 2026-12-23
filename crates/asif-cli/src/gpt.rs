@@ -570,6 +570,52 @@ mod tests {
         }
     }
 
+    /// The limits themselves are allowed: a single usable block, the largest number of entries,
+    /// entries that end in the last block of the disk. The backup is broken each time, so the
+    /// primary copy alone decides.
+    #[test]
+    fn the_limits_of_a_table_are_accepted() {
+        let mut d = Disk::new(&[(1, APFS_TYPE, 478, 478)]);
+        d.poke(40, &478u64.to_le_bytes());
+        d.header(false)[0] = b'X';
+        assert_eq!(d.read().unwrap(), [part(1, APFS_TYPE, 478, 478)]);
+
+        // 1024 entries of 128 bytes: 256 blocks, of which only the first 32 hold anything.
+        let mut d = typical();
+        let mut table = d.table(true).to_vec();
+        table.resize(MAX_ENTRIES * ENTRY_SIZE, 0);
+        let h = d.header(true);
+        h[80..84].copy_from_slice(&(MAX_ENTRIES as u32).to_le_bytes());
+        h[88..92].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
+        d.seal_header(true);
+        d.header(false)[0] = b'X';
+        assert_eq!(d.read().unwrap(), typical().read().unwrap());
+
+        // The entries fill the last 32 blocks; no backup header is left.
+        let mut d = typical();
+        let table = d.table(true).to_vec();
+        d.last[CS - 32 * BLOCK..].copy_from_slice(&table);
+        d.header(true)[72..80].copy_from_slice(&(BLOCKS - 32).to_le_bytes());
+        d.seal_header(true);
+        assert_eq!(d.read().unwrap(), typical().read().unwrap());
+    }
+
+    /// On a disk of two blocks, block 1 is the only place for a table: its defect is not
+    /// reported twice.
+    #[test]
+    fn a_disk_of_two_blocks_has_no_backup() {
+        let mut first = vec![0; CS];
+        first[BLOCK..BLOCK + 8].copy_from_slice(b"EFI PART");
+        first[BLOCK + 12..BLOCK + 16].copy_from_slice(&91u32.to_le_bytes());
+        let b = ImageBuilder::new().size_sectors(2).full(0, &first);
+        let img = Image::from_storage(b.build_storage()).unwrap();
+        let e = read_gpt(&img).unwrap_err().to_string();
+        assert!(
+            e.contains("primary copy: header size 91; backup copy: missing"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn partitions_outside_the_usable_blocks_are_refused() {
         for (first, last) in [(33, 40), (40, 479), (41, 40), (0, u64::MAX)] {

@@ -556,6 +556,60 @@ mod tests {
         }
     }
 
+    /// When the exchange found no target, a file that gets there before the new one is not
+    /// replaced, and other failures are named as they are.
+    #[test]
+    fn force_to_a_new_name_reports_what_stops_it() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("t");
+        let e = written(&target, None, true)
+            .replace(exchange, |tmp, target| {
+                fs::write(target, b"third").unwrap();
+                noclobber(tmp, target)
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(fs::read(&target).unwrap(), b"third");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("t");
+        let e = written(&target, None, true)
+            .replace(exchange, |tmp, _| {
+                let error = io::Error::from_raw_os_error(Errno::IO.raw_os_error());
+                Err(tempfile::PersistError { error, file: tmp })
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot move the result into place"), "{e}");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    /// A target that cannot be looked at is refused, even with `--force`: a symbolic link to
+    /// itself, a file that cannot be opened to see whether it is in use.
+    #[test]
+    fn a_target_that_cannot_be_looked_at_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("t");
+        std::os::unix::fs::symlink(&target, &target).unwrap();
+        let e = check_target(&target, &target, None, true).unwrap_err();
+        assert!(e.to_string().contains("symbolic links"), "{e}");
+
+        let target = d.path().join("u");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0)).unwrap();
+        if File::open(&target).is_ok() {
+            return crate::common::skip("files without permissions can be opened (root?)");
+        }
+        let e = reserve(&target, &target).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("cannot find out whether it is in use"),
+            "{e}"
+        );
+    }
+
     /// What gets to the target after the last check goes back there.
     #[test]
     fn replace_gives_back_what_must_not_be_replaced() {
