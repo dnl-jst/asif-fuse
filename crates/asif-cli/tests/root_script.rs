@@ -112,6 +112,58 @@ fn links_and_directories_of_others_are_refused() {
     result.unwrap();
 }
 
+/// A large environment must not hide a process. Whoever looks only for the first match closes
+/// the pipe early, and with pipefail the writer that gets SIGPIPE makes that look like no match.
+#[test]
+fn processes_with_a_large_environment_are_ours() {
+    let code = r#"
+        work=/nowhere/work
+        is_work_dir() { :; }
+        pad=$(printf '%0100000d' 0)
+        env -i "TMPDIR=$work" P1=$pad P2=$pad P3=$pad P4=$pad P5=$pad P6=$pad sleep 30 &
+        pid=$!
+        until [ "$(tr '\0' ' ' < /proc/$pid/cmdline)" = "sleep 30 " ]; do command sleep 0.01; done
+        found=" $(our_processes | tr '\n' ' ') "
+        command kill $pid
+        case $found in *" $pid "*) echo found ;; *) echo "missed $pid in$found" ;; esac
+    "#;
+    assert_eq!(with_functions(code, &[]), "found\n");
+}
+
+/// A second signal while cleaning up must not end the cleanup. `timeout --foreground` and sudo
+/// pass on the signal that the terminal sends to the script as well, so it often comes twice,
+/// and a user may press Control-C again.
+#[test]
+fn a_second_signal_does_not_end_the_cleanup() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/root-tests.sh");
+    for (first, status) in [("INT", 130), ("TERM", 143), ("HUP", 129), ("PIPE", 141)] {
+        // Only the functions are loaded, and the cleanup is replaced: nothing is touched.
+        let code = format!(
+            r#"
+            source "$SCRIPT" || exit 9
+            set_traps
+            clean_up() {{
+                echo begun
+                for s in INT TERM HUP PIPE; do kill -s $s $$; done
+                echo ended
+            }}
+            kill -s {first} $$
+            while :; do sleep 0.1; done
+            "#
+        );
+        let o = Command::new("timeout")
+            .args(["-k", "5", "20", "bash", "-c", &code])
+            .env("SCRIPT", &script)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(out, "begun\nended\n", "{first}: {err}");
+        assert_eq!(o.status.code(), Some(status), "{first}: {err}");
+    }
+}
+
 // ---------------------------------------------------------------- tests that cannot be ended
 
 const STUCK: &str = "ASIF_TEST_GET_STUCK";
@@ -166,10 +218,11 @@ fn get_stuck() {
     // It stops only when one of its threads handles the signal. Until then the others still
     // answer requests, and under load that can take a while.
     let first = server_of(&dir.join("outer.asif")).unwrap();
-    let stopped = |states: Vec<char>| !states.is_empty() && states.iter().all(|&s| s == 'T');
-    while !stopped(thread_states(&first)) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_until("the first server stops", 10, || {
+        let states = thread_states(&first);
+        let stopped = !states.is_empty() && states.iter().all(|&s| s == 'T');
+        (stopped, format!("first server {first}: {states:?}"))
+    });
     // Only the first server can fill the page cache, so now this empties it for good. Pages it
     // has not answered yet stay locked and make readers wait as well.
     rustix::fs::fadvise(&cached, 0, None, rustix::fs::Advice::DontNeed).unwrap();
@@ -180,10 +233,16 @@ fn get_stuck() {
     // server waiting as well shows that it has to ask the first one.
     let server = dir.join("a/disk.raw");
     std::thread::spawn(move || {
-        let waits = |pid: &str| thread_states(pid).contains(&'D');
-        while !(waits("self") && server_of(&server).is_some_and(|p| waits(&p))) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // A panic here only shows in the log; the test waits for `is-stuck` in vain then.
+        wait_until("our read and the second server wait", 15, || {
+            let ours = thread_states("self");
+            let second = server_of(&server).map(|p| (thread_states(&p), p));
+            let waits = ours.contains(&'D') && second.as_ref().is_some_and(|s| s.0.contains(&'D'));
+            (
+                waits,
+                format!("ours: {ours:?}, second server (states, pid): {second:?}"),
+            )
+        });
         println!("STUCK");
         let _ = std::io::stdout().flush();
         fs::write("/var/tmp/is-stuck", "").unwrap();
@@ -195,6 +254,21 @@ fn get_stuck() {
     let disk = options.open(dir.join("b/disk.raw")).unwrap();
     let read = disk.read_at(&mut [0; 4096], 2 * 32768);
     panic!("the read was answered, so nothing got stuck: {read:?}");
+}
+
+/// Wait until `check` says yes; after `seconds`, panic with what it saw last.
+fn wait_until(what: &str, seconds: u64, mut check: impl FnMut() -> (bool, String)) {
+    let begin = Instant::now();
+    loop {
+        let (done, seen) = check();
+        if done {
+            return;
+        }
+        if begin.elapsed() > Duration::from_secs(seconds) {
+            panic!("waited {seconds} s in vain until {what}; last seen: {seen}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The states of the threads of process `pid` (a number or `self`), such as D for waiting in

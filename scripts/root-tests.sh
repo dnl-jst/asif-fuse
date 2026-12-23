@@ -42,6 +42,15 @@ is_work_dir() {
 
 refuse() { echo "root-tests: refusing to clean up: '${work:-}' is not our directory"; }
 
+# Whether a line of the input is $1. Unlike grep -q it reads all of it: whoever stops at the first
+# match closes the pipe early, and with pipefail the writer that gets SIGPIPE turns the match into
+# a failure.
+has_line() {
+    local text
+    text=$(cat)
+    [[ $'\n'$text$'\n' == *$'\n'"$1"$'\n'* ]]
+}
+
 # Pids of everything that works for the tests: they all inherit our TMPDIR. Only asif starts its
 # programs without it, but as arguments these have paths in our directory.
 our_processes() {
@@ -49,7 +58,7 @@ our_processes() {
     is_work_dir || return 1
     for dir in /proc/[0-9]*; do
         pid=${dir#/proc/}
-        if tr '\0' '\n' 2>/dev/null < "$dir/environ" | grep -qxF "TMPDIR=$work"; then
+        if tr '\0' '\n' 2>/dev/null < "$dir/environ" | has_line "TMPDIR=$work"; then
             echo "$pid"
         else
             tr '\0' '\n' 2>/dev/null < "$dir/cmdline" | awk -v work="$work/" '
@@ -217,7 +226,7 @@ hold_loops() {
         # The first one after a change of the partitions reads them from the device.
         if ! bounded 5 can_open "$node" 2>/dev/null || ! { exec {fd}< "$node"; } 2>/dev/null; then
             unsure[$node]="could not be opened"
-        elif our_loops | grep -qxF -- "$node"; then
+        elif our_loops | has_line "$node"; then
             held[$node]=$fd
             backing[$node]=$(backing_of "$node")
             unset "unsure[$node]"
@@ -349,6 +358,21 @@ clean_up() {
     fi
     exit "$status"
 }
+# A signal ends the script through clean_up. The same signal often comes twice, from the terminal
+# and passed on by sudo or timeout, and Control-C may be pressed again. Running in clean_up, a
+# second `exit` would end it at once, so from the first signal on all of them are ignored.
+on_signal() {
+    trap '' INT TERM HUP PIPE
+    exit "$1"
+}
+
+set_traps() {
+    trap clean_up EXIT
+    trap 'on_signal 130' INT
+    trap 'on_signal 143' TERM
+    trap 'on_signal 129' HUP
+    trap 'on_signal 141' PIPE
+}
 # Only the functions, for crates/asif-cli/tests/root_script.rs.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
@@ -383,11 +407,7 @@ if [ $# = 1 ]; then
     tee_pid=$!
 fi
 
-trap clean_up EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-trap 'exit 141' PIPE
+set_traps
 
 echo "== build as $user"
 messages=$(cd -- "$repo" && as_user cargo test --locked -p asif-cli --test mount_root --no-run \
