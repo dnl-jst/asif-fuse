@@ -8,6 +8,7 @@ mod from_raw;
 mod fs;
 mod gpt;
 mod info;
+mod manual;
 mod mount;
 mod mounts;
 mod output;
@@ -27,7 +28,7 @@ mod testing;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use util::{Failure, print_error};
 
@@ -156,6 +157,9 @@ enum Command {
         save: Option<String>,
         path: PathBuf,
     },
+    /// Writes the man pages and shell completions into DIR, for the packages
+    #[command(name = manual::COMMAND, hide = true)]
+    GenerateDocs { dir: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -222,6 +226,7 @@ fn main() -> ExitCode {
             serve::run_background(image, dir, access)
         }
         Command::Probe { save, path } => Ok(mounts::probe(path, save.as_deref())),
+        Command::GenerateDocs { dir } => manual::run(&Cli::command(), dir),
     };
     match result {
         Ok(code) => code,

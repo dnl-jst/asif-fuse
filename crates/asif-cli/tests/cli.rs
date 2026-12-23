@@ -1708,3 +1708,94 @@ fn new_images_work_for_non_ascii_and_spaced_paths() {
         judge_apfs(&dir, &dir.join("d.asif"));
     }
 }
+
+/// The man pages and shell completions that the packages install.
+#[test]
+fn generate_docs_writes_man_pages_and_completions() {
+    let d = tmp();
+    let out = d.path().join("docs");
+    let r = asif([OsStr::new("__generate-docs"), out.as_os_str()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.err, "");
+
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let man = out.join("man");
+    let pages = [
+        "asif-attach.1",
+        "asif-check.1",
+        "asif-create.1",
+        "asif-from-raw.1",
+        "asif-info.1",
+        "asif-mount.1",
+        "asif-to-raw.1",
+        "asif-unmount.1",
+        "asif.1",
+    ];
+    assert_eq!(names(&man), pages);
+    let main_page = fs::read_to_string(man.join("asif.1")).unwrap();
+    assert!(main_page.starts_with(".ie"), "{main_page}");
+    assert!(main_page.contains(".TH asif 1"), "{main_page}");
+    assert!(main_page.contains(env!("CARGO_PKG_VERSION")), "{main_page}");
+    assert!(main_page.contains("asif\\-from\\-raw(1)"), "{main_page}");
+    let create_page = fs::read_to_string(man.join("asif-create.1")).unwrap();
+    assert!(create_page.contains("\\-\\-apfs"), "{create_page}");
+
+    let completions = out.join("completions");
+    assert_eq!(names(&completions), ["_asif", "asif.bash", "asif.fish"]);
+    for file in names(&completions) {
+        let text = fs::read_to_string(completions.join(&file)).unwrap();
+        assert!(text.contains("from-raw"), "{file}: {text}");
+        assert!(text.contains("experimental-write"), "{file}: {text}");
+    }
+
+    // The commands for internal use appear nowhere.
+    for (dir, file) in pages
+        .iter()
+        .map(|p| (&man, p.to_string()))
+        .chain(names(&completions).into_iter().map(|c| (&completions, c)))
+    {
+        let text = fs::read_to_string(dir.join(&file)).unwrap();
+        for hidden in ["__serve", "__probe", "__generate"] {
+            assert!(!text.contains(hidden), "{file} mentions {hidden}");
+        }
+    }
+}
+
+#[test]
+fn generate_docs_into_an_existing_directory_replaces_old_files() {
+    let d = tmp();
+    fs::create_dir_all(d.path().join("man")).unwrap();
+    fs::write(d.path().join("man/asif.1"), "old").unwrap();
+    let r = asif([OsStr::new("__generate-docs"), d.path().as_os_str()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let page = fs::read_to_string(d.path().join("man/asif.1")).unwrap();
+    assert!(page.contains(".TH asif 1"), "{page}");
+}
+
+#[test]
+fn generate_docs_names_the_directory_it_cannot_create() {
+    let d = tmp();
+    let file = write_image(d.path(), "file", b"x");
+    let r = asif([OsStr::new("__generate-docs"), file.as_os_str()]);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(r.err.starts_with("asif: "), "{}", r.err);
+    assert!(
+        r.err.contains(&format!("{}/man", file.display())),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn generate_docs_is_not_listed_in_the_help() {
+    let r = asif(["--help"]);
+    assert_eq!(r.code, 0);
+    assert!(!r.out.contains("__generate"), "{}", r.out);
+}
