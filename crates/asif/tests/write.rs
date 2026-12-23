@@ -327,6 +327,30 @@ fn short_last_chunk_gets_a_bitmap_chunk() {
 }
 
 #[test]
+fn short_chunk_states_in_the_second_sector_of_their_slice() {
+    // 36 KiB chunks have 18 bytes of states each: those of chunk 28 lie at 504..522 of the
+    // bitmap chunk and cross a sector boundary. Sectors 40..44 of the chunk are in the second
+    // sector.
+    const CS36: u64 = 36_864;
+    let size = 28 * 72 + 70;
+    let b = ImageBuilder::with_chunk_size(CS36)
+        .dir_versions(4, 5)
+        .size_sectors(size)
+        .partial(28, &[0xEE; CS36 as usize], &[1]);
+    let (rec, img) = writable(b);
+    let mut model = vec![0; size as usize * 512];
+    let tail = 28 * CS36 as usize;
+    model[tail..tail + 512].fill(0xEE);
+    for (sector, value) in [(40, 7), (0, 8)] {
+        let off = tail + sector * 512;
+        img.write_at(&[value; 2048], off as u64).unwrap();
+        model[off..off + 2048].fill(value);
+        img.flush().unwrap();
+        reopen(&rec, &model);
+    }
+}
+
+#[test]
 fn stale_bitmap_slice_is_rewritten_not_merged() {
     // The group has a bitmap chunk whose slice for chunk 2 holds old states, even invalid ones.
     // The slices of the neighbours share its sector and must survive.
@@ -642,6 +666,23 @@ fn directory_of_several_sectors_is_written_head_last() {
     assert_eq!(img.check().unwrap().problems, [""; 0]);
     assert_eq!(read(&img, at(150), 10), [1; 10]);
     assert_eq!(read(&img, at(199), 10), [2; 10]);
+}
+
+#[test]
+fn directory_whose_last_entry_starts_a_sector() {
+    // 64 tables: with the version in front, the entry of table 63 is the first word of the
+    // directory's second sector.
+    let sectors = 64 * 2048 * SECTORS;
+    let (rec, img) = writable(builder().max_sectors(sectors).size_sectors(sectors));
+    let at = 63 * 2048 * CS64;
+    img.write_at(&[3; 10], at).unwrap();
+    img.flush().unwrap();
+    let bytes = rec.bytes();
+    assert_eq!(img.active_directory().unwrap(), (0, 6));
+    assert_ne!(u64_at(&bytes, 0x200 + 512), 0, "entry of table 63");
+    let img = Image::from_storage(MemStorage::new(bytes)).unwrap();
+    assert_eq!(img.check().unwrap().problems, [""; 0]);
+    assert_eq!(read(&img, at, 11), [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0]);
 }
 
 #[test]
@@ -1583,6 +1624,14 @@ fn problems_block_writable_open() {
             assert!(m.contains("table 0 group 0 entry 1"), "first one: {m}");
             assert!(m.contains("(2 problems found"), "{m}");
         }
+        e => panic!("{e:?}"),
+    }
+    // Exactly as many problems as the check lists: none is left out.
+    let limit = || (0..1000).fold(builder(), |b, c| b.raw_entry(c, STATUS_FULL));
+    let listed = Image::from_storage(limit().build_storage()).unwrap();
+    assert_eq!(listed.check().unwrap().problems.len(), 1000);
+    match refused(limit()) {
+        Error::Corrupt(m) => assert!(m.contains("(1000 problems found"), "{m}"),
         e => panic!("{e:?}"),
     }
     let many = (0..1500).fold(builder(), |b, c| b.raw_entry(c, STATUS_FULL));

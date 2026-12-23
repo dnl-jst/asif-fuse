@@ -198,16 +198,17 @@ mod tests {
             mutated(|b| b[0x40..0x44].fill(0)),
             Err(Error::Corrupt(_))
         ));
-        // block size 0
-        assert!(matches!(
-            mutated(|b| b[0x44..0x46].fill(0)),
-            Err(Error::Corrupt(_))
-        ));
-        // block size 513
-        assert!(matches!(
-            mutated(|b| b[0x44..0x46].copy_from_slice(&513u16.to_be_bytes())),
-            Err(Error::Corrupt(_))
-        ));
+        // Block sizes that are zero or not a multiple of 512, each refused by its own check
+        // (the chunk size is made a multiple of the block size where possible).
+        for (block, chunk) in [(0u16, 1_048_576u32), (513, 1_048_576), (1000, 1_024_000)] {
+            match mutated(|b| {
+                b[0x44..0x46].copy_from_slice(&block.to_be_bytes());
+                b[0x40..0x44].copy_from_slice(&chunk.to_be_bytes());
+            }) {
+                Err(Error::Corrupt(m)) => assert_eq!(m, format!("block size {block}")),
+                r => panic!("block size {block}: {r:?}"),
+            }
+        }
         // chunk not a multiple of block (1 MiB + 512 with block 1024)
         assert!(matches!(
             mutated(|b| {

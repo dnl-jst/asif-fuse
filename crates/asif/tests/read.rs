@@ -115,6 +115,21 @@ fn bitmap_state_3_is_error() {
 }
 
 #[test]
+fn unallocated_sectors_of_a_partial_chunk_are_never_read() {
+    // Sector 0 allocated, sector 1 not. A read from inside sector 0 to the end of sector 1
+    // must take sector 1 from the bitmap alone, not from the bytes stored behind it.
+    let data = pseudo_random(4, CS);
+    let bytes = ImageBuilder::new().partial(0, &data, &[1, 0]).build();
+    let phys = bytes.len() as u64 - CS as u64; // the data chunk is the last one
+    let storage = MemStorage::new(bytes);
+    storage.fail_reads(phys + 512, phys + CS as u64);
+    let img = Image::from_storage(storage).unwrap();
+    let mut want = vec![0u8; 768];
+    want[..256].copy_from_slice(&data[256..512]);
+    assert_eq!(read_all(&img, 256, 768), want);
+}
+
+#[test]
 fn bitmap_state_3_beyond_logical_size_is_ignored() {
     let mut states = vec![1u8; 10];
     states.extend([3, 3, 3]);
