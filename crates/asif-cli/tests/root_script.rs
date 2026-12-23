@@ -154,20 +154,72 @@ fn get_stuck() {
     };
     attach("outer.asif", "a");
     attach("a/disk.raw", "b");
+    // The second server reads the inner image through the page cache, and what is in there it
+    // answers without the first server. Readahead while attaching may have read any part of it,
+    // depending on the kernel and on timing; reading all of it is the worst case.
+    let mut cached = File::open(dir.join("a/disk.raw")).unwrap();
+    std::io::copy(&mut cached, &mut std::io::sink()).unwrap();
     let second = Command::new("pkill")
         .args(["-STOP", "-f", "__serve .*/outer.asif"])
         .status();
     assert!(second.unwrap().success());
-    // The script and its tests wait for this.
-    println!("STUCK");
-    let _ = std::io::stdout().flush();
-    fs::write("/var/tmp/is-stuck", "").unwrap();
+    // It stops only when one of its threads handles the signal. Until then the others still
+    // answer requests, and under load that can take a while.
+    let first = server_of(&dir.join("outer.asif")).unwrap();
+    let stopped = |states: Vec<char>| !states.is_empty() && states.iter().all(|&s| s == 'T');
+    while !stopped(thread_states(&first)) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Only the first server can fill the page cache, so now this empties it for good. Pages it
+    // has not answered yet stay locked and make readers wait as well.
+    rustix::fs::fadvise(&cached, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+    // Closing it would wait for the first server; it is closed when the process ends.
+    std::mem::forget(cached);
+    // The script and its tests wait for this. A signal ends us until our read waits in the
+    // kernel: with O_DIRECT, FUSE waits for the answer without letting signals in. The second
+    // server waiting as well shows that it has to ask the first one.
+    let server = dir.join("a/disk.raw");
+    std::thread::spawn(move || {
+        let waits = |pid: &str| thread_states(pid).contains(&'D');
+        while !(waits("self") && server_of(&server).is_some_and(|p| waits(&p))) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("STUCK");
+        let _ = std::io::stdout().flush();
+        fs::write("/var/tmp/is-stuck", "").unwrap();
+    });
     // Waiting for the page cache could be ended.
     let direct = rustix::fs::OFlags::DIRECT.bits().cast_signed();
     let mut options = File::options();
     options.read(true).custom_flags(direct);
     let disk = options.open(dir.join("b/disk.raw")).unwrap();
-    let _ = disk.read_at(&mut [0; 4096], 2 * 32768);
+    let read = disk.read_at(&mut [0; 4096], 2 * 32768);
+    panic!("the read was answered, so nothing got stuck: {read:?}");
+}
+
+/// The states of the threads of process `pid` (a number or `self`), such as D for waiting in
+/// the kernel and T for stopped.
+fn thread_states(pid: &str) -> Vec<char> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return vec![];
+    };
+    let state = |task: fs::DirEntry| {
+        let stat = fs::read_to_string(task.path().join("stat")).ok()?;
+        // The name in field 2 may contain anything.
+        stat.rsplit_once(") ")?.1.chars().next()
+    };
+    tasks.flatten().filter_map(state).collect()
+}
+
+/// The pid of the server of `image`.
+fn server_of(image: &Path) -> Option<String> {
+    let image = image.as_os_str().as_encoded_bytes();
+    fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+        let found = args.get(1) == Some(&&b"__serve"[..]) && args.get(2) == Some(&image);
+        found.then(|| entry.file_name().to_string_lossy().into_owned())
+    })
 }
 
 /// How the script is told to end.
@@ -236,7 +288,7 @@ fn run_stuck(kind: &str, end: End) -> Option<(String, String, String)> {
             mount -t tmpfs none /var/tmp && mount --bind bin /usr/local/bin &&
                 mount --bind runuser \"$(command -v runuser)\" && [ -w /dev/fuse ] || exit
             touch namespace
-            (while [ ! -e /var/tmp/is-stuck ]; do sleep 0.1; done; sleep 0.5; touch is-stuck) &
+            (while [ ! -e /var/tmp/is-stuck ]; do sleep 0.1; done; touch is-stuck) &
             env -u SUDO_USER timeout --foreground -s KILL 60 bash repo/scripts/root-tests.sh log
             echo $? > status.new
             ls -d /var/tmp/asif-root-tests.* > left 2>/dev/null
