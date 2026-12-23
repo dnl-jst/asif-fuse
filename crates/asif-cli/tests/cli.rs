@@ -363,6 +363,37 @@ fn check_unreferenced_chunks_are_harmless_information() {
     assert!(r.out.contains("No problems found"), "{}", r.out);
 }
 
+/// Sixteen unreferenced chunks are listed; beyond that, only their number.
+#[test]
+fn check_lists_at_most_sixteen_unreferenced_chunks() {
+    let d = tmp();
+    for (count, tail) in [(16, ")"), (17, ", and 1 more)")] {
+        let mut b = ImageBuilder::new().full(0, &[1; CS]);
+        for _ in 0..count {
+            b.alloc_chunk();
+        }
+        let img = write_image(d.path(), &format!("{count}.asif"), &b.build());
+        let r = asif([OsStr::new("check"), img.as_os_str()]);
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        let line = r
+            .out
+            .lines()
+            .find(|l| l.starts_with("Unreferenced"))
+            .unwrap();
+        assert!(
+            line.starts_with(&format!("Unreferenced chunks: {count} (")),
+            "{line}"
+        );
+        let listed = line.split("numbers ").nth(1).unwrap();
+        assert_eq!(
+            listed.matches(", ").count(),
+            15 + usize::from(count > 16),
+            "{line}"
+        );
+        assert!(line.ends_with(tail), "{line}");
+    }
+}
+
 #[test]
 fn check_on_image_that_cannot_be_opened_fails_with_reason() {
     let d = tmp();
