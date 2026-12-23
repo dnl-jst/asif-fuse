@@ -189,3 +189,84 @@ Apple's tools also created three empty images (`--fs none`, 200 MB, 1 TB and a s
 - a size that is not a multiple of 512 is rounded down to whole sectors.
 
 Compared byte by byte with an image from `asif create` of the same size, the only differences were the two UUIDs and that entry of the first directory copy. `asif create` now writes the entry too, and `cargo test` compares every unused Apple image that it finds next to the repository (any ASIF file of four chunks, up to two directory levels down) with a new image that has the same size and UUIDs: they are identical. `asif create` still refuses sizes that are not a multiple of 512, and its message names the size Apple's tools would use instead.
+
+## More tests without root (Task 11)
+
+Everything in this section runs without root. The fuzzing, mutation and coverage runs were done on 2026-12-22 and 2026-12-23 on the system above (12 cores, 15 GB of memory), each in a `systemd-run --user --scope` with at most 6 GB of memory.
+
+### Differential, variants, stress, ext4
+
+- **Differential** (`crates/asif/tests/differential.rs`): the library and an independent reader, `asif_read.py` (kept next to the sample images, not in this repository), must agree on the state, the physical chunk and a SHA-256 of the content of chunks: every chunk of `klein.asif`, all allocated chunks and 1000 random empty chunks of `gross.asif`, and, in 50 random undamaged images of the test builder, every chunk with data, the first, the last and 50 others. Without the reader or `python3` the tests are reported as skipped.
+- **Variants** (`crates/asif/tests/variants.rs`): the random reading and writing tests compared with a model, with 4096-byte sectors, two chunk groups per table, Apple's 1 MiB chunks across two tables, and images of one sector, exactly one chunk and one chunk and one sector, in each of these geometries.
+- **Stress** (`crates/asif/tests/stress.rs`): eight threads write, read, discard and save at the same time, each in its own range. The ranges are not aligned to chunks, so neighbours share chunks, and they cross the border between two tables. Afterwards the content matches the model and `check` finds nothing. 5 seconds by default, longer with `ASIF_STRESS_SECS`.
+- **ext4** (`crates/asif-cli/tests/attach.rs`, `files_that_debugfs_places_in_ext4_survive_attaching_again` and `ext4_round_trip`): our layer under a file system other than APFS. An empty image is attached writable, gets `mkfs.ext4 -F`, `debugfs -w` places files in it with many small writes, it is detached, `asif check` finds nothing, and after attaching it again `e2fsck -fn` finds nothing and every file is byte-identical. Without the e2fsprogs tools the tests are reported as skipped.
+
+### Fuzzing
+
+Two targets in `fuzz/` (`cargo +nightly fuzz run <target>`; the corpus and findings stay out of the repository):
+
+- `open_read`: any bytes, or a small image of the test builder with damaged bytes and maybe cut short, are opened, checked and read. Never a panic, a hang or a huge allocation; where the check finds nothing wrong, reading works and chunks without data read as zeros.
+- `write_ops`: on a valid small image, or on one from `create`, up to 48 writes, discards, reads, saves, reopenings and failures of the simulated disk in any order. The content always matches a model, the check finds nothing wrong after saving, and after a failed operation every crash state that the simulated disk can produce opens, passes the check and keeps every sector that was not touched since the last save.
+
+| Target | Time | Runs | Result |
+|---|---|---|---|
+| `open_read` | 601 s | 345,412 (574/s) | no finding, at most 32 MB of memory |
+| `write_ops` | 602 s | 3,746 (6/s) | no finding, at most 455 MB of memory |
+
+`write_ops` is slow because every save runs the full check and every failure builds and checks crash states; `cargo fuzz` also builds with AddressSanitizer by default. A first run of `write_ops` reported a "slow unit" of 7198 s. The system journal shows that the computer was suspended for exactly that time (15:53:51 to 17:53:49); the input itself runs in about 0.2 s, so it was no finding.
+
+### Mutation testing
+
+`cargo mutants` (27.1) changes one operator, condition or return value at a time and runs the tests; a mutant that no test notices is "missed". A timeout counts as noticed.
+
+**Library (`crates/asif`)**, all 722 mutants: 666 caught, 7 timeouts, 35 that do not compile, 14 missed. Seven of the 14 were real gaps and are now caught by new tests (checked by running them again):
+
+| Mutant | New test |
+|---|---|
+| `header.rs`: block size check with `&&` instead of `\|\|` | `rejects_bad_sizes` now uses block sizes 0, 513 and 1000 with a chunk size that is a multiple of them, and requires the block size message |
+| `image.rs`: end of a sector run computed with `+` | `unallocated_sectors_of_a_partial_chunk_are_never_read`: the stored bytes of unallocated sectors are never read |
+| `write.rs`: "more than 1000 problems" at exactly 1000 | `problems_block_writable_open` with exactly 1000 problems |
+| `flush.rs`: offset of a changed bitmap sector (two mutants) | `short_chunk_states_in_the_second_sector_of_their_slice`: the states of the short last chunk cross a sector |
+| `flush.rs`: length of the directory copy (two mutants) | `directory_whose_last_entry_starts_a_sector`: 64 tables, so the last entry starts the second sector |
+
+The other seven cannot be told apart by any test:
+
+- `entry.rs` (two), `write.rs` `mark_allocated`, `storage.rs` `punch_hole`: `|` replaced by `^` where the two sides have no bit in common (status and chunk number, cleared and set state bits, two separate flags).
+- `check.rs` `count_absent`: `<` replaced by `<=` adds a count of 0 in the equal case.
+- `write.rs` `fill_up`: `<` replaced by `<=` sets the file length to the length it already has.
+- `storage.rs`: `sync_data` replaced by `Ok(())`. Only a power failure shows the difference. The order of writes and syncs is tested with the simulated disk (`crash.rs`), which records every sync.
+
+**Command line (`crates/asif-cli`)**: the modules whose behaviour can be judged without root: `output.rs`, `util.rs`, `gpt.rs`, `state.rs`, `create.rs`, `from_raw.rs`, `to_raw.rs`, `info.rs`, `check.rs` and `main.rs`. Each mutant first ran against the unit tests and `tests/cli.rs` (and `tests/mount.rs` for the first four); every mutant missed there ran again against all tests without root.
+
+| Modules | Mutants | Caught | Timeouts | Do not compile | Missed in the end |
+|---|---|---|---|---|---|
+| `output.rs`, `util.rs`, `gpt.rs`, `state.rs` | 408 | 351 | 1 | 46 | 10 |
+| `create.rs`, `from_raw.rs`, `to_raw.rs`, `info.rs`, `check.rs`, `main.rs` | 122 | 106 | 11 | 4 | 1 |
+
+New tests for the real gaps: the limits of a partition table (one usable block, 1024 entries, entries in the last block, a disk of two blocks); `--force` to a new name when a file gets there first or the rename fails; a target that is a symbolic link to itself or cannot be opened; descriptors of the state directory, its lock and claims are not inherited (`O_CLOEXEC`); neither claims nor records follow a planted symbolic link; a longer leftover temporary record; only the live session of the image counts as serving it; the mode in the message about an unsafe state directory; more than sixteen unreferenced chunks in `asif check`.
+
+The 11 that remain cannot be told apart, or only by timing:
+
+- Nine times `|` replaced by `^` where the two sides have no bit in common: open flags and modes in `state.rs` (`^` binds more tightly than `|`, so the value stays the same), the halves of `le64` in `gpt.rs`, the version bits of `random_uuid` after they were cleared.
+- `human_size`: the limit of the unit loop is never reached, as no `u64` reaches 1024 EiB.
+- `from_raw.rs`: where a write is cut at the end of an image chunk. A different cut writes the same bytes in other pieces.
+
+Not run: `attach.rs`, `serve.rs`, `fs.rs`, `mount.rs`, `mounts.rs`, `volume.rs` and `system.rs`. Most of what they do is only checked by the root tests (`scripts/root-tests.sh`), so a surviving mutant there cannot be judged without root, and their tests without root take about 150 s per mutant, which would have meant more than 12 hours for their roughly 740 mutants.
+
+### Coverage
+
+`cargo llvm-cov --workspace` without root, on the tree of commit 17aa20c (the counts include the unit tests inside the source files):
+
+| Crate | Lines | Not run | Covered |
+|---|---|---|---|
+| `asif` | 1945 | 52 | 97.3% |
+| `asif-cli` | 7969 | 318 | 96.0% |
+| Together | 9914 | 370 | 96.3% |
+
+What is not run, grouped:
+
+- **Checks that cannot fail after earlier checks** (most of the library's 52 lines): overflow checks behind values that the header and the geometry have already limited (chunks of at most 64 MiB, a bounded number of sectors), "partial chunk without bitmap chunk" and "without table" where the table was already validated, a poisoned lock, which needs a panic while it is held.
+- **Paths that need root**: block devices as source (`from_raw.rs`), real loop devices and kernel mounts (`mount.rs`, `mounts.rs`, `system.rs`), the APFS driver. These are run by `scripts/root-tests.sh`, see above.
+- **Failures of the system that tests do not provoke**: a failed write, sync or rename of the output, `getrandom`, installing a signal handler, reading the mount table or `/proc`, a closed standard output in some places.
+- **Races**: a source that changes its size between two checks, a file that appears between the last check and the rename, a server that ends while it is asked.
+- **Test code**: messages of assertions that hold, and branches that report a skipped test (no holes in the temporary directory, `mkfs.apfs` missing, permissions that root ignores).
