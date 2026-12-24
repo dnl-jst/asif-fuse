@@ -2655,8 +2655,10 @@ fn a_failure_recorded_for_another_directory_is_shown_when_the_image_is_attached_
     let f = fixture!();
     let faulty = FaultyDisk::new(writable_image());
     let (_, disk) = f.attach_writable(&faulty.image);
-    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    // Not later: another test starting a program closes a copy of the file, and the periodic save
+    // may come as well. Either saves the changes before syncs fail, and no failure is recorded.
     faulty.fail_syncs();
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
     drop(disk);
     fusermount(&["-u"], &f.mnt);
     wait_until("the server ends", || servers_below(&f.root).is_empty());
@@ -2701,9 +2703,9 @@ fn unmount_waits_for_a_slow_save_and_says_so() {
     let Some(f) = Fixture::alone() else { return };
     let faulty = FaultyDisk::new(writable_image());
     let (_, disk) = f.attach_writable(&faulty.image);
-    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
     // Longer than a server may take to react. This is the periodic save, so the server itself is
-    // busy when the request to stop arrives.
+    // busy when the request to stop arrives. Set up before the change: a save in between would
+    // leave nothing for it. The server saves only what has changed.
     let (saving, at_save) = mpsc::channel();
     let mut slept = false;
     faulty.storage.fail_if(move |op| {
@@ -2713,6 +2715,7 @@ fn unmount_waits_for_a_slow_save_and_says_so() {
         }
         None
     });
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
     at_save.recv_timeout(PATIENCE).unwrap();
     // Closing has to wait for the save as well.
     let closing = std::thread::spawn(move || drop(disk));
@@ -2832,7 +2835,7 @@ fn unmount_without_record_waits_for_a_slow_save() {
     let faulty = FaultyDisk::new(writable_image());
     let (_, disk) = f.attach_writable(&faulty.image);
     fs::remove_file(f.state_files().remove(0)).unwrap();
-    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    // Before the change: a save in between would leave nothing for it.
     let (saving, at_save) = mpsc::channel();
     let mut slept = false;
     faulty.storage.fail_if(move |op| {
@@ -2842,6 +2845,7 @@ fn unmount_without_record_waits_for_a_slow_save() {
         }
         None
     });
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
     let closing = std::thread::spawn(move || drop(disk));
     at_save.recv_timeout(PATIENCE).unwrap();
     std::thread::sleep(Duration::from_millis(200));
