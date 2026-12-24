@@ -163,7 +163,7 @@ jobs:
         run: >-
           docker run --rm --volume "$PWD:/repo:ro" --workdir /repo --entrypoint shellcheck
           "$ACTIONLINT" scripts/container-tests.sh scripts/release-check.sh
-          packaging/containers/install-rust.sh
+          packaging/containers/install-rust.sh ci/*.sh
 
   containers:
     name: containers (${{ matrix.name }})

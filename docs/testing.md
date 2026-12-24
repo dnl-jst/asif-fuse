@@ -62,6 +62,24 @@ cargo mutants --workspace --file crates/asif-cli/src/gpt.rs
 git diff main... > changes.diff && cargo mutants --workspace --in-diff changes.diff
 ```
 
+**Round trip on macOS** (GitHub Actions only, `.github/workflows/macos-roundtrip.yml`; see
+[Round trip on macOS in CI](#round-trip-on-macos-in-ci)). Runs on its own on pushes to `main`,
+on pull requests that change `crates/**` or `ci/**`, and monthly; by hand with the GitHub CLI:
+
+```sh
+gh workflow run macos-roundtrip.yml                              # macos-26
+gh workflow run macos-roundtrip.yml -f macos_runner=macos-27     # another macOS runner label
+gh workflow run macos-roundtrip.yml -f corrupt=true              # control test: must fail
+```
+
+The Linux part runs locally too, given images from a Mac in `DIR/apple`; the header of
+`ci/modify-linux.sh` explains the steps. `module` and `files` need sudo:
+
+```sh
+cargo build --release --locked
+for step in raw block new tools check; do ci/modify-linux.sh "$step" target/roundtrip; done
+```
+
 **Coverage** (`cargo install cargo-llvm-cov`, and `rustup component add llvm-tools-preview`):
 
 ```sh
@@ -258,6 +276,59 @@ Apple's tools also created three empty images (`--fs none`, 200 MB, 1 TB and a s
 - a size that is not a multiple of 512 is rounded down to whole sectors.
 
 Compared byte by byte with an image from `asif create` of the same size, the only differences were the two UUIDs and that entry of the first directory copy. `asif create` now writes the entry too, and `cargo test` compares every unused Apple image that it finds next to the repository (any ASIF file of four chunks, up to two directory levels down) with a new image that has the same size and UUIDs: they are identical. `asif create` still refuses sizes that are not a multiple of 512, and its message names the size Apple's tools would use instead.
+
+## Round trip on macOS in CI
+
+`.github/workflows/macos-roundtrip.yml` repeats the check [on a Mac](#on-a-mac) automatically,
+with GitHub's macOS runners. Three jobs, connected by artifacts that hold only artificial data
+(random bytes and generated text) and are kept for one day:
+
+1. **create** (`macos-26`, `ci/make-fixtures-macos.sh`): Apple's `diskutil image create blank
+   --format ASIF` creates `apple-files` (256 MB, APFS: random data, 300 small files, empty files,
+   accented names, symbolic links, a deep directory), `apple-deleted` (the same, plus files that
+   were written and deleted again), `apple-large` (500 GB nominal size, APFS) and `apple-blank`
+   (136 GB nominal size, `--fs none`). For each APFS image a list of the checksums of all files,
+   checked again after mounting a second time, and for the two small ones Apple's conversion to
+   RAW.
+2. **linux** (`ubuntu-24.04`, `ci/modify-linux.sh`, one step each):
+   - `raw`: `asif to-raw` of Apple's images is byte-identical to Apple's RAW conversion.
+   - `block`, without APFS and without root: through `asif attach --experimental-write`,
+     patterns are written into a copy of `apple-blank` (aligned and unaligned), ranges discarded
+     (whole chunks and parts of one), the last sectors written and the last one discarded, and
+     ranges written across the end of the first table (126 GiB) and behind it, so that the image
+     gets a second table. The same operations on a sparse file give the expected content; `asif
+     to-raw` must match it, and its checksum goes to macOS.
+   - `new`: `asif create` of 64 MiB with patterns the same way; `asif from-raw` of Apple's RAW
+     conversion of `apple-files` (the round trip back through `asif to-raw` is compared with
+     `cmp`), whose files must then be Apple's.
+   - `tools` and `module`: mkfs.apfs of apfsprogs (commit `3721463`, v0.2.1) and the kernel
+     module linux-apfs-rw (commit `80f5db0`, v0.3.22) are built from source for the runner. If
+     the module cannot be built or loaded for the runner's kernel, this step fails on its own;
+     the file level is skipped, and the other images still go to macOS.
+   - `files`, with `sudo asif mount --experimental-write`: in copies of the three APFS images
+     from macOS, a file is appended to, a range inside another overwritten, a file and a
+     directory with an accented name renamed, 50 files deleted, one truncated, one empty file
+     filled, and a directory of new files of all kinds added; `asif create --apfs` of 300 MiB
+     gets the same new files. A new list of checksums for each, compared on a read-only mount.
+   - `check`: `asif check` of every image, Apple's and Linux's.
+3. **verify** (`macos-26`, `ci/verify-macos.sh`): `diskutil image info` of every image. For the
+   images without a file system and for the one from `from-raw`, Apple's view of the whole
+   content must have the recorded checksum: through `diskutil image create from --format RAW` up
+   to 8 GiB; the 136 GB image would not fit on the runner's disk as a raw file, so it is
+   attached and its disk device read instead. Every APFS image, including those created on
+   Linux, is mounted with `diskutil image attach`: all checksums, `diskutil verifyVolume`, then
+   macOS writes 22 files, ejects, mounts again, and all checksums, its own included, and
+   `diskutil verifyVolume` must pass again.
+
+The runner label of both macOS jobs is an input of the manual run (default `macos-26`), so a new
+macOS release can be tried without changing the file. The monthly run shows changes of the
+runners, such as a new kernel for which linux-apfs-rw does not build.
+
+**Control test:** with the input `corrupt` (`gh workflow run macos-roundtrip.yml -f
+corrupt=true`) the Linux job changes one byte of `linux-blank` through `asif attach` after its
+checksum was recorded (`ci/modify-linux.sh corrupt`). `asif check` still passes, since the
+structure is intact, but **verify must fail** with a wrong content checksum for `linux-blank`.
+A run with `corrupt` that passes means the round trip checks nothing.
 
 ## More tests without root (Task 11)
 
