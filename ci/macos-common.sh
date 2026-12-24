@@ -19,9 +19,23 @@ attach_image() {
     DISK=
     VOLUME=
     volumes > "$scratch/volumes-before"
-    if ! log=$(diskutil image attach "$image" 2>&1); then
-        printf '%s\n' "$log" >&2
-        return 1
+    if [ "$want" = volume ]; then
+        if ! log=$(diskutil image attach "$image" 2>&1); then
+            printf '%s\n' "$log" >&2
+            return 1
+        fi
+    else
+        # Without a file system `diskutil image attach` refuses: "Disk Image has no mountable file
+        # system". Which option attaches without mounting is not documented anywhere we found, so
+        # try diskutil's and then hdiutil's, and show diskutil's help if the first one fails.
+        if ! log=$(diskutil image attach --noMount "$image" 2>&1); then
+            printf 'diskutil image attach --noMount: %s\n' "$log" >&2
+            diskutil image attach --help >&2 2>&1 || true
+            if ! log=$(hdiutil attach -nomount "$image" 2>&1); then
+                printf 'hdiutil attach -nomount: %s\n' "$log" >&2
+                return 1
+            fi
+        fi
     fi
     printf '%s\n' "$log"
     DISK=$(awk 'match($0, /\/dev\/disk[0-9]+/) { print substr($0, RSTART, RLENGTH); exit }' <<< "$log")

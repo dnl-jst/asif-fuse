@@ -237,6 +237,9 @@ change_files() {
     pattern middle 100000 | dd of="$dir/random.bin" bs=1000 seek=3001 conv=notrunc status=none
     mv -- "$dir/small/f300.txt" "$dir/nested/moved.txt"
     mv -- "$dir/naïve café" "$dir/naïve café renamed"
+    # The link into the renamed directory would dangle: point it to the new name.
+    rm -- "$dir/nested/link-to-accented"
+    ln -s "../naïve café renamed/crème brûlée.txt" "$dir/nested/link-to-accented"
     for i in $(seq 10 59); do rm -- "$dir/small/f$i.txt"; done
     : > "$dir/small/f100.txt"
     echo "no longer empty" > "$dir/empty/e1"
@@ -254,9 +257,11 @@ add_files() {
     ln -s random.bin "$dir/link-to-random"
 }
 
-# finish NAME: record the checksums, unmount, and compare them on a read-only mount.
+# finish NAME: record the checksums, unmount, and compare them on a read-only mount. The list
+# only goes to macOS when it is complete: a partial one would pass there.
 finish() {
-    volume_sums > "$out/$1.sha256"
+    volume_sums > "$work/sums"
+    mv -- "$work/sums" "$out/$1.sha256"
     unmount_image
     mount_image "$out/$1.asif"
     volume_sums | cmp - "$out/$1.sha256" || die "$1: checksums differ after mounting again"
