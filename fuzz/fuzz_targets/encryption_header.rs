@@ -2,7 +2,7 @@
 //! allocation. A header that parses serializes to bytes that parse to the same header.
 #![no_main]
 
-use asif::encrypted::{EncryptionHeader, Keys, PassphraseEntry};
+use asif::encrypted::{EncryptionHeader, PassphraseEntry, unlock};
 use libfuzzer_sys::fuzz_target;
 
 /// A valid 16 KiB header from the first bytes of `data`, then damaged at the offsets the rest of
@@ -49,5 +49,5 @@ fuzz_target!(|data: &[u8]| {
     for entry in &mut header.passphrases {
         entry.iterations = entry.iterations.min(16);
     }
-    let _ = Keys::unlock(&header, b"x");
+    let _ = unlock(&header, b"x");
 });
