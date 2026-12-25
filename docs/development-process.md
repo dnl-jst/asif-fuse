@@ -66,7 +66,7 @@ code from AGPL-licensed projects such as Dissect were used. Details:
 Encrypted images were added on 2026-12-25, again from the outside only:
 
 1. **Samples.** On a Mac, `diskutil image create blank --encrypt --stdinpassphrase` made small
-   images with test passphrases (empty, with a data pattern, with APFS), and macOS converted
+   images (empty, with a data pattern, with APFS) with test passphrases, and macOS converted
    them to RAW files. `diskutil image info` gave the cipher, key size and UUID.
 2. **Hypothesis and spike.** The container around the ASIF file is the `encrcdsa` version 2 of
    encrypted DMG images, whose layout others have documented publicly. A throwaway script
@@ -113,9 +113,8 @@ result is recorded in [testing.md](testing.md); this is only the overview.
   the 32 lines of the library that `cargo llvm-cov --show-missing-lines` names as not run (its
   summary counts 51; the difference was not investigated).
 
-Not done yet: an automated round trip on macOS in CI (Task 12), tests on other distributions
-in containers (Task 14), mutation testing of the server, FUSE and mount code, reading what the
-Mac wrote back through APFS on Linux, and human code review.
+Not done yet: mutation testing of the server, FUSE and mount code, reading what the Mac wrote
+back through APFS on Linux, and human code review.
 
 ## Problems that reviews and tests found
 

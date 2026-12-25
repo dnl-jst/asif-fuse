@@ -281,6 +281,8 @@ The root tests for encrypted images have not been run yet either
   to the end, without one trailing newline. With `create` and `from-raw` the option needs
   `--encrypt`, and the passphrase is not asked for twice.
 - It is never taken from the command line or the environment.
+- Empty passphrases are refused. A new passphrase typed on a terminal may not contain control
+  characters (Tab included); one from standard input is taken as given.
 - Passphrases are compared byte for byte, without Unicode normalisation, like macOS does it. A
   letter with an accent that is composed differently (NFC and NFD) does not match. Typed text
   is usually composed (NFC) on both systems.
@@ -306,9 +308,10 @@ asif to-raw --stdin-passphrase secret.asif disk.raw < passphrase-file
 - **Swap and kernel caches are outside asif's control.** Decrypted data passes through the
   kernel's page cache and, for `mount`, the loop device and the APFS driver, and any of it can
   end up in swap, as can the keys. Use encrypted swap (or none) if that matters.
-- New images get their key from your passphrase with 300 000 iterations of PBKDF2, a number
-  in the range macOS uses (macOS adjusts it to the computer). This slows down guessing, but
-  does not make a weak passphrase strong.
+- New images get random keys; they are stored in the header, encrypted with a key derived from
+  your passphrase with 300 000 iterations of PBKDF2, a number in the range macOS uses (macOS
+  adjusts it to the computer). This slows down guessing, but does not make a weak passphrase
+  strong.
 
 ## Writing (experimental)
 

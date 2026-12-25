@@ -158,6 +158,9 @@ calibrates the count to the machine; a fixed value is simpler and in the same ra
   holds the keys in zeroizing memory, disables core dumps for itself (`RLIMIT_CORE` 0) and, where
   allowed, locks the key pages (`mlock`; failure is not an error). The command zeroizes its copy
   after the hand-over. Everything else about the server (records, unmount, saving) is unchanged.
+
+  *Implementation note: not done — mlock needs unsafe code, which the project forbids; core dumps are switched off instead (see README).*
+
 - **Unmount, state, status files** do not need the passphrase and never contain key material.
 
 ## Tests
@@ -195,6 +198,8 @@ calibrates the count to the machine; a fixed value is simpler and in the same ra
 - Decrypted data passes through the kernel's page cache and, for `mount`, the loop device and the
   APFS driver; any of it can end up in swap. Only the keys are locked in memory. Use encrypted
   swap (or none) if that matters.
+
+  *Implementation note: not done — mlock needs unsafe code, which the project forbids; core dumps are switched off instead (see README).*
 
 ## Documentation
 
