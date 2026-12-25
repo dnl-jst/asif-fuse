@@ -74,12 +74,18 @@ pub fn unlock(header: &EncryptionHeader, passphrase: &[u8]) -> Result<Keys, Erro
     header
         .passphrases
         .iter()
-        .filter(|entry| (1..=MAX_ITERATIONS).contains(&entry.iterations))
+        .filter(|entry| tried(entry))
         .find_map(|entry| {
             let kek = kek(passphrase, &entry.salt, entry.iterations);
             unwrap(&kek, &entry.wrap_iv, &entry.wrapped)
         })
         .ok_or(Error::WrongPassphrase)
+}
+
+/// Whether [`unlock`] tries `entry`: only with an iteration count [`EncryptionHeader::parse`]
+/// accepts.
+fn tried(entry: &PassphraseEntry) -> bool {
+    (1..=MAX_ITERATIONS).contains(&entry.iterations)
 }
 
 /// The random values of a new header; given by the caller only in tests.
@@ -295,24 +301,37 @@ pub(crate) mod tests {
     #[test]
     fn unlock_skips_entries_with_iteration_counts_parse_refuses() {
         let (mut header, keys) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
-        let mut slow = header.passphrases[0].clone();
-        // Would take hours if it were tried; 0 lies outside the range as well.
-        slow.iterations = u32::MAX;
-        let mut zero = header.passphrases[0].clone();
+        let with = |iterations| PassphraseEntry {
+            iterations,
+            ..header.passphrases[0].clone()
+        };
+        // The filter itself, at the limits: what would take hours is never tried.
+        for (iterations, expected) in [
+            (0, false),
+            (1, true),
+            (MAX_ITERATIONS, true),
+            (MAX_ITERATIONS + 1, false),
+            (u32::MAX, false),
+        ] {
+            assert_eq!(tried(&with(iterations)), expected, "{iterations}");
+        }
+        // And `unlock` applies it, shown with a count that is quick to try: PBKDF2 with 0
+        // rounds equals 1 round, so this entry, wrapped with 1 round and stored with 0, would
+        // unlock if it were tried.
+        let (mut one, _) = new_header_with(b"pw", 1, fixed_secrets()).unwrap();
+        assert!(unlock(&one, b"pw").is_ok());
+        let mut zero = one.passphrases.remove(0);
         zero.iterations = 0;
-        header.passphrases.insert(0, slow.clone());
         header.passphrases.insert(0, zero.clone());
-        let start = std::time::Instant::now();
         assert_eq!(
             *unlock(&header, b"pw").unwrap().to_bytes(),
             *keys.to_bytes()
         );
-        header.passphrases = vec![slow, zero];
+        header.passphrases = vec![zero];
         assert!(matches!(
             unlock(&header, b"pw"),
             Err(Error::WrongPassphrase)
         ));
-        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]

@@ -238,8 +238,9 @@ impl<S: Storage> EncryptedStorage<S> {
         Ok(())
     }
 
-    /// Write encrypted zero blocks over `from..to`, both multiples of 512. The caller holds
-    /// `resize`.
+    /// Write zeros over `from..to`, in pieces of at most [`SEGMENT`] bytes; blocks only partly
+    /// covered keep their other bytes. Nothing happens if `to <= from`. The caller holds `resize`;
+    /// blocks at or past `len` count as zeros.
     fn write_zeros(&self, from: u64, to: u64, len: u64) -> io::Result<()> {
         let zeros = vec![0; to.saturating_sub(from).min(SEGMENT as u64) as usize];
         let mut pos = from;
@@ -336,15 +337,7 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
     fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
         let _resize = self.shared();
         let size = self.payload_len()?;
-        let end = off.saturating_add(len).min(size);
-        let zeros = vec![0; end.saturating_sub(off).min(SEGMENT as u64) as usize];
-        let mut pos = off;
-        while pos < end {
-            let n = (end - pos).min(SEGMENT as u64);
-            self.write_blocks(&zeros[..n as usize], pos, size)?;
-            pos += n;
-        }
-        Ok(())
+        self.write_zeros(off, off.saturating_add(len).min(size), size)
     }
 }
 
@@ -633,6 +626,66 @@ mod tests {
         });
         assert_eq!(read(&s, 7 * 512, 8), vec![999u32 as u8; 8]);
         assert_eq!(read(&s, 7 * 512 + 8, 504), vec![0; 504]);
+    }
+
+    #[test]
+    fn concurrent_extenders_keep_each_others_blocks() {
+        const THREADS: u64 = 6;
+        const ROUNDS: u64 = 60;
+        /// Block 4 onwards: block `4 + round * THREADS + thread` belongs to `thread`.
+        const FIRST: u64 = 4;
+        let (s, _) = empty();
+        s.set_len(FIRST * B).unwrap();
+        let data = |thread: u64, round: u64| pattern(100, (thread * ROUNDS + round) as u8);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let rmw_rounds = std::thread::scope(|scope| {
+            let (s, done) = (&s, &done);
+            let rmw = scope.spawn(move || {
+                // Meanwhile, read-modify-write inside the payload.
+                let mut round = 0u32;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) || round < 100 {
+                    s.write_all_at(&[round as u8 | 1; 3], B + 200).unwrap();
+                    round += 1;
+                }
+                round
+            });
+            let writers: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    scope.spawn(move || {
+                        for round in 0..ROUNDS {
+                            let block = FIRST + round * THREADS + thread;
+                            // Inside the block, so its head and tail are kept zeros.
+                            s.write_all_at(&data(thread, round), block * B + 7).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            rmw.join().unwrap()
+        });
+        let end = FIRST + ROUNDS * THREADS;
+        assert_eq!(s.len().unwrap(), end * B);
+        for round in 0..ROUNDS {
+            for thread in 0..THREADS {
+                let block = FIRST + round * THREADS + thread;
+                let got = read(&s, block * B, BLOCK);
+                assert_eq!(got[..7], [0; 7], "block {block}");
+                assert!(
+                    got[7..107] == data(thread, round),
+                    "block {block} lost its data"
+                );
+                assert!(got[107..].iter().all(|&x| x == 0), "block {block}");
+            }
+        }
+        let first = read(&s, 0, FIRST as usize * BLOCK);
+        let last = (rmw_rounds - 1) as u8 | 1;
+        assert_eq!(first[BLOCK + 200..BLOCK + 203], [last; 3]);
+        let mut zeros = first.clone();
+        zeros[BLOCK + 200..BLOCK + 203].fill(0);
+        assert!(zeros.iter().all(|&x| x == 0));
     }
 
     #[test]
