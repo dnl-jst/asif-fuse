@@ -19,4 +19,4 @@ pub use error::Error;
 pub use geometry::{Geometry, Slot};
 pub use header::Header;
 pub use image::Image;
-pub use storage::{FileStorage, Storage};
+pub use storage::{AnyStorage, FileStorage, Storage};

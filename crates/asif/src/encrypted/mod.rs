@@ -11,9 +11,11 @@
 
 mod header;
 mod keys;
+mod storage;
 
 pub use header::{EncryptionHeader, PassphraseEntry};
 pub use keys::{Keys, new_header, unlock};
+pub use storage::EncryptedStorage;
 
 /// The first eight bytes of an encrypted image.
 pub const MAGIC: &[u8; 8] = b"encrcdsa";

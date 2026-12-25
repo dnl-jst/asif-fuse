@@ -39,13 +39,11 @@ impl Keys {
     }
 
     /// The AES-256 key of the payload.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn aes_key(&self) -> &[u8; 32] {
         &self.aes
     }
 
     /// The HMAC-SHA1 key the IV of each payload block is derived from.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn hmac_key(&self) -> &[u8; 20] {
         &self.hmac
     }
