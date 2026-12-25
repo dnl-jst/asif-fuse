@@ -60,10 +60,12 @@ The release workflow (`.github/workflows/release.yml`) runs for every pushed tag
 3. `build`: on x86_64 and on aarch64 runners, `scripts/container-tests.sh package` builds a
    static (musl) binary and from it a tarball, a `.deb` and an `.rpm`;
    `scripts/container-tests.sh install` installs both packages on Debian stable and oldstable,
-   Ubuntu LTS, Fedora and openSUSE Leap and runs `asif`. Each file gets a build provenance
-   attestation.
-4. `release`: only if all of that passed, a **draft** release with the six files and
-   `SHA256SUMS`. This is the only job with permission to write to the repository.
+   Ubuntu LTS, Fedora and openSUSE Leap and runs `asif`.
+4. `attest`: only after `tests` and `build` have passed, each of the six files gets a build
+   provenance attestation. They are public at once, so a failing tag gets none.
+5. `release`: only if all of that passed, a **draft** release with the six files and
+   `SHA256SUMS`, marked as a pre-release if the tag has a pre-release suffix (`v0.2.0-rc.1`).
+   This is the only job with permission to write to the repository.
 
 Nothing is published to crates.io or the AUR automatically.
 
