@@ -13,6 +13,8 @@
 #   - with NAME.sha256: mounted with `diskutil image attach`, `diskutil verifyVolume` and every
 #     checksum must pass; then macOS writes more files, ejects, mounts again and checks everything
 #     again, its own files included.
+# Every image that ci/modify-linux.sh must deliver has to be there (EXPECTED_IMAGES in
+# ci/macos-common.sh): a step that failed under Linux must not make the check smaller.
 # Every image is checked even after a failure; the exit status is 1 if anything failed.
 set -uo pipefail
 unset CDPATH
@@ -147,6 +149,14 @@ for image in "$dir"/*.asif; do
     if [ -f "$dir/$name.sha256" ]; then check_files "$image" "$name"; fi
 done
 [ "$found" -gt 0 ] || bad "no images in $dir"
+echo
+echo "== expected from Linux"
+missing=$(missing_from "$dir")
+if [ -z "$missing" ]; then
+    ok "all images and lists are there"
+else
+    while IFS= read -r file; do bad "missing: $file"; done <<< "$missing"
+fi
 echo
 echo "== $found images: $passed passed, $failed failed"
 [ "$failed" = 0 ]

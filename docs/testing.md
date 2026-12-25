@@ -73,11 +73,12 @@ gh workflow run macos-roundtrip.yml -f corrupt=true              # control test:
 ```
 
 The Linux part runs locally too, given images from a Mac in `DIR/apple`; the header of
-`ci/modify-linux.sh` explains the steps. `module` and `files` need sudo:
+`ci/modify-linux.sh` explains the steps. `tools`, `module` and `files` need sudo; `tools`
+installs `/usr/sbin/mkfs.apfs`, so run those three only on a throwaway system:
 
 ```sh
 cargo build --release --locked
-for step in raw block new tools check; do ci/modify-linux.sh "$step" target/roundtrip; done
+for step in raw block new check; do ci/modify-linux.sh "$step" target/roundtrip; done
 ```
 
 **Coverage** (`cargo install cargo-llvm-cov`, and `rustup component add llvm-tools-preview`):
@@ -302,7 +303,10 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
      conversion of `apple-files` (the round trip back through `asif to-raw` is compared with
      `cmp`), whose files must then be Apple's.
    - `tools` and `module`: mkfs.apfs of apfsprogs (commit `3721463`, v0.2.1) and the kernel
-     module linux-apfs-rw (commit `80f5db0`, v0.3.22) are built from source for the runner. If
+     module linux-apfs-rw (commit `80f5db0`, v0.3.22) are built from source for the runner.
+     mkfs.apfs is installed as `/usr/sbin/mkfs.apfs`, since asif looks for programs only in
+     `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin`; Ubuntu 24.04's own package is a snapshot from
+     2023. If
      the module cannot be built or loaded for the runner's kernel, this step fails on its own;
      the file level is skipped, and the other images still go to macOS.
    - `files`, with `sudo asif mount --experimental-write`: in copies of the three APFS images
@@ -318,7 +322,9 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
    attached and its disk device read instead. Every APFS image, including those created on
    Linux, is mounted with `diskutil image attach`: all checksums, `diskutil verifyVolume`, then
    macOS writes 22 files, ejects, mounts again, and all checksums, its own included, and
-   `diskutil verifyVolume` must pass again.
+   `diskutil verifyVolume` must pass again. All seven images that the Linux job must deliver,
+   with their lists, have to be there; one missing (because a step under Linux failed) fails
+   verify too, instead of making the check smaller.
 
 The runner label of both macOS jobs is an input of the manual run (default `macos-26`), so a new
 macOS release can be tried without changing the file. The monthly run shows changes of the

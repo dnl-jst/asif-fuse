@@ -76,3 +76,24 @@ volume_sums() {
         -o \( -type f -o -type l \) ! -name .DS_Store -print0 |
         LC_ALL=C sort -z | xargs -0 shasum -a 256)
 }
+
+# The images that ci/modify-linux.sh must deliver, each with what is compared on macOS: raw
+# (NAME.raw-sha256, the whole content), files (NAME.sha256, the files on its volume) or both.
+EXPECTED_IMAGES="apple-blank-linux:raw linux-blank:raw linux-from-raw:raw,files
+    apple-files-linux:files apple-deleted-linux:files apple-large-linux:files linux-apfs:files"
+
+# missing_from DIR: the name of each expected file that DIR lacks, one per line; nothing if it
+# has them all. Without its image, the lists of an image are not named.
+missing_from() {
+    local entry name kinds
+    for entry in $EXPECTED_IMAGES; do
+        name=${entry%%:*}
+        kinds=,${entry#*:},
+        if [ ! -f "$1/$name.asif" ]; then
+            echo "$name.asif"
+            continue
+        fi
+        case $kinds in *,raw,*) [ -f "$1/$name.raw-sha256" ] || echo "$name.raw-sha256" ;; esac
+        case $kinds in *,files,*) [ -f "$1/$name.sha256" ] || echo "$name.sha256" ;; esac
+    done
+}

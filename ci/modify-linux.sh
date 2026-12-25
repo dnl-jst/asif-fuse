@@ -14,7 +14,9 @@
 #   block    write patterns into apple-blank through `asif attach --experimental-write`, discard
 #            ranges, write its last sectors and behind the first table (no root)
 #   new      `asif create` and patterns; `asif from-raw` of Apple's RAW conversion (no root)
-#   tools    build mkfs.apfs of apfsprogs at a fixed commit (no root)
+#   tools    build mkfs.apfs of apfsprogs at a fixed commit and install it as /usr/sbin/mkfs.apfs
+#            (sudo): asif looks up programs only in /usr/sbin, /usr/bin, /sbin and /bin, never in
+#            PATH. Ubuntu 24.04's package apfsprogs is a snapshot from 2023, older than v0.2.1.
 #   module   build the kernel module linux-apfs-rw at a fixed commit and load it (sudo)
 #   files    change, rename, delete and add files with `asif mount --experimental-write` in
 #            Apple's APFS images and in a new image of `asif create --apfs` (sudo; needs
@@ -192,9 +194,13 @@ fetch() {
 step_tools() {
     fetch https://github.com/linux-apfs/apfsprogs "$APFSPROGS_COMMIT" "$tools/apfsprogs"
     make -s -C "$tools/apfsprogs/mkapfs"
-    mkdir -p "$tools/bin"
-    cp -- "$tools/apfsprogs/mkapfs/mkapfs" "$tools/bin/mkfs.apfs"
-    "$tools/bin/mkfs.apfs" -v
+    if [ -e /usr/sbin/mkfs.apfs ]; then
+        cmp -s -- "$tools/apfsprogs/mkapfs/mkapfs" /usr/sbin/mkfs.apfs ||
+            die "a different /usr/sbin/mkfs.apfs is installed already"
+    else
+        sudo install -m 755 -- "$tools/apfsprogs/mkapfs/mkapfs" /usr/sbin/mkfs.apfs
+    fi
+    /usr/sbin/mkfs.apfs -v
 }
 
 step_module() {
@@ -271,8 +277,7 @@ finish() {
 
 step_files() {
     local name
-    PATH=$tools/bin:$PATH
-    command -v mkfs.apfs > /dev/null || die "mkfs.apfs is missing; run the step tools first"
+    [ -x /usr/sbin/mkfs.apfs ] || die "/usr/sbin/mkfs.apfs is missing; run the step tools first"
     for name in apple-files apple-deleted apple-large; do
         cp -- "$apple/$name.asif" "$out/$name-linux.asif"
         mount_image "$out/$name-linux.asif" --experimental-write
