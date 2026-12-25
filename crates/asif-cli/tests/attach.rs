@@ -9,7 +9,7 @@ mod common;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{
     DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink,
@@ -1006,9 +1006,64 @@ fn killed_server_does_not_block_a_new_attach() {
     f.assert_nothing_left();
 }
 
+/// Unmounts with `fusermount3` behind the back of `asif`. In CI an unmount right after a file was
+/// closed has twice failed as busy although no process of ours had anything open there (see
+/// [`holders`]), so a busy mount is tried again for a while, and each try is reported.
 fn fusermount(args: &[&str], dir: &Path) {
-    let s = Command::new("fusermount3").args(args).arg(dir).run_status();
-    assert!(s.unwrap().success());
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let o = Command::new("fusermount3")
+            .env("LC_ALL", "C")
+            .args(args)
+            .arg(dir)
+            .run_output()
+            .unwrap();
+        if o.status.success() {
+            return;
+        }
+        let err = String::from_utf8_lossy(&o.stderr);
+        let busy = err.contains("Device or resource busy");
+        assert!(busy && Instant::now() < deadline, "{err}");
+        let found = holders(dir);
+        let _ = writeln!(
+            std::io::stderr(),
+            "note: {} was busy, trying again; open there: {found:?}",
+            dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The processes that we can see with a file, working directory or root below `dir`.
+fn holders(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for p in procs.flatten() {
+        let pid = p.path();
+        if !p.file_name().as_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let comm = fs::read_to_string(pid.join("comm")).unwrap_or_default();
+        let fds = fs::read_dir(pid.join("fd")).into_iter().flatten().flatten();
+        let links = fds
+            .map(|e| e.path())
+            .chain([pid.join("cwd"), pid.join("root")]);
+        for link in links {
+            if let Ok(target) = fs::read_link(&link)
+                && target.starts_with(dir)
+            {
+                found.push(format!(
+                    "{} ({}): {}",
+                    link.display(),
+                    comm.trim(),
+                    target.display()
+                ));
+            }
+        }
+    }
+    found
 }
 
 #[test]
