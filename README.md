@@ -84,8 +84,9 @@ tested with the real driver.
 
 ## Installation
 
-From the first [release](https://github.com/dnl-jst/asif-fuse/releases) on, each release has
-static binaries for x86_64 and aarch64 (they run on any Linux distribution) and packages built
+There is no release yet; until the first one, build from source (see "From source" below). From
+the first [release](https://github.com/dnl-jst/asif-fuse/releases) on, each release has static
+binaries for x86_64 and aarch64 (they run on any Linux distribution) and packages built
 from them. The packages contain the program, man pages (`man asif`), completions for bash, zsh
 and fish, the license and this README. They depend on `fuse3`, util-linux (on Debian and Ubuntu
 also `mount`) and `kmod`; the APFS driver and apfsprogs are only recommended or suggested, under
@@ -126,17 +127,19 @@ from source for `asif mount`.
 
 ### Arch Linux
 
-The package `asif-fuse` in the AUR builds the release from source, for example:
+asif-fuse is not in the AUR yet; a package there may follow after the first release. Until this
+README links to it, an AUR package of that name is not from this project. From the first release
+on, [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) in this repository builds the release from
+source:
 
 ```sh
-git clone https://aur.archlinux.org/asif-fuse.git
-cd asif-fuse
+git clone https://github.com/dnl-jst/asif-fuse.git
+cd asif-fuse/packaging/aur
 makepkg -si
 ```
 
 The optional dependencies are `linux-apfs-rw-dkms` and `apfsprogs` from `extra` and
-`apfs-fuse-git` from the AUR. The PKGBUILD is also in this repository:
-[packaging/aur/PKGBUILD](packaging/aur/PKGBUILD).
+`apfs-fuse-git` from the AUR.
 
 ### Other distributions
 

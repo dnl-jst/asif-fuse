@@ -99,7 +99,10 @@ to it. `scripts/container-tests.sh aur` checks `packaging/aur/PKGBUILD` with `na
 from a source archive of `HEAD`, checks and installs the result in an Arch Linux container.
 
 Once: create an account on <https://aur.archlinux.org>, add an SSH key to it, and clone the
-(empty) package: `git clone ssh://aur@aur.archlinux.org/asif-fuse.git aur-asif-fuse`.
+(empty) package: `git clone ssh://aur@aur.archlinux.org/asif-fuse.git aur-asif-fuse`. The name
+is not claimed yet (checked on 2026-12-25), so the README tells Arch users to build
+`packaging/aur/PKGBUILD` from this repository instead. After the first upload, change the Arch
+Linux section of the README to point to the AUR package.
 
 For each release, after publishing it on GitHub (Arch Linux with `base-devel`, `namcap` and
 `pacman-contrib` for `updpkgsums`):
