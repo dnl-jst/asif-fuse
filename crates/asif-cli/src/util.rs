@@ -16,6 +16,9 @@ pub enum Failure {
     NoSession(PathBuf),
     /// Standard output was closed by the reader; exit quietly.
     BrokenPipe,
+    /// The user pressed Ctrl-C where it arrives as a key, not as a signal: at the passphrase
+    /// prompt. Ends like a shell reports SIGINT.
+    Interrupted,
 }
 
 /// Result of the operations behind the commands.
@@ -34,6 +37,7 @@ impl Display for Failure {
             Failure::Message(m) => f.write_str(m),
             Failure::NoSession(p) => write!(f, "{}: nothing is attached here", p.display()),
             Failure::BrokenPipe => f.write_str("standard output closed"),
+            Failure::Interrupted => f.write_str("interrupted"),
         }
     }
 }

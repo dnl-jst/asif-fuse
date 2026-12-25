@@ -1794,3 +1794,414 @@ fn generate_docs_is_not_listed_in_the_help() {
     assert_eq!(r.code, 0);
     assert!(!r.out.contains("__generate"), "{}", r.out);
 }
+
+// ---------------------------------------------------------------- encrypted images
+
+/// Passphrase of the encrypted test images; `NFC` is "Prüfung" with a composed ü.
+const PASSPHRASE: &[u8] = b"s3cret-pass";
+const NFC: &[u8] = "Pr\u{fc}fung".as_bytes();
+const NFD: &[u8] = "Pru\u{308}fung".as_bytes();
+
+/// Write `plain`, a complete ASIF file, as an encrypted image with `passphrase`. Few iterations,
+/// so the tests stay fast.
+fn write_encrypted(dir: &Path, name: &str, plain: &[u8], passphrase: &[u8]) -> PathBuf {
+    use asif::Storage;
+    let p = dir.join(name);
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&p)
+        .unwrap();
+    let storage = asif::create_encrypted(asif::FileStorage::new(file), passphrase, 1000).unwrap();
+    storage.write_all_at(plain, 0).unwrap();
+    storage.sync_data().unwrap();
+    p
+}
+
+/// The UUID in the encryption header of `image`, formatted like `info` shows UUIDs.
+fn encryption_uuid(image: &Path) -> String {
+    let storage = asif::FileStorage::new(fs::File::open(image).unwrap());
+    let header = asif::encrypted::EncryptionHeader::read(&storage).unwrap();
+    let hex: String = header.uuid.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// Run `asif` with `input` on standard input.
+fn asif_input<I, S>(args: I, input: &[u8]) -> Run
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_asif"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // A command that does not read its input may already have ended.
+    let _ = stdin.write_all(input);
+    drop(stdin);
+    run_of(child.wait_with_output().unwrap())
+}
+
+/// Run `asif` without a terminal and with `/dev/null` as standard input, or `None` if that is not
+/// possible here.
+fn asif_without_terminal(args: &[&OsStr]) -> Option<Run> {
+    let mut command = if fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_err()
+    {
+        Command::new(env!("CARGO_BIN_EXE_asif"))
+    } else if Path::new("/usr/bin/setsid").exists() {
+        // A new session has no controlling terminal.
+        let mut c = Command::new("/usr/bin/setsid");
+        c.args(["--wait", env!("CARGO_BIN_EXE_asif")]);
+        c
+    } else {
+        common::skip("a terminal is open and setsid is missing");
+        return None;
+    };
+    let o = command.args(args).stdin(Stdio::null()).output().unwrap();
+    Some(run_of(o))
+}
+
+fn no_terminal_message(image: &Path) -> String {
+    format!(
+        "asif: {} is encrypted; give the passphrase on a terminal or with --stdin-passphrase\n",
+        image.display()
+    )
+}
+
+#[test]
+fn check_unlocks_with_the_passphrase_from_stdin() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    let mut input = PASSPHRASE.to_vec();
+    input.push(b'\n');
+    let r = asif_input(
+        [
+            OsStr::new("check"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        &input,
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("No problems found"), "{}", r.out);
+    assert_eq!(r.err, "");
+}
+
+#[test]
+fn a_wrong_passphrase_is_reported_and_nothing_else() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    let r = asif_input(
+        [
+            OsStr::new("check"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        b"wrong\n",
+    );
+    assert_eq!(r.code, 1);
+    assert_eq!(r.out, "");
+    assert_eq!(
+        r.err,
+        format!("asif: {}: wrong passphrase\n", img.display())
+    );
+}
+
+#[test]
+fn a_wrong_non_ascii_passphrase_explains_the_byte_comparison() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), NFC);
+    let r = asif_input(
+        [
+            OsStr::new("check"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        NFD,
+    );
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.err,
+        format!(
+            "asif: {}: wrong passphrase; passphrases are compared byte for byte, so a differently \
+             composed accented letter does not match\n",
+            img.display()
+        )
+    );
+    // The exact bytes unlock.
+    let r = asif_input(
+        [
+            OsStr::new("check"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        NFC,
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+}
+
+#[test]
+fn an_empty_passphrase_on_stdin_is_refused() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    for input in [&b""[..], b"\n"] {
+        let r = asif_input(
+            [
+                OsStr::new("check"),
+                OsStr::new("--stdin-passphrase"),
+                img.as_os_str(),
+            ],
+            input,
+        );
+        assert_eq!(r.code, 1, "{input:?}");
+        assert_eq!(
+            r.err, "asif: the passphrase on standard input is empty\n",
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn without_terminal_and_flag_the_error_names_the_flag() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    for command in ["check", "info"] {
+        let Some(r) = asif_without_terminal(&[OsStr::new(command), img.as_os_str()]) else {
+            return;
+        };
+        assert_eq!(r.code, 1, "{command}");
+        assert_eq!(r.err, no_terminal_message(&img), "{command}");
+    }
+    let raw = d.path().join("e.raw");
+    let Some(r) = asif_without_terminal(&[OsStr::new("to-raw"), img.as_os_str(), raw.as_os_str()])
+    else {
+        return;
+    };
+    assert_eq!(r.code, 1);
+    assert_eq!(r.err, no_terminal_message(&img));
+    assert!(!raw.exists());
+}
+
+#[test]
+fn plain_images_never_ask_and_never_read_stdin() {
+    let d = tmp();
+    let img = write_image(d.path(), "a.asif", &small_image());
+    let r = asif_input(
+        [
+            OsStr::new("check"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        &pseudo_random(9, 1000),
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+    if let Some(r) = asif_without_terminal(&[OsStr::new("check"), img.as_os_str()]) {
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.err, "");
+    }
+}
+
+#[test]
+fn to_raw_of_an_encrypted_image_writes_the_decrypted_content() {
+    let d = tmp();
+    let plain = write_image(d.path(), "p.asif", &small_image());
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    let (from_plain, from_encrypted) = (d.path().join("p.raw"), d.path().join("e.raw"));
+    assert_eq!(to_raw(&plain, &from_plain, &[]).code, 0);
+    let r = asif_input(
+        [
+            OsStr::new("to-raw"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+            from_encrypted.as_os_str(),
+        ],
+        PASSPHRASE,
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(fs::read(&from_encrypted).unwrap() == fs::read(&from_plain).unwrap());
+    assert!(fs::read(&from_encrypted).unwrap() == small_raw());
+}
+
+#[test]
+fn to_raw_help_says_that_it_decrypts() {
+    let r = asif(["to-raw", "--help"]);
+    assert_eq!(r.code, 0);
+    assert!(r.out.contains("decrypted"), "{}", r.out);
+    assert!(r.out.contains("--stdin-passphrase"), "{}", r.out);
+}
+
+#[test]
+fn info_of_an_encrypted_image_adds_the_encryption_line() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    let encrypted = format!(
+        "Encrypted:   yes (AES-256, encrcdsa v2, UUID {})",
+        encryption_uuid(&img)
+    );
+    let r = asif_input(
+        [
+            OsStr::new("info"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        PASSPHRASE,
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lines: Vec<&str> = r.out.lines().collect();
+    assert_eq!(lines[0], format!("File:        {}", img.display()));
+    assert_eq!(lines[1], encrypted);
+    for line in [
+        "Size:        262144 bytes (256.0 KiB)",
+        "Chunk size:  32768 bytes",
+        "Chunks:      uninitialized 4, full 2, unmapped 1, partial 1",
+    ] {
+        assert!(lines.contains(&line), "missing {line:?} in:\n{}", r.out);
+    }
+    let file_size = fs::metadata(&img).unwrap().len();
+    assert!(
+        r.out.contains(&format!("File size:   {file_size} bytes")),
+        "{}",
+        r.out
+    );
+
+    // Without a passphrase: the facts of the encryption header, then the error.
+    let head = format!("File:        {}\n{encrypted}\n", img.display());
+    let r = asif_input(
+        [
+            OsStr::new("info"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        b"wrong",
+    );
+    assert_eq!((r.code, r.out.as_str()), (1, head.as_str()));
+    assert_eq!(
+        r.err,
+        format!("asif: {}: wrong passphrase\n", img.display())
+    );
+    if let Some(r) = asif_without_terminal(&[OsStr::new("info"), img.as_os_str()]) {
+        assert_eq!((r.code, r.out.as_str()), (1, head.as_str()));
+        assert_eq!(r.err, no_terminal_message(&img));
+    }
+}
+
+#[test]
+fn info_of_a_broken_encrypted_image_still_shows_the_header() {
+    let d = tmp();
+    let bytes = ImageBuilder::new()
+        .full(0, &[1; CS])
+        .raw_dir_entry_both(0, 0xFF00_0000_0000_0000)
+        .build();
+    let img = write_encrypted(d.path(), "bad.asif", &bytes, PASSPHRASE);
+    let r = asif_input(
+        [
+            OsStr::new("info"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+        ],
+        PASSPHRASE,
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("Encrypted:   yes"), "{}", r.out);
+    assert!(r.out.contains("Size:        262144 bytes"), "{}", r.out);
+    assert!(r.out.contains("unavailable"), "{}", r.out);
+}
+
+/// Run `shell` in a new terminal made by `script`, with `ASIF` and `IMG` in the environment;
+/// once `Passphrase` appears on the terminal, type `keys`. The terminal's output and the exit
+/// code of `script`, or `None` without `script`.
+fn on_terminal(shell: &str, img: &Path, keys: &[u8]) -> Option<(String, i32)> {
+    use std::io::Write;
+    if !Path::new("/usr/bin/script").exists() {
+        common::skip("script (util-linux) is not installed");
+        return None;
+    }
+    let mut child = Command::new("/usr/bin/script")
+        .args(["--quiet", "--return", "--command", shell, "/dev/null"])
+        .env("ASIF", env!("CARGO_BIN_EXE_asif"))
+        .env("IMG", img)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            all.extend_from_slice(&buf[..n]);
+            let _ = tx.send(String::from_utf8_lossy(&all).into_owned());
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let seen = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        if seen
+            .expect("no prompt on the terminal")
+            .contains("Passphrase")
+        {
+            break;
+        }
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(keys).unwrap();
+    let status = child.wait().unwrap();
+    drop(stdin);
+    Some((reader.join().unwrap(), status.code().unwrap()))
+}
+
+#[test]
+fn the_passphrase_is_read_from_the_terminal_without_echo() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    // A typo erased with backspace on the way.
+    let mut keys = b"s3cX\x7fret-pass".to_vec();
+    keys.push(b'\r');
+    let shell = "\"$ASIF\" check \"$IMG\"; echo \"code=$?\"; stty -a";
+    let Some((out, _)) = on_terminal(shell, &img, &keys) else {
+        return;
+    };
+    assert!(out.contains("No problems found"), "{out}");
+    assert!(out.contains("code=0"), "{out}");
+    assert!(!out.contains("ret-pass"), "echoed: {out}");
+    let modes: Vec<&str> = out.split_whitespace().collect();
+    for mode in ["echo", "icanon", "isig"] {
+        assert!(modes.contains(&mode), "{mode} not restored: {out}");
+    }
+}
+
+#[test]
+fn ctrl_c_at_the_passphrase_prompt_restores_the_terminal() {
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    let shell = "\"$ASIF\" check \"$IMG\"; echo \"code=$?\"; stty -a";
+    let Some((out, _)) = on_terminal(shell, &img, b"zq9\x03") else {
+        return;
+    };
+    assert!(out.contains("code=130"), "{out}");
+    assert!(!out.contains("zq9"), "echoed: {out}");
+    let modes: Vec<&str> = out.split_whitespace().collect();
+    for mode in ["echo", "icanon", "isig"] {
+        assert!(modes.contains(&mode), "{mode} not restored: {out}");
+    }
+}

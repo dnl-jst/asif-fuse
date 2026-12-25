@@ -100,6 +100,12 @@ pub fn open_failure(image: &Path, e: Error) -> Failure {
             let hint = "run `asif check` to see all problems";
             Failure::at(image, format!("corrupt ASIF image: {reason}; {hint}"))
         }
+        // From the passphrase source: there is no terminal and no --stdin-passphrase.
+        Error::Encrypted => Failure::Message(format!(
+            "{} is encrypted; give the passphrase on a terminal or with --stdin-passphrase",
+            image.display()
+        )),
+        // Error::WrongPassphrase reads `IMAGE: wrong passphrase`, nothing else.
         e => Failure::at(image, e),
     }
 }

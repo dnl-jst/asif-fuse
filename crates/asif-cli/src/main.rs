@@ -12,6 +12,7 @@ mod manual;
 mod mount;
 mod mounts;
 mod output;
+mod passphrase;
 mod serve;
 mod state;
 mod system;
@@ -30,6 +31,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+use passphrase::PassphraseArgs;
 use util::{Failure, print_error};
 
 #[derive(Parser)]
@@ -49,16 +51,25 @@ struct Cli {
 enum Command {
     /// Show size, geometry and chunk counters of an image
     Info {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The ASIF image
         image: PathBuf,
     },
     /// Check the complete structure of an image and list every problem
     Check {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The ASIF image
         image: PathBuf,
     },
     /// Convert an image to a sparse raw disk image
+    ///
+    /// For an encrypted image, the raw file holds the decrypted content: anyone who can read it
+    /// can read the data without the passphrase.
     ToRaw {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The ASIF image to read
         source: PathBuf,
         /// The raw file to create
@@ -179,13 +190,14 @@ fn main() -> ExitCode {
         }
     };
     let result = match &cli.command {
-        Command::Info { image } => info::run(image),
-        Command::Check { image } => check::run(image),
+        Command::Info { passphrase, image } => info::run(image, passphrase.source()),
+        Command::Check { passphrase, image } => check::run(image, passphrase.source()),
         Command::ToRaw {
+            passphrase,
             source,
             target,
             force,
-        } => to_raw::run(source, target, *force),
+        } => to_raw::run(source, target, *force, passphrase.source()),
         Command::Create {
             sectors,
             volume,
@@ -231,6 +243,10 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(Failure::BrokenPipe) => ExitCode::from(1),
+        Err(e @ Failure::Interrupted) => {
+            print_error(&e.to_string());
+            ExitCode::from(130)
+        }
         Err(e) => {
             print_error(&e.to_string());
             ExitCode::from(1)

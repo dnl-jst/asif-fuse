@@ -4,16 +4,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use asif::Image;
-
-use crate::attach::open_failure;
+use crate::passphrase::{self, Source};
 use crate::util::{Failure, emit};
 
 /// Most unreferenced chunk numbers listed individually.
 const LISTED_UNREFERENCED: usize = 16;
 
-pub fn run(path: &Path) -> Result<ExitCode, Failure> {
-    let image = Image::open(path).map_err(|e| open_failure(path, e))?;
+pub fn run(path: &Path, source: Source) -> Result<ExitCode, Failure> {
+    let image = passphrase::open(path, false, source)?;
     let report = image.check().map_err(|e| Failure::at(path, e))?;
 
     let mut text = String::new();

@@ -1,0 +1,418 @@
+//! Passphrases of encrypted images: from the terminal with echo off, or from standard input.
+//!
+//! A passphrase never comes from the command line or the environment, and it never appears in a
+//! message. It is used as the exact bytes read, without Unicode normalisation, as on macOS. Every
+//! buffer that holds it is zeroed when it is dropped, also when it has to grow.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::AsFd;
+use std::path::Path;
+
+use asif::encrypted::{self, EncryptionHeader, Keys};
+use asif::{AnyStorage, Error, Image};
+use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
+use zeroize::Zeroizing;
+
+use crate::attach::open_failure;
+use crate::util::Failure;
+
+/// Longest passphrase accepted; bounds what a stray pipe can make us hold.
+const MAX_LEN: usize = 1 << 20;
+
+/// Where the passphrase comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `/dev/tty`, with echo off.
+    Terminal,
+    /// Standard input up to its end, without one trailing newline (`--stdin-passphrase`).
+    Stdin,
+}
+
+/// The option `--stdin-passphrase`, for every command that may need a passphrase. Add it to a
+/// command with `#[command(flatten)] passphrase: PassphraseArgs` and pass
+/// `passphrase.source()` on.
+#[derive(clap::Args, Debug, Clone, Copy)]
+pub struct PassphraseArgs {
+    /// Read the passphrase of an encrypted image from standard input, up to its end and without
+    /// one trailing newline, instead of asking on the terminal
+    #[arg(long)]
+    stdin_passphrase: bool,
+}
+
+impl PassphraseArgs {
+    pub fn source(self) -> Source {
+        if self.stdin_passphrase {
+            Source::Stdin
+        } else {
+            Source::Terminal
+        }
+    }
+}
+
+/// Why no passphrase was read.
+enum Unread {
+    /// There is no terminal to ask on.
+    NoTerminal,
+    Failed(Failure),
+}
+
+impl From<Unread> for Failure {
+    fn from(u: Unread) -> Failure {
+        match u {
+            Unread::NoTerminal => Failure::Message(
+                "no terminal to ask for the passphrase on; give it with --stdin-passphrase".into(),
+            ),
+            Unread::Failed(f) => f,
+        }
+    }
+}
+
+/// Read a passphrase, on the terminal after showing `prompt`. Empty passphrases are refused.
+pub fn read(source: Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    read_any(source, prompt).map_err(Failure::from)
+}
+
+/// Read the passphrase for a new image: on the terminal twice, and both must match. Empty
+/// passphrases are refused.
+#[expect(
+    dead_code,
+    reason = "used by `create --encrypt` and `from-raw --encrypt`"
+)]
+pub fn read_new(source: Source) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let first = read(source, "New passphrase: ")?;
+    if source == Source::Terminal {
+        let second = read(source, "Repeat the new passphrase: ")?;
+        if first != second {
+            return Err(Failure::Message("the passphrases do not match".into()));
+        }
+    }
+    Ok(first)
+}
+
+fn read_any(source: Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Unread> {
+    match source {
+        Source::Terminal => from_terminal(prompt),
+        Source::Stdin => {
+            let all = read_to_end(io::stdin().as_fd()).map_err(|e| {
+                Unread::Failed(Failure::Message(format!(
+                    "cannot read the passphrase from standard input: {e}"
+                )))
+            })?;
+            strip_newline(all).map_err(Unread::Failed)
+        }
+    }
+}
+
+/// Everything on `fd` up to its end. Read directly, not through the buffer of `io::stdin`, which
+/// would keep a copy.
+fn read_to_end(fd: impl AsFd) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut all = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0u8; 256]);
+    loop {
+        let n = rustix::io::retry_on_intr(|| rustix::io::read(&fd, &mut chunk[..]))?;
+        if n == 0 {
+            return Ok(all);
+        }
+        append(&mut all, &chunk[..n])?;
+    }
+}
+
+/// Append `bytes`, growing `buf` without leaving a copy behind in freed memory.
+fn append(buf: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) -> io::Result<()> {
+    let needed = buf.len() + bytes.len();
+    if needed > MAX_LEN {
+        return Err(io::Error::other(format!(
+            "the passphrase is longer than {MAX_LEN} bytes"
+        )));
+    }
+    if needed > buf.capacity() {
+        let mut bigger = Zeroizing::new(Vec::with_capacity(needed.max(64).next_power_of_two()));
+        bigger.extend_from_slice(buf);
+        *buf = bigger;
+    }
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// The passphrase in what was read from standard input: all of it without one trailing newline.
+/// A carriage return stays, it may be part of the passphrase.
+fn strip_newline(mut all: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    if all.last() == Some(&b'\n') {
+        all.pop();
+    }
+    if all.is_empty() {
+        return Err(Failure::Message(
+            "the passphrase on standard input is empty".into(),
+        ));
+    }
+    Ok(all)
+}
+
+/// Puts the terminal settings back when dropped, on every way out of [`from_terminal`].
+struct Restore<'a> {
+    tty: &'a File,
+    saved: Termios,
+}
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        // Nothing more can be done if this fails.
+        let _ = termios::tcsetattr(self.tty, OptionalActions::Flush, &self.saved);
+    }
+}
+
+/// Ask on `/dev/tty`, with echo off.
+///
+/// The line is read byte by byte with canonical mode and signal keys off, and edited here. So
+/// Ctrl-C arrives as a byte, not as a signal that would end the process with echo still off: it
+/// ends the reading like an interruption, after the settings are back. Other signals, sent from
+/// elsewhere, keep their default effect.
+fn from_terminal(prompt: &str) -> Result<Zeroizing<Vec<u8>>, Unread> {
+    let mut tty = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| Unread::NoTerminal)?;
+    let failed = |e: io::Error| {
+        Unread::Failed(Failure::Message(format!(
+            "cannot read the passphrase from the terminal: {e}"
+        )))
+    };
+    let saved = termios::tcgetattr(&tty).map_err(|e| failed(e.into()))?;
+    let keys = EditKeys::of(&saved);
+    let mut quiet = saved.clone();
+    quiet.local_modes -= LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+    quiet.special_codes[SpecialCodeIndex::VMIN] = 1;
+    quiet.special_codes[SpecialCodeIndex::VTIME] = 0;
+    // Flush: what was typed before the prompt was shown, and echoed, does not count.
+    termios::tcsetattr(&tty, OptionalActions::Flush, &quiet).map_err(|e| failed(e.into()))?;
+    let restore = Restore { tty: &tty, saved };
+
+    (&tty).write_all(prompt.as_bytes()).map_err(failed)?;
+    let mut line = Zeroizing::new(Vec::new());
+    let end = loop {
+        let mut byte = [0u8];
+        let n = rustix::io::retry_on_intr(|| rustix::io::read(&tty, &mut byte))
+            .map_err(|e| failed(e.into()))?;
+        if n == 0 {
+            break End::Enter;
+        }
+        if let Some(end) = edit(&mut line, byte[0], &keys).map_err(failed)? {
+            break end;
+        }
+    };
+    drop(restore);
+    // The Enter that ended the line was not echoed.
+    let _ = tty.write_all(b"\n");
+    match end {
+        End::Interrupt => Err(Unread::Failed(Failure::Interrupted)),
+        End::Enter if line.is_empty() => Err(Unread::Failed(Failure::Message(
+            "no passphrase given".into(),
+        ))),
+        End::Enter => Ok(line),
+    }
+}
+
+/// The editing keys of the terminal; 0 for a key that is switched off.
+struct EditKeys {
+    interrupt: u8,
+    quit: u8,
+    erase: u8,
+    kill: u8,
+    end_of_file: u8,
+}
+
+impl EditKeys {
+    fn of(t: &Termios) -> Self {
+        let code = |index| t.special_codes[index];
+        EditKeys {
+            interrupt: code(SpecialCodeIndex::VINTR),
+            quit: code(SpecialCodeIndex::VQUIT),
+            erase: code(SpecialCodeIndex::VERASE),
+            kill: code(SpecialCodeIndex::VKILL),
+            end_of_file: code(SpecialCodeIndex::VEOF),
+        }
+    }
+}
+
+/// How a line typed on the terminal ended.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Enter,
+    Interrupt,
+}
+
+/// Apply one typed `byte` to `line`; `Some` once the line is finished.
+fn edit(line: &mut Zeroizing<Vec<u8>>, byte: u8, keys: &EditKeys) -> io::Result<Option<End>> {
+    let is = |key: u8| key != 0 && byte == key;
+    if is(keys.interrupt) || is(keys.quit) {
+        return Ok(Some(End::Interrupt));
+    }
+    if byte == b'\n' || byte == b'\r' || is(keys.end_of_file) {
+        return Ok(Some(End::Enter));
+    }
+    if is(keys.erase) || byte == 0x7f || byte == 0x08 {
+        // A whole character: its continuation bytes and its first byte.
+        while line.pop().is_some_and(|b| b & 0xC0 == 0x80) {}
+    } else if is(keys.kill) {
+        line.clear();
+    } else {
+        append(line, &[byte])?;
+    }
+    Ok(None)
+}
+
+/// Unlocks an encrypted image with a passphrase from `source`, for [`asif::open_image`], and
+/// turns the errors into messages that name the image.
+pub struct Unlocker<'a> {
+    image: &'a Path,
+    source: Source,
+    /// A failure that says more than the [`Error`] given to `open_image`.
+    failure: Option<Failure>,
+}
+
+impl<'a> Unlocker<'a> {
+    pub fn new(image: &'a Path, source: Source) -> Self {
+        Unlocker {
+            image,
+            source,
+            failure: None,
+        }
+    }
+
+    /// Read the passphrase once and unlock the image whose encryption header is `header`.
+    pub fn unlock(&mut self, header: &EncryptionHeader) -> Result<Keys, Error> {
+        let prompt = format!("Passphrase for {}: ", self.image.display());
+        let passphrase = match read_any(self.source, &prompt) {
+            Ok(p) => p,
+            // `open_failure` says that the image is encrypted and how to give the passphrase.
+            Err(Unread::NoTerminal) => return Err(Error::Encrypted),
+            Err(Unread::Failed(f)) => {
+                self.failure = Some(f);
+                return Err(Error::Encrypted);
+            }
+        };
+        let result = encrypted::unlock(header, &passphrase);
+        if matches!(result, Err(Error::WrongPassphrase)) && !passphrase.is_ascii() {
+            self.failure = Some(Failure::at(
+                self.image,
+                "wrong passphrase; passphrases are compared byte for byte, so a differently \
+                 composed accented letter does not match",
+            ));
+        }
+        result
+    }
+
+    /// The failure to report for `e`, which opening the image returned.
+    pub fn failure(&mut self, e: Error) -> Failure {
+        self.failure
+            .take()
+            .unwrap_or_else(|| open_failure(self.image, e))
+    }
+}
+
+/// Open `image`, plain or encrypted; an encrypted one is unlocked with a passphrase from
+/// `source`. Plain images never ask and never read standard input.
+pub fn open(image: &Path, writable: bool, source: Source) -> Result<Image<AnyStorage>, Failure> {
+    let mut unlocker = Unlocker::new(image, source);
+    asif::open_image(image, writable, &mut |h| unlocker.unlock(h)).map_err(|e| unlocker.failure(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stripped(input: &[u8]) -> Result<Vec<u8>, String> {
+        strip_newline(Zeroizing::new(input.to_vec()))
+            .map(|p| p.to_vec())
+            .map_err(|f| f.to_string())
+    }
+
+    #[test]
+    fn stdin_passphrase_strips_one_newline() {
+        assert_eq!(stripped(b"pw\n").unwrap(), b"pw");
+        assert_eq!(stripped(b"pw\n\n").unwrap(), b"pw\n");
+        assert_eq!(stripped(b"pw\r\n").unwrap(), b"pw\r");
+        assert_eq!(stripped(b"pw").unwrap(), b"pw");
+    }
+
+    #[test]
+    fn empty_passphrase_is_refused() {
+        for input in [&b""[..], b"\n"] {
+            assert_eq!(
+                stripped(input).unwrap_err(),
+                "the passphrase on standard input is empty"
+            );
+        }
+    }
+
+    #[test]
+    fn stdin_is_read_to_the_end() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let data = crate::common::pseudo_random(3, 10_000);
+        let expected = data.clone();
+        let feeder = std::thread::spawn(move || writer.write_all(&data).unwrap());
+        assert!(read_to_end(&reader).unwrap().as_slice() == expected);
+        feeder.join().unwrap();
+    }
+
+    #[test]
+    fn overlong_passphrases_are_refused() {
+        let mut buf = Zeroizing::new(vec![0; MAX_LEN]);
+        assert!(append(&mut buf, b"x").is_err());
+        assert_eq!(buf.len(), MAX_LEN);
+    }
+
+    fn typed(bytes: &[u8]) -> (Vec<u8>, Option<End>) {
+        let keys = EditKeys {
+            interrupt: 3,
+            quit: 0x1c,
+            erase: 0x7f,
+            kill: 0x15,
+            end_of_file: 4,
+        };
+        let mut line = Zeroizing::new(Vec::new());
+        for &b in bytes {
+            if let Some(end) = edit(&mut line, b, &keys).unwrap() {
+                return (line.to_vec(), Some(end));
+            }
+        }
+        (line.to_vec(), None)
+    }
+
+    #[test]
+    fn typing_edits_the_line_like_a_terminal() {
+        assert_eq!(typed(b"pw\n"), (b"pw".to_vec(), Some(End::Enter)));
+        assert_eq!(typed(b"pw\r"), (b"pw".to_vec(), Some(End::Enter)));
+        assert_eq!(typed(b"pw\x04"), (b"pw".to_vec(), Some(End::Enter)));
+        assert_eq!(typed(b"pX\x7fw\n"), (b"pw".to_vec(), Some(End::Enter)));
+        assert_eq!(typed(b"pX\x08w\n"), (b"pw".to_vec(), Some(End::Enter)));
+        assert_eq!(typed(b"\x7f\x7fpw\n"), (b"pw".to_vec(), Some(End::Enter)));
+        assert_eq!(typed(b"junk\x15pw\n"), (b"pw".to_vec(), Some(End::Enter)));
+        // Erasing removes a whole character, not one byte of it.
+        let line = "a\u{fc}\u{20ac}".as_bytes();
+        let mut keys = line.to_vec();
+        keys.extend_from_slice(b"\x7f\x7fb\n");
+        assert_eq!(typed(&keys), (b"ab".to_vec(), Some(End::Enter)));
+        // Signal keys end the reading instead of the process.
+        assert_eq!(typed(b"pw\x03"), (b"pw".to_vec(), Some(End::Interrupt)));
+        assert_eq!(typed(b"pw\x1c"), (b"pw".to_vec(), Some(End::Interrupt)));
+        // Other control bytes are part of the passphrase.
+        assert_eq!(typed(b"a\x1ab"), (b"a\x1ab".to_vec(), None));
+    }
+
+    #[test]
+    fn switched_off_keys_are_plain_bytes() {
+        let keys = EditKeys {
+            interrupt: 0,
+            quit: 0,
+            erase: 0,
+            kill: 0,
+            end_of_file: 0,
+        };
+        let mut line = Zeroizing::new(Vec::new());
+        assert_eq!(edit(&mut line, 0, &keys).unwrap(), None);
+        assert_eq!(line.as_slice(), [0]);
+    }
+}
