@@ -43,11 +43,14 @@ sudo scripts/root-tests.sh root-tests.log
 sudo ASIF_TEST_IMAGES=/some/dir scripts/root-tests.sh root-tests.log
 ```
 
+**Encrypted samples from macOS:** see [below](#encrypted-samples-from-macos).
+
 **Fuzzing** (nightly compiler and `cargo install cargo-fuzz`; findings go to `fuzz/artifacts/`):
 
 ```sh
 cargo +nightly fuzz run open_read -- -max_total_time=600
 cargo +nightly fuzz run write_ops -- -max_total_time=600
+cargo +nightly fuzz run encryption_header -- -max_total_time=600
 cargo +nightly fuzz run open_read fuzz/artifacts/open_read/crash-...   # reproduce a finding
 ```
 
@@ -89,6 +92,28 @@ cargo llvm-cov --workspace --locked --summary-only
 cargo llvm-cov --workspace --locked --show-missing-lines
 cargo llvm-cov --workspace --locked --html           # target/llvm-cov/html/index.html
 ```
+
+### Encrypted samples from macOS
+
+Two ignored tests of the library read encrypted images that macOS made. The samples are Apple's
+output and stay **outside the repository**; `cargo test` does not need them.
+
+```sh
+ASIF_TEST_ENCRYPTED=/some/dir ASIF_TEST_ENCRYPTED_UMLAUT=/other/dir \
+  cargo test -p asif --locked -- --ignored macos_samples --nocapture
+```
+
+The images are made with `diskutil image create blank --encrypt --stdinpassphrase`; the RAW
+files are macOS's own conversion of the same images (`diskutil image create from
+--stdinpassphrase --format RAW`). The test passphrases are written into the tests.
+
+| Variable | Files in the directory | Test |
+|---|---|---|
+| `ASIF_TEST_ENCRYPTED` | `enc-daten`, `enc-apfs` and `enc-none-a`, each as `.asif` and `.raw` | `reads_macos_samples_like_macos`: the decrypted logical disk is byte-identical to the RAW file |
+| `ASIF_TEST_ENCRYPTED` | `enc-none-a.asif` and `enc-none-p2.asif` (the second with the second passphrase) | `unlocks_macos_samples`: the right passphrase unlocks, the wrong one does not, and the parsed header serialises to the same bytes |
+| `ASIF_TEST_ENCRYPTED_UMLAUT` (optional) | `enc-nfc.asif` and `enc-nfd.asif`, the same non-ASCII passphrase in NFC and NFD bytes | `unlocks_macos_samples`: each opens only with its own form |
+
+Without the variables the tests report themselves as skipped.
 
 ## APFS baseline (2026-12-21)
 
@@ -307,8 +332,8 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
    checksums of all files, checked again after mounting a second time; for the two small plain
    ones Apple's conversion to RAW, and for the two encrypted ones the checksum and size of
    Apple's conversion of the decrypted content (`diskutil image create from --stdinpassphrase
-   --format RAW`). The encrypted images must start with `encrcdsa` and must not hold a text
-   written to the volume in plain.
+   --format RAW`). The encrypted images must start with `encrcdsa`, and
+   `apple-enc-files` must not hold a text written to its volume in plain.
 2. **linux** (`ubuntu-24.04`, `ci/modify-linux.sh`, one step each):
    - `raw`: `asif to-raw` of Apple's images is byte-identical to Apple's RAW conversion; for the
      encrypted ones `asif to-raw --stdin-passphrase` has the checksum and size of Apple's.
@@ -331,11 +356,12 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
      the module cannot be built or loaded for the runner's kernel, this step fails on its own;
      the file level is skipped, and the other images still go to macOS.
    - `files`, with `sudo asif mount --experimental-write`: in copies of the four APFS images
-     from macOS (the encrypted one with `--stdin-passphrase`), a file is appended to, a range inside another overwritten, a file and a
-     directory with an accented name renamed, 50 files deleted, one truncated, one empty file
-     filled, and a directory of new files of all kinds added; `asif create --apfs` of 300 MiB
-     gets the same new files, and so does `linux-enc-apfs` from `asif create --encrypt --apfs`,
-     with the non-ASCII passphrase. A new list of checksums for each, compared on a read-only mount.
+     from macOS (the encrypted one with `--stdin-passphrase`), a file is appended to, a range
+     inside another overwritten, a file and a directory with an accented name renamed, 50 files
+     deleted, one truncated, one empty file filled, and a directory of new files of all kinds
+     added; `asif create --apfs` of 300 MiB gets the same new files, and so does `linux-enc-apfs`
+     from `asif create --encrypt --apfs`, with the non-ASCII passphrase. A new list of checksums
+     for each, compared on a read-only mount.
      For Apple's images, every file that Linux did not touch must still have Apple's checksum
      and every deleted file must be gone, and the new 12 MB file must have the checksum of the
      pattern computed off the volume; otherwise damage that a write did elsewhere would go into

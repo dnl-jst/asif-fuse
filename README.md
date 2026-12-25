@@ -16,6 +16,9 @@ Read, write, create and convert **ASIF** disk images (Apple Sparse Image Format,
 with macOS 26) on Linux. The command `asif` shows the content of an image as a raw disk file
 through FUSE, and `asif mount` goes on to mount the APFS volume in it.
 
+Images that macOS encrypts with a passphrase (`diskutil image create blank --encrypt`) can be
+read, written (experimental) and created; see [Encrypted images](#encrypted-images).
+
 Not affiliated with or endorsed by Apple Inc.
 
 ## No warranty
@@ -56,8 +59,8 @@ see [CONTRIBUTING.md](CONTRIBUTING.md).
 | `asif info IMAGE` | size, geometry and chunk counters | no |
 | `asif check IMAGE` | checks the complete structure and lists every problem; changes nothing | no |
 | `asif to-raw IMAGE TARGET` | converts to a sparse raw disk image | no |
-| `asif from-raw SOURCE IMAGE` | converts a raw disk image or a block device to a new image | no |
-| `asif create --size SIZE [--apfs NAME] IMAGE` | creates a new image, empty or with an APFS volume | no |
+| `asif from-raw [--encrypt] SOURCE IMAGE` | converts a raw disk image or a block device to a new image | no |
+| `asif create --size SIZE [--apfs NAME] [--encrypt] IMAGE` | creates a new image, empty or with an APFS volume | no |
 | `asif attach IMAGE DIR` | shows the content of the image as the file `DIR/disk.raw` | no |
 | `asif mount IMAGE DIR` | mounts the APFS volume in the image on `DIR` | yes |
 | `asif unmount DIR` | undoes `attach` or `mount` and stops the server | for `mount` |
@@ -249,6 +252,64 @@ you press Ctrl-C or unmount. This is useful for tools that read disk images, or,
 `--experimental-write`, to partition and format an empty image (for example with `sfdisk`
 and `mkfs.ext4`).
 
+## Encrypted images
+
+asif-fuse works with ASIF images encrypted with a passphrase, as
+`diskutil image create blank --encrypt` makes them (AES-256). `info`, `check`, `to-raw`,
+`attach` and `mount` accept them and ask for the passphrase, writing works with
+`--experimental-write` as for plain images, and `create` and `from-raw` make new encrypted
+images with `--encrypt`. The format is described in
+[docs/format-encryption.md](docs/format-encryption.md).
+
+```sh
+asif create --encrypt --size 1g secret.asif      # asks for a new passphrase twice
+asif from-raw --encrypt disk.raw secret.asif
+asif check secret.asif                           # asks for the passphrase
+sudo asif mount secret.asif ~/mnt/disk
+```
+
+What has been checked: images made by macOS decrypt to the same bytes as macOS's own
+conversion to RAW. Whether macOS opens images that asif-fuse has created or written to has not
+been checked yet: the round trip in CI includes encrypted images, but has not run with them.
+The root tests for encrypted images have not been run yet either
+([docs/testing.md](docs/testing.md#encrypted-images-with-root)).
+
+### The passphrase
+
+- It is asked for on the terminal, with echo off.
+- With `--stdin-passphrase` it is read from standard input instead, for scripts: everything up
+  to the end, without one trailing newline. With `create` and `from-raw` the option needs
+  `--encrypt`, and the passphrase is not asked for twice.
+- It is never taken from the command line or the environment.
+- Passphrases are compared byte for byte, without Unicode normalisation, like macOS does it. A
+  letter with an accent that is composed differently (NFC and NFD) does not match. Typed text
+  is usually composed (NFC) on both systems.
+
+```sh
+asif to-raw --stdin-passphrase secret.asif disk.raw < passphrase-file
+```
+
+### Security
+
+- **No integrity protection.** Apple's format encrypts but does not authenticate. Someone who
+  can change the image file can change the decrypted data, block by block and in a controlled
+  way within a block, without knowing the passphrase, and nothing notices. The encryption
+  protects confidentiality only.
+- **`to-raw` writes plaintext** to the target you name. Anyone who can read that file can read
+  the data without the passphrase.
+- While an image is attached or mounted, whoever can read the mount can read the content, as
+  for a plain image.
+- **Keys in memory.** The keys are held in the memory of the `asif` process, for `attach` and
+  `mount` in the server until it ends. `asif` switches core dumps off for itself by setting
+  the core size limit to 0 (a program that receives core dumps through a pipe can ignore that
+  limit). The memory is **not locked** (no `mlock`), so it can be written to swap.
+- **Swap and kernel caches are outside asif's control.** Decrypted data passes through the
+  kernel's page cache and, for `mount`, the loop device and the APFS driver, and any of it can
+  end up in swap, as can the keys. Use encrypted swap (or none) if that matters.
+- New images get their key from your passphrase with 300 000 iterations of PBKDF2, a number
+  in the range macOS uses (macOS adjusts it to the computer). This slows down guessing, but
+  does not make a weak passphrase strong.
+
 ## Writing (experimental)
 
 ```sh
@@ -311,10 +372,11 @@ Details: [Owners](docs/testing.md#owners) in docs/testing.md.
 
 ## Limits
 
-- **Not supported:** encrypted ASIF images; APFS volumes encrypted with FileVault; growing or
+- **Not supported:** images unlocked with a certificate or a recovery key instead of a
+  passphrase; changing the passphrase, or adding and removing keys; encrypted DMG,
+  sparsebundle and sparseimage files; APFS volumes encrypted with FileVault; growing or
   shrinking images; operating systems other than Linux. Images whose header has flags that
-  asif-fuse does not know are refused; whether every encrypted image is recognised that way
-  has not been investigated.
+  asif-fuse does not know are refused.
 - No own APFS driver: `mount` depends on linux-apfs-rw or apfs-fuse.
 - If the primary GPT of an image is damaged, `mount` fails and undoes everything: Linux
   ignores the backup table unless booted with the `gpt` option.
@@ -351,8 +413,10 @@ problems go through private reporting, see [SECURITY.md](SECURITY.md).
 - [docs/testing.md](docs/testing.md): what was tested, how, and the results
 - [docs/macos-verification.md](docs/macos-verification.md): checking an image on a Mac
 - [docs/format-sources.md](docs/format-sources.md): where the knowledge of the format comes from
+- [docs/format-encryption.md](docs/format-encryption.md): the format of encrypted images
 - [docs/development-process.md](docs/development-process.md): how the project was built
 - [docs/superpowers/specs/2026-12-21-asif-fuse-design.md](docs/superpowers/specs/2026-12-21-asif-fuse-design.md): the design
+- [docs/superpowers/specs/2026-12-25-encrypted-images-design.md](docs/superpowers/specs/2026-12-25-encrypted-images-design.md): the design of encrypted images
 
 ## License
 

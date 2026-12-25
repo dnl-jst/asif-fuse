@@ -112,13 +112,16 @@ raw_sum() {
     rm -f -- "$scratch/$1.raw"
 }
 
-# check_encrypted NAME: NAME.asif must start with the header of an encrypted image, and a text
-# that populate wrote to the volume must not be in it in plain.
+# check_encrypted NAME [TEXT]: NAME.asif must start with the header of an encrypted image; TEXT,
+# which was written to its volume, must not be in it in plain. Without TEXT only the header is
+# checked: an image without a file system has no known text.
 check_encrypted() {
-    local image=$out/$1.asif
+    local image=$out/$1.asif text=${2:-}
     [ "$(head -c 8 "$image")" = encrcdsa ] || die "$1 does not start with encrcdsa"
-    ! LC_ALL=C grep -q 'accented name from macOS' "$image" || die "$1 holds plain text"
-    echo "$1: encrypted, no plain text found"
+    if [ -n "$text" ]; then
+        ! LC_ALL=C grep -q "$text" "$image" || die "$1 holds plain text"
+    fi
+    echo "$1: encrypted${text:+, no plain text found}"
 }
 
 sw_vers
@@ -136,7 +139,7 @@ raw apple-files
 raw apple-deleted
 raw_sum apple-enc-files
 raw_sum apple-enc-blank
-check_encrypted apple-enc-files
+check_encrypted apple-enc-files 'accented name from macOS'
 check_encrypted apple-enc-blank
 for image in "$out"/*.asif; do
     name=$(basename "$image" .asif)
