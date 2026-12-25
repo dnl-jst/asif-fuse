@@ -1,0 +1,125 @@
+name: Mutants
+
+# Mutation testing with cargo-mutants: a mutant that no test notices is "missed". Mutants judged
+# equivalent are excluded in .cargo/mutants.toml.
+#   - pull requests: only the mutants in the changed lines; informational, never blocks a merge
+#   - monthly and by hand: all mutants, split into shards; missed mutants fail the run
+on:
+  pull_request:
+  schedule:
+    - cron: "41 2 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ASIF_REQUIRE_FUSE: "1"
+  ASIF_REQUIRE_USERNS: "1"
+
+jobs:
+  in-diff:
+    name: mutants in the diff
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain chosen via input
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-mutants
+      - name: Install FUSE and ext4 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev e2fsprogs
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Diff against the base branch
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: git diff "$BASE...HEAD" > pr.diff
+      - name: Mutate the changed lines
+        run: cargo mutants --workspace --in-diff pr.diff --no-shuffle
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Mutants in the changed lines (informational)'
+            echo
+            count() { if [ -f "$1" ]; then grep -c . "$1" || true; else echo 0; fi; }
+            for kind in missed timeout; do
+              file="mutants.out/$kind.txt"
+              echo "**$kind:** $(count "$file")"
+              echo
+              if [ -s "$file" ]; then echo '```'; cat "$file"; echo '```'; fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-in-diff
+          path: mutants.out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  full:
+    name: mutants (shard ${{ matrix.shard }} of 16)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # The modules of the server and of mount take minutes per mutant; 16 shards keep each one
+    # below the limit of six hours per job.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain chosen via input
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-mutants
+      - name: Install FUSE and ext4 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev e2fsprogs
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Mutate
+        run: cargo mutants --workspace --shard "${{ matrix.shard }}/16"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Mutants, shard ${{ matrix.shard }} of 16'
+            echo
+            count() { if [ -f "$1" ]; then grep -c . "$1" || true; else echo 0; fi; }
+            for kind in caught missed timeout unviable; do
+              echo "- $kind: $(count "mutants.out/$kind.txt")"
+            done
+            if [ -s mutants.out/missed.txt ]; then
+              echo
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out/
+          if-no-files-found: ignore
+          retention-days: 30

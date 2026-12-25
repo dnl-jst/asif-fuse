@@ -1,0 +1,19 @@
+[package]
+name = "asif"
+description = "Reader and writer for Apple Sparse Image Format (ASIF) disk images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = "1"
+flate2 = "1"
+sha2 = "0.10"
+tempfile = "3"

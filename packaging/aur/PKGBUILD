@@ -1,0 +1,52 @@
+# Maintainer: dnl-jst <dnl-jst@users.noreply.github.com>
+#
+# Builds from the source archive of a release on GitHub. After a release, set pkgver, reset
+# pkgrel to 1, replace 'SKIP' with the checksum (updpkgsums), regenerate .SRCINFO and upload;
+# see MAINTAINING.md. scripts/container-tests.sh aur checks this file with namcap and builds it.
+
+pkgname=asif-fuse
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Read, write, create and convert Apple Sparse Image Format (ASIF) disk images'
+arch=('x86_64' 'aarch64')
+url='https://github.com/dnl-jst/asif-fuse'
+license=('GPL-3.0-or-later')
+depends=('fuse3' 'util-linux' 'kmod' 'libgcc' 'glibc')
+makedepends=('cargo')
+optdepends=('linux-apfs-rw-dkms: asif mount, also writable'
+            'apfs-fuse-git: asif mount, read-only (AUR)'
+            'apfsprogs: asif create --apfs')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p asif-cli
+  target/release/asif __generate-docs target/generated
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/asif "$pkgdir/usr/bin/asif"
+  install -Dm644 target/generated/man/*.1 -t "$pkgdir/usr/share/man/man1/"
+  install -Dm644 target/generated/completions/asif.bash "$pkgdir/usr/share/bash-completion/completions/asif"
+  install -Dm644 target/generated/completions/_asif "$pkgdir/usr/share/zsh/site-functions/_asif"
+  install -Dm644 target/generated/completions/asif.fish "$pkgdir/usr/share/fish/vendor_completions.d/asif.fish"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

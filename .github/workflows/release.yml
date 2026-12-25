@@ -1,0 +1,135 @@
+name: Release
+
+# For a tag v*: check it, run all tests, build static binaries and packages for x86_64 and
+# aarch64, install the packages, and only if all of that passed, attest their build provenance
+# and create a DRAFT release with them and their SHA-256 sums. A tag with a pre-release suffix
+# (v1.2.3-rc.1) becomes a pre-release. A person reviews and publishes the draft; nothing is
+# published anywhere else (no crates.io, no AUR). See MAINTAINING.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag, workspace version and changelog
+        run: scripts/release-check.sh "$GITHUB_REF_NAME" release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 7
+
+  tests:
+    name: tests
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static binary and the packages
+        run: scripts/container-tests.sh package
+      - name: Install the packages on Debian, Ubuntu, Fedora and openSUSE
+        run: scripts/container-tests.sh install
+      - name: Expect a tarball, a .deb and an .rpm
+        run: |
+          ls -l target/containers/dist
+          test "$(find target/containers/dist -type f | wc -l)" = 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: target/containers/dist/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.arch }}
+          path: |
+            target/containers/
+            !target/containers/dist/
+          retention-days: 14
+
+  attest:
+    name: attest the build provenance
+    # Only for files that are released: after the tests and the builds have passed. The
+    # attestations are public (Sigstore) at once, so they must not be made for a failing tag.
+    # Runs no code of the repository.
+    needs: [tests, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Expect two tarballs, two .deb and two .rpm
+        run: |
+          ls -l dist
+          test "$(find dist -type f | wc -l)" = 6
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  release:
+    name: draft release
+    needs: [check, tests, build, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The only job that may write to the repository: it creates the draft release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+      - name: SHA-256 sums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        # release-check.sh only lets a hyphen through as the start of a pre-release suffix.
+        run: |
+          prerelease=()
+          case $TAG in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --draft --verify-tag "${prerelease[@]}" \
+            --title "asif-fuse ${TAG#v}" --notes-file release-notes.md

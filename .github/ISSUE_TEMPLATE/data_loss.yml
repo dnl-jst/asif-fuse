@@ -1,0 +1,95 @@
+name: Data loss or damaged image
+description: Files or an image were damaged or lost while using asif.
+labels: [data-loss]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## First, before anything else
+
+        1. **Stop writing** to the image and to the disk that holds it. Unmount it
+           (`asif unmount DIR`) and do not mount it writable again.
+        2. **Keep a copy** of the image as it is now (`cp --sparse=always disk.asif disk-copy.asif`),
+           and keep any backup you have. Do not run repair tools on the only copy.
+        3. Only then fill in this form.
+
+        **Never attach images that hold private data.** The output of `asif info` and
+        `asif check` is usually enough to start. If the image is needed, we will ask, and you
+        decide whether it can be shared; you can also try to reproduce the problem with a new
+        image that has nothing personal in it.
+
+        There is no guaranteed support, but data loss is treated as the most serious kind of bug.
+  - type: textarea
+    id: what
+    attributes:
+      label: What was lost or damaged
+      description: Which files or which image, and how you noticed.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did before
+      description: The commands you ran (attach, mount, writing, unmount), their output, and whether anything was interrupted (crash, power loss, full disk, killed process).
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: asif-version
+    attributes:
+      label: asif --version
+      placeholder: asif 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: distribution
+    attributes:
+      label: Distribution and how asif was installed
+      placeholder: Debian 13, .deb from the release
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel (uname -r)
+      placeholder: 6.12.48-1-amd64
+    validations:
+      required: true
+  - type: input
+    id: apfs-driver
+    attributes:
+      label: APFS driver and its version (for asif mount)
+      description: linux-apfs-rw (`modinfo apfs | grep ^version`) or apfs-fuse; "none" if not used.
+      placeholder: linux-apfs-rw 0.3.22
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version that made or last wrote the image
+      placeholder: macOS 26.2, or "made with asif create"
+    validations:
+      required: true
+  - type: textarea
+    id: info
+    attributes:
+      label: Output of asif info IMAGE (on the copy)
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of asif check IMAGE (on the copy)
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: first-steps
+    attributes:
+      label: Before submitting
+      options:
+        - label: I stopped writing to the image and kept a copy of it.
+          required: true
+        - label: I attached no image with private data, and the output above contains nothing I want to keep private.
+          required: true

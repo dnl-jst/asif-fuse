@@ -1,0 +1,32 @@
+# Dependabot opens pull requests for new versions; nothing is merged automatically. Each check
+# runs monthly and groups all minor and patch updates of its ecosystem into one pull request;
+# major updates come one by one. See MAINTAINING.md.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /fuzz
+    schedule:
+      interval: monthly
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+
+  # The base images of the test containers, pinned by digest: all in one pull request.
+  - package-ecosystem: docker
+    directories:
+      - /packaging/containers/*
+    schedule:
+      interval: monthly
+    groups:
+      containers:
+        patterns: ["*"]

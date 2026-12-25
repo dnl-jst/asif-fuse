@@ -1,0 +1,4 @@
+/target
+*.asif
+*.raw
+*.raw.gz

@@ -1,0 +1,19 @@
+Package: asif-fuse
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @SIZE@
+Depends: fuse3, util-linux, mount, kmod
+Recommends: apfs-dkms
+Suggests: apfsprogs
+Section: utils
+Priority: optional
+Homepage: https://github.com/dnl-jst/asif-fuse
+Description: read, write, create and convert Apple ASIF disk images
+ The command asif shows the content of an ASIF disk image (Apple Sparse Image
+ Format, introduced with macOS 26) as a raw disk file through FUSE, and
+ asif mount mounts the APFS volume in it. It also checks, creates and converts
+ images. Writing is experimental and only happens with --experimental-write.
+ .
+ asif mount needs the APFS kernel module (package apfs-dkms); asif create
+ --apfs needs mkfs.apfs (package apfsprogs).

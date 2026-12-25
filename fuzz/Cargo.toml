@@ -1,0 +1,31 @@
+[package]
+name = "asif-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+asif = { path = "../crates/asif" }
+
+# Not part of the main workspace: it needs a nightly compiler.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "open_read"
+path = "fuzz_targets/open_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_ops"
+path = "fuzz_targets/write_ops.rs"
+test = false
+doc = false
+bench = false

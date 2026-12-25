@@ -67,6 +67,25 @@ Cargo workspace with two packages **[Proposal]**:
 
 `info` and `mount` were shown to the user; `check`, `to-raw`, `attach`, `unmount` are **[Proposal]**.
 
+### Creating images
+
+Like Apple's own, a new image has chunks of 1 MiB, sectors of 512 bytes and a maximum size of 2^43 sectors in its header. It
+consists of four chunks: header and directories, the table for the metadata, the metadata, and their bitmap. Only the sector
+count depends on the size. The metadata is the last logical chunk of the maximum size, so an image can have at most 4 PiB
+minus 1 MiB. Both UUIDs are random.
+
+`--apfs` writes a GPT with one partition from LBA 40 to the last multiple of 4 KiB before the backup table, as `diskutil` does.
+`mkfs.apfs` creates the volume in a temporary sparse file next to the image, so no root is needed. It accepts containers from
+512 KiB, hence images from 561664 bytes. It makes the calling user the owner of the volume's first two directories. `asif`
+changes that to 99:99, for which macOS shows whoever looks, and refuses any volume whose structures are not as expected.
+
+New files are written under a temporary name and appear only when they are complete. `--force` replaces an existing file, but
+never one that is locked, such as an attached image, and never the source of the data. The new file is exchanged with the old
+one, which is checked once more before it is removed. File systems that cannot exchange files leave a short moment between the
+last check and the replacement.
+
+`from-raw` also reads block devices. If their sectors do not have 512 bytes, it warns that a partition table will not fit.
+
 ### Flow of `mount`
 
 1. Start the FUSE file system with `disk.raw` in a private runtime folder.
@@ -78,7 +97,7 @@ Cargo workspace with two packages **[Proposal]**:
 
 File permissions **[Proposal]**: Files from the Mac often carry a Mac user ID (99 or 501). `mount` therefore assigns them to the
 user who called `sudo`; `--keep-owner` keeps the stored owners. Which owners end up in the image
-when writing has to be tested.
+when writing is described in `docs/testing.md`.
 
 Multiple volumes **[Proposal]**: `--volume N`, default 0, is passed through. APFS volumes encrypted with FileVault
 are not supported.
@@ -140,8 +159,14 @@ blocked so that no entry reaches the disk before its data:
 
 `flush` runs on `fsync`, when the virtual file is closed, on unmount, on SIGTERM/SIGINT and additionally
 every few seconds when changes are pending. `asif unmount` waits for the last `flush` and reports errors.
+The APFS driver of Linux (`linux-apfs-rw` 0.3.22) never asks its disk for a flush, not even for `fsync` or `umount`: it waits until
+its writes are answered and then writes a new container superblock. The server therefore recognises that block by its magic
+number and saves before and after it, so an APFS transaction only becomes valid together with everything that it refers to.
+
 After a crash, the state of the last `flush` applies, apart from data overwritten directly afterwards, as with
-a normal hard disk. It is assumed that 512-byte writes are not torn.
+a normal hard disk. It is assumed that 512-byte writes are not torn: an overwrite of one
+aligned sector arrives completely or not at all, also if it fails with an error. After a failed `fdatasync`
+no later one is trusted, as Linux may have dropped the changes.
 
 Further safeguards: exclusive lock on the file (`flock`), complete verification before the first write,
 abort of all further write accesses after an I/O error, a clear warning pointing to a backup copy.
