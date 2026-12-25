@@ -17,6 +17,7 @@ env:
   CARGO_TERM_COLOR: always
   ASIF_REQUIRE_FUSE: "1"
   ASIF_REQUIRE_USERNS: "1"
+  ASIF_REQUIRE_TTY_TOOLS: "1"
 
 jobs:
   in-diff:

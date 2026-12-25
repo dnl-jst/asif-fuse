@@ -20,6 +20,8 @@ env:
   # Tests with FUSE or user namespaces must fail instead of skip when those are unavailable.
   ASIF_REQUIRE_FUSE: "1"
   ASIF_REQUIRE_USERNS: "1"
+  # The terminal tests need script and setsid (util-linux); fail instead of skip.
+  ASIF_REQUIRE_TTY_TOOLS: "1"
 
 jobs:
   test:
@@ -53,9 +55,6 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
-        env:
-          # The terminal tests need script and setsid (util-linux); fail instead of skip.
-          ASIF_REQUIRE_TTY_TOOLS: "1"
 
   coverage:
     name: coverage

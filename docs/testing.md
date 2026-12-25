@@ -10,13 +10,15 @@ All commands run from the root of the repository.
 
 **Without root**, everything that `cargo test` can do on this computer. Tests that need FUSE, user
 namespaces, `mkfs.apfs`, e2fsprogs or Apple's sample images report `skipped: <reason>` without
-them; the two variables turn missing FUSE or user namespaces into failures, as in CI:
+them; the two variables turn missing FUSE or user namespaces into failures, as in CI, and
+`ASIF_REQUIRE_TTY_TOOLS=1` does the same for the terminal tests, which need `script` and `setsid`
+from util-linux:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-ASIF_REQUIRE_FUSE=1 ASIF_REQUIRE_USERNS=1 cargo test --workspace --locked
+ASIF_REQUIRE_FUSE=1 ASIF_REQUIRE_USERNS=1 ASIF_REQUIRE_TTY_TOOLS=1 cargo test --workspace --locked
 # Apple's sample images somewhere else than next to the repository:
 ASIF_TEST_IMAGES=/some/dir cargo test --workspace --locked
 ```

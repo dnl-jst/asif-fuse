@@ -361,7 +361,10 @@ What is known:
   ("the discard operation is not supported"), and asif-fuse never shrinks the file.
 - After a failed write or save, asif-fuse refuses all further changes; unmount, check the
   image and mount it again. A full disk is the exception: the server keeps the changes in
-  memory and waits until space is freed.
+  memory and waits until space is freed. For an encrypted image that only holds if the old
+  ciphertext of the damaged blocks could be written back; on copy-on-write file systems
+  (btrfs, ZFS) that write usually fails too when the disk is full, and then the encrypted
+  image refuses further changes where a plain one would have waited for space.
 
 ## Owners
 
@@ -403,7 +406,9 @@ Details: [Owners](docs/testing.md#owners) in docs/testing.md.
 
 `cargo test --workspace` runs everything that needs no root, including FUSE tests and tests
 in user namespaces. Without FUSE or user namespaces those tests report themselves as skipped;
-`ASIF_REQUIRE_FUSE=1` and `ASIF_REQUIRE_USERNS=1` make that a failure, as in CI. Some tests use Apple's
+`ASIF_REQUIRE_FUSE=1` and `ASIF_REQUIRE_USERNS=1` make that a failure, as in CI;
+`ASIF_REQUIRE_TTY_TOOLS=1` does the same for the terminal tests, which need `script` and
+`setsid` from util-linux. Some tests use Apple's
 sample images, which are not in this repository; they report themselves as skipped without
 them. The tests that need root are run with `sudo scripts/root-tests.sh LOG`; read the script
 before you run it. `scripts/container-tests.sh` runs the tests on other distributions and builds
