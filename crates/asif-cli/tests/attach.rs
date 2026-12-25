@@ -154,6 +154,43 @@ fn signal(pid: u32, name: &str) {
     assert!(s.success());
 }
 
+/// [`common::namespaces_usable`], which starts a program, while no other program starts.
+fn namespaces_usable(options: &[&str]) -> bool {
+    let _guard = starting();
+    common::namespaces_usable(options)
+}
+
+/// A file system served by this process. Unprivileged, fuser unmounts it by starting
+/// `fusermount3`, which has to wait its turn like any other program.
+struct Served {
+    unmounter: fuser::SessionUnmounter,
+    session: Option<fuser::BackgroundSession>,
+}
+
+impl Served {
+    fn new<FS: fuser::Filesystem>(fs: FS, dir: &Path, config: &fuser::Config) -> Self {
+        let _guard = starting();
+        let mut session = fuser::Session::new(fs, dir, config).unwrap();
+        Served {
+            unmounter: session.unmount_callable(),
+            session: Some(session.spawn().unwrap()),
+        }
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        {
+            let _guard = starting();
+            if let Err(e) = self.unmounter.unmount() {
+                eprintln!("could not unmount a test file system: {e}");
+            }
+        }
+        // Waits a little for the session to end; nothing starts here any more.
+        drop(self.session.take());
+    }
+}
+
 /// A new mount namespace copies the mounts of all tests and keeps them in use, so the test that
 /// creates one must run alone. It takes this lock for writing, all others for reading.
 static NAMESPACES: RwLock<()> = RwLock::new(());
@@ -1187,7 +1224,7 @@ fn attach_does_not_wait_for_a_stopped_server() {
 /// is dropped.
 struct DeafMount {
     release: Option<mpsc::Sender<()>>,
-    session: Option<fuser::BackgroundSession>,
+    session: Option<Served>,
 }
 
 struct Deaf(Mutex<mpsc::Receiver<()>>);
@@ -1209,11 +1246,9 @@ impl DeafMount {
         ];
         config.n_threads = Some(4);
         let deaf = Deaf(Mutex::new(released));
-        let _guard = starting();
-        let session = fuser::Session::new(deaf, dir, &config).unwrap();
         DeafMount {
             release: Some(release),
-            session: Some(session.spawn().unwrap()),
+            session: Some(Served::new(deaf, dir, &config)),
         }
     }
 }
@@ -1727,7 +1762,7 @@ struct FaultyDisk {
     storage: SimStorage,
     image: PathBuf,
     // In this order: unmounted before the directory is removed.
-    _session: fuser::BackgroundSession,
+    _session: Served,
     _dir: tempfile::TempDir,
 }
 
@@ -1739,12 +1774,10 @@ impl FaultyDisk {
         let mut config = fuser::Config::default();
         config.mount_options = vec![fuser::MountOption::FSName("faulty".into())];
         let fs = FaultyFs(storage.clone());
-        let _guard = starting();
-        let session = fuser::Session::new(fs, &path, &config).unwrap();
         FaultyDisk {
             storage,
             image: path.join("a.asif"),
-            _session: session.spawn().unwrap(),
+            _session: Served::new(fs, &path, &config),
             _dir: dir,
         }
     }
@@ -2446,7 +2479,7 @@ fn a_full_disk_is_reported_and_nothing_is_lost() {
         cat small/a.asif > after.asif
     "#;
     let options = ["--user", "--map-root-user", "--mount"];
-    if !common::namespaces_usable(&options) {
+    if !namespaces_usable(&options) {
         return;
     }
     let mut c = Command::new("unshare");
@@ -2905,10 +2938,7 @@ fn unmount_without_record_keeps_a_mount_that_it_cannot_ask() {
     for (link, reason) in [(false, "Permission denied"), (true, "(os error 40)")] {
         let mut config = fuser::Config::default();
         config.mount_options = vec![fuser::MountOption::Subtype("asif".into())];
-        let guard = starting();
-        let session = fuser::Session::new(Closed { link }, &f.mnt, &config).unwrap();
-        let session = session.spawn().unwrap();
-        drop(guard);
+        let session = Served::new(Closed { link }, &f.mnt, &config);
         let r = f.unmount();
         assert_eq!(r.code, 1);
         for part in ["unknown image", "cannot be asked", reason, "still attached"] {
@@ -2923,7 +2953,7 @@ fn unmount_without_record_keeps_a_mount_that_it_cannot_ask() {
 #[test]
 fn unmount_without_record_refuses_the_mount_of_another_user() {
     let options = ["--user", "--map-root-user"];
-    if !common::namespaces_usable(&options) {
+    if !namespaces_usable(&options) {
         return;
     }
     let f = fixture!();
