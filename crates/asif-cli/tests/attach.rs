@@ -104,6 +104,30 @@ fn servers_below(root: &Path) -> Vec<u32> {
         .collect()
 }
 
+/// Wait until process `pid` has ended with all its threads, as `asif` itself sees it: its command
+/// line is empty as soon as its first thread has ended, while others may still hold the mount.
+fn wait_ended(pid: u32) {
+    let pid = rustix::process::Pid::from_raw(pid.cast_signed()).unwrap();
+    let pidfd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::SRCH) => return,
+        Err(e) => panic!("cannot watch process {pid:?}: {e}"),
+    };
+    let timeout = rustix::event::Timespec::try_from(PATIENCE).unwrap();
+    let mut fds = [rustix::event::PollFd::new(
+        &pidfd,
+        rustix::event::PollFlags::IN,
+    )];
+    loop {
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(0) => panic!("timed out: process {pid:?} did not end"),
+            Ok(_) => return,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => panic!("cannot wait for process {pid:?}: {e}"),
+        }
+    }
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !done() {
@@ -785,8 +809,9 @@ fn target_claimed_by_another_attach_is_refused() {
     let f = fixture!();
     let img = f.image("a.asif", &small_image());
     // A dead mount must not be touched either: the other command may be about to replace it.
-    signal(f.attach_ok(&img), "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let killed = f.attach_ok(&img);
+    signal(killed, "KILL");
+    wait_ended(killed);
     let dead = mounts_below(&f.root);
     assert_eq!(dead.len(), 1);
     let claim = File::create(f.lock_file()).unwrap();
@@ -826,7 +851,7 @@ fn attach_reports_and_removes_what_a_dead_server_left() {
         let start = state.split_once("\"start_time\":").unwrap().1;
         let start = start.split(',').next().unwrap();
         signal(pid, "KILL");
-        wait_until("the server dies", || servers_below(&f.root).is_empty());
+        wait_ended(pid);
         if detach {
             fusermount(&["-u"], &f.mnt);
         }
@@ -979,7 +1004,7 @@ fn killed_server_is_cleaned_up_by_unmount() {
     // Keeps the dead mount busy, so only a lazy unmount can remove it.
     let open = File::open(f.mnt.join("disk.raw")).unwrap();
     signal(pid, "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     assert_eq!(mounts_below(&f.root).len(), 1);
     let r = f.unmount();
     assert_eq!((r.code, r.err.as_str()), (0, ""));
@@ -995,8 +1020,9 @@ fn killed_server_is_cleaned_up_by_unmount() {
 fn killed_server_does_not_block_a_new_attach() {
     let f = fixture!();
     let img = f.image("a.asif", &small_image());
-    signal(f.attach_ok(&img), "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let killed = f.attach_ok(&img);
+    signal(killed, "KILL");
+    wait_ended(killed);
     let r = f.attach(&img);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.err.contains("no longer running; unmounted"), "{}", r.err);
@@ -1111,8 +1137,9 @@ fn state_without_server_and_mount_is_cleaned_up() {
     let f = fixture!();
     let img = f.image("a.asif", &small_image());
     let leave_stale_state = || {
-        signal(f.attach_ok(&img), "KILL");
-        wait_until("the server dies", || servers_below(&f.root).is_empty());
+        let killed = f.attach_ok(&img);
+        signal(killed, "KILL");
+        wait_ended(killed);
         fusermount(&["-u"], &f.mnt);
         assert_eq!(f.state_files().len(), 1);
     };
@@ -1131,8 +1158,9 @@ fn state_without_server_and_mount_is_cleaned_up() {
     f.assert_attached();
 
     // Even the directory itself may be gone.
-    signal(f.server(), "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    let killed = f.server();
+    signal(killed, "KILL");
+    wait_ended(killed);
     fusermount(&["-u"], &f.mnt);
     fs::remove_dir(&f.mnt).unwrap();
     let r = f.unmount();
@@ -1497,7 +1525,7 @@ fn a_failure_reported_by_an_ended_server_is_passed_on_once() {
     let start = state.split_once("\"start_time\":").unwrap().1;
     let start = start.split(',').next().unwrap();
     signal(pid, "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     let status = f.state_dir().join(format!("{pid}-{start}.status"));
     fs::write(status, "{\"Failed\":\"final words\"}").unwrap();
     let r = f.unmount();
@@ -1973,7 +2001,7 @@ fn closing_a_file_saves_its_changes() {
     disk.write_all_at(&[7; 3000], CS as u64 + 10).unwrap();
     drop(disk);
     signal(pid, "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     let mut want = small_raw();
     want[CS + 10..CS + 3010].fill(7);
     f.assert_content(&img, &want);
@@ -1990,7 +2018,7 @@ fn synchronous_writes_are_durable_when_they_return() {
     let disk = disk.unwrap();
     disk.write_all_at(&[7; 3000], CS as u64 + 10).unwrap();
     signal(pid, "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     drop(disk);
     let mut want = small_raw();
     want[CS + 10..CS + 3010].fill(7);
@@ -2437,7 +2465,7 @@ fn a_killed_server_loses_nothing_that_was_synced() {
             workers.into_iter().map(|w| w.join().unwrap()).collect()
         });
         drop(disk);
-        wait_until("the server dies", || servers_below(&f.root).is_empty());
+        wait_ended(pid);
 
         let r = f.asif(&["check".as_ref(), img.as_path()]);
         assert_eq!(r.code, 0, "{}", r.out);
@@ -2492,7 +2520,7 @@ fn an_apfs_commit_survives_a_killed_server_without_any_sync() {
     // copy of `disk`, everything is saved.
     let server = rustix::process::Pid::from_raw(pid as i32).unwrap();
     rustix::process::kill_process(server, rustix::process::Signal::KILL).unwrap();
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     drop(disk);
     assert_eq!(f.unmount().code, 1);
     f.assert_content(&img, &want);
@@ -2699,7 +2727,7 @@ fn a_killed_server_that_could_not_save_is_reported() {
     drop(disk);
     assert_eq!(f.unmount().code, 1);
     signal(pid, "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     let r = f.unmount();
     assert_eq!(r.code, 1);
     for part in ["ended before", "a.asif cannot be saved", "No space left"] {
@@ -2877,7 +2905,7 @@ fn a_dead_writer_without_record_is_a_failure() {
         drop(disk);
         fs::remove_file(f.state_files().remove(0)).unwrap();
         signal(pid, "KILL");
-        wait_until("the server dies", || servers_below(&f.root).is_empty());
+        wait_ended(pid);
         let r = if attach { f.attach(&img) } else { f.unmount() };
         assert_eq!(r.code, i32::from(!attach), "{}", r.err);
         assert!(r.err.contains(died), "{}", r.err);
@@ -3065,7 +3093,7 @@ fn a_writer_that_died_elsewhere_is_mentioned() {
     let (pid, disk) = f.attach_writable(&img);
     drop(disk);
     signal(pid, "KILL");
-    wait_until("the server dies", || servers_below(&f.root).is_empty());
+    wait_ended(pid);
     let other = f.other();
     let r = f.attach_writable_at(&img, &other);
     assert_eq!(r.code, 0, "{}", r.err);
