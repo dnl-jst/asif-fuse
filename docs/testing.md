@@ -407,6 +407,12 @@ linux-apfs-rw. The control test, run 51710048709 with `corrupt=true`, failed as 
 and Linux passed, verify found `linux-blank` with "content is 31e71a…, expected d0af72…" (58
 passed, 1 failed). These runs were before the encrypted images were added.
 
+With the encrypted images (2026-12-25, `macos-26` runner, commit 6318889): run 51850884412
+passed, "12 images: 102 passed, 0 failed" on macOS. `asif to-raw` of Apple's two encrypted
+images was identical to Apple's conversion, and all five encrypted images from Linux were
+reported as encrypted and had the expected content. The control test with `corrupt=true` has
+not been run again since the encrypted images were added.
+
 ## More tests without root (Task 11)
 
 Everything in this section runs without root. The fuzzing, mutation and coverage runs were done on 2026-12-22 and 2026-12-23 on the system above (12 cores, 15 GB of memory), each in a `systemd-run --user --scope` with at most 6 GB of memory.
