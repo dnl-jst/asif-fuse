@@ -7,7 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "rand", "std"] }
+# Encrypted images: one RustCrypto generation (cipher 0.5, digest 0.11).
+aes = "0.9"
+cbc = { version = "0.2", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.8", default-features = false }
 
 [lints]
 workspace = true

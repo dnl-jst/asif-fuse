@@ -3,6 +3,7 @@
 
 mod check;
 mod create;
+pub mod encrypted;
 mod entry;
 mod error;
 mod geometry;
