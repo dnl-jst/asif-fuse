@@ -37,10 +37,38 @@ fn refused(b: ImageBuilder) -> Error {
 
 /// Open the stored bytes afresh and require a clean structure and the given content.
 fn reopen(rec: &SimStorage, want: &[u8]) -> Image<MemStorage> {
-    let img = Image::from_storage(MemStorage::new(rec.bytes())).unwrap();
+    reopen_on(&Plain, rec, want)
+}
+
+/// [`writable`] for the image stored as `stack` builds it.
+fn writable_on<T: Stack>(stack: &T, b: ImageBuilder) -> (SimStorage, Image<T::On<SimStorage>>) {
+    let rec = SimStorage::new(stack.file(b.build()));
+    let img = Image::from_storage_writable(stack.on(rec.clone())).unwrap();
+    (rec, img)
+}
+
+/// [`reopen`] for the image stored as `stack` builds it.
+fn reopen_on<T: Stack>(stack: &T, rec: &SimStorage, want: &[u8]) -> Image<T::On<MemStorage>> {
+    let img = Image::from_storage(stack.on(MemStorage::new(rec.bytes()))).unwrap();
     assert_eq!(img.check().unwrap().problems, [""; 0]);
     assert_same(&read_all(&img), want, "reopened image");
     img
+}
+
+/// Run a fault test on a plain and on an encrypted image file: `$name` on [`Plain`],
+/// `$name` with `encrypted_` in front on [`Encrypted`]. Faults hit the file, below the
+/// encryption, and fault rules look at the plaintext of the writes.
+macro_rules! on_both {
+    ($name:ident, $encrypted:ident, $body:ident) => {
+        #[test]
+        fn $name() {
+            $body(&Plain);
+        }
+        #[test]
+        fn $encrypted() {
+            $body(&Encrypted::new());
+        }
+    };
 }
 
 fn put_u64(bytes: &mut [u8], off: usize, v: u64) {
@@ -193,20 +221,25 @@ fn partial_to_full_extends_a_truncated_chunk() {
     assert_eq!(rec.bytes().len(), (p as usize + 1) * CS);
 }
 
-#[test]
-fn failed_conversion_leaves_the_chunk_partial() {
+on_both!(
+    failed_conversion_leaves_the_chunk_partial,
+    encrypted_failed_conversion_leaves_the_chunk_partial,
+    failed_conversion_leaves_the_chunk_partial_on
+);
+
+fn failed_conversion_leaves_the_chunk_partial_on(stack: &impl Stack) {
     let states: Vec<u8> = (0..64).map(|s| (s % 2) as u8).collect();
     let b = || builder().partial(0, &[0xEE; CS], &states);
     let mut model = vec![0; 8 * CS];
     for s in (0..64).filter(|s| s % 2 == 1) {
         model[s * 512..(s + 1) * 512].fill(0xEE);
     }
-    let (rec, img) = writable(b());
+    let (rec, img) = writable_on(stack, b());
     img.write_at(&[9; 2048], 0).unwrap();
     let steps = rec.op_count();
     assert!(steps > 32, "{steps}");
     for step in 0..steps {
-        let (rec, img) = writable(b());
+        let (rec, img) = writable_on(stack, b());
         rec.fail_nth(step, ENOSPC);
         is_io(img.write_at(&[9; 2048], 0), ENOSPC);
         assert!(matches!(
@@ -219,20 +252,28 @@ fn failed_conversion_leaves_the_chunk_partial() {
         let mut now = model.clone();
         now[..2048].fill(9);
         img.flush().unwrap();
-        reopen(&rec, &now);
+        reopen_on(stack, &rec, &now);
     }
 }
 
-#[test]
-fn torn_data_of_a_failed_conversion_never_shows() {
+on_both!(
+    torn_data_of_a_failed_conversion_never_shows,
+    encrypted_torn_data_of_a_failed_conversion_never_shows,
+    torn_data_of_a_failed_conversion_never_shows_on
+);
+
+fn torn_data_of_a_failed_conversion_never_shows_on(stack: &impl Stack) {
     // The data write stores 700 bytes and then fails: sector 0 (state 0) now holds 0x99.
-    let (rec, img) = writable(builder().partial(0, &[0xEE; CS], &[0, 0, 1]));
-    rec.fail_if(|op| match op {
-        Op::Write { data, .. } if data[0] == 0x99 => Some(Fault {
-            errno: ENOSPC,
-            written: 700,
-        }),
-        _ => None,
+    let (rec, img) = writable_on(stack, builder().partial(0, &[0xEE; CS], &[0, 0, 1]));
+    let plain = stack.clone();
+    rec.fail_if(move |op| {
+        plain
+            .plain_data(op)
+            .is_some_and(|data| data[0] == 0x99)
+            .then_some(Fault {
+                errno: ENOSPC,
+                written: 700,
+            })
     });
     is_io(img.write_at(&[0x99; 1024], 0), ENOSPC);
     rec.heal();
@@ -243,7 +284,7 @@ fn torn_data_of_a_failed_conversion_never_shows() {
     model[5000..5005].fill(1);
     assert_same(&read_all(&img), &model, "after the next conversion");
     img.flush().unwrap();
-    reopen(&rec, &model);
+    reopen_on(stack, &rec, &model);
 }
 
 // ---- short last logical chunk ----
@@ -437,16 +478,24 @@ fn size_of_a_single_sector() {
     assert_eq!(again.chunk_state(0).unwrap(), ChunkState::Unmapped);
 }
 
-#[test]
-fn failed_write_to_the_short_chunk_keeps_its_states() {
+on_both!(
+    failed_write_to_the_short_chunk_keeps_its_states,
+    encrypted_failed_write_to_the_short_chunk_keeps_its_states,
+    failed_write_to_the_short_chunk_keeps_its_states_on
+);
+
+fn failed_write_to_the_short_chunk_keeps_its_states_on(stack: &impl Stack) {
     let b = short(builder()).partial(2, &[0xEE; CS], &[1, 0, 0]);
-    let (rec, img) = writable(b);
-    rec.fail_if(|op| match op {
-        Op::Write { data, .. } if data[0] == 0x99 => Some(Fault {
-            errno: ENOSPC,
-            written: 900,
-        }),
-        _ => None,
+    let (rec, img) = writable_on(stack, b);
+    let plain = stack.clone();
+    rec.fail_if(move |op| {
+        plain
+            .plain_data(op)
+            .is_some_and(|data| data[0] == 0x99)
+            .then_some(Fault {
+                errno: ENOSPC,
+                written: 900,
+            })
     });
     is_io(img.write_at(&[0x99; 1024], (TAIL + 512) as u64), ENOSPC);
     rec.heal();
@@ -457,7 +506,7 @@ fn failed_write_to_the_short_chunk_keeps_its_states() {
     img.write_at(&[1; 10], (TAIL + 600) as u64).unwrap();
     model[TAIL + 600..TAIL + 610].fill(1);
     img.flush().unwrap();
-    reopen(&rec, &model);
+    reopen_on(stack, &rec, &model);
 }
 
 // ---- allocation ----
@@ -482,9 +531,14 @@ fn append_after_truncated_file() {
     reopen(&rec, &model);
 }
 
-#[test]
-fn failed_new_chunk_is_never_visible_and_zero_when_reused() {
-    let (rec, img) = writable(builder().full(0, &[1; CS]));
+on_both!(
+    failed_new_chunk_is_never_visible_and_zero_when_reused,
+    encrypted_failed_new_chunk_is_never_visible_and_zero_when_reused,
+    failed_new_chunk_is_never_visible_and_zero_when_reused_on
+);
+
+fn failed_new_chunk_is_never_visible_and_zero_when_reused_on(stack: &impl Stack) {
+    let (rec, img) = writable_on(stack, builder().full(0, &[1; CS]));
     let len = rec.bytes().len();
     rec.fail_if(|op| {
         matches!(op, Op::Write { .. }).then_some(Fault {
@@ -502,7 +556,7 @@ fn failed_new_chunk_is_never_visible_and_zero_when_reused() {
     img.write_at(&[5; 4], 4 * CS64 + 100).unwrap();
     model[4 * CS + 100..4 * CS + 104].fill(5);
     img.flush().unwrap();
-    reopen(&rec, &model);
+    reopen_on(stack, &rec, &model);
 }
 
 #[test]

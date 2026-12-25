@@ -10,3 +10,33 @@ license = "GPL-3.0-or-later"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The crypto of encrypted images is unusably slow without optimization: about 25 µs per 512-byte
+# block, which makes the tests that decrypt a lot (tests/crash.rs) take minutes. Only these
+# dependencies are optimized in debug builds; asif and asif-cli stay debuggable.
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.cbc]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.block-padding]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.inout]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.cpufeatures]
+opt-level = 3

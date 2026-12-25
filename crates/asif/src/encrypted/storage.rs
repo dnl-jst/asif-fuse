@@ -192,24 +192,37 @@ impl<S: Storage> EncryptedStorage<S> {
             .collect()
     }
 
-    /// The plaintext of block `n` into `block`: decrypted if it lies below `len`, else zeros.
-    fn load(&self, n: u64, len: u64, block: &mut [u8]) -> io::Result<()> {
-        if n * B >= len {
-            block.fill(0);
-            return Ok(());
+    /// The plaintext of block `i` of a segment that starts with block `n` into `block`:
+    /// decrypted from `old`, the ciphertext of the segment's blocks inside the payload, or zeros
+    /// if the block lies past its end.
+    fn plain_block(&self, old: &[u8], n: u64, i: usize, block: &mut [u8]) -> io::Result<()> {
+        match old.get(i * BLOCK..(i + 1) * BLOCK) {
+            Some(cipher) => {
+                block.copy_from_slice(cipher);
+                self.decrypt(n + i as u64, block)
+            }
+            None => {
+                block.fill(0);
+                Ok(())
+            }
         }
-        self.inner.read_exact_at(block, self.offset + n * B)?;
-        self.decrypt(n, block)
     }
 
     /// Write `buf` at `off`. The caller holds `resize`; blocks at or past `len` count as zeros.
     /// `buf` is not empty, and its end is checked with [`range_end`].
+    ///
+    /// A failed write to the inner storage may have stored part of a block, which then decrypts
+    /// to garbage, also in bytes outside `buf`. So the old ciphertext of the blocks is read
+    /// first, and put back after a failure; what the write added past `len` is cut off again.
+    /// If that fails too, the error says so and is never one of "no room": callers that go on
+    /// after a full disk must not go on after this.
     fn write_blocks(&self, buf: &[u8], off: u64, len: u64) -> io::Result<()> {
         let end = off + buf.len() as u64;
         let (first, last) = (off / B, (end - 1) / B);
         let _locks = self.lock_write(first, last);
         let mut segment =
             Vec::with_capacity((last - first + 1).min((SEGMENT / BLOCK) as u64) as usize * BLOCK);
+        let mut old = Vec::with_capacity(segment.capacity());
         let mut n = first;
         let mut done = 0;
         while n <= last {
@@ -217,25 +230,57 @@ impl<S: Storage> EncryptedStorage<S> {
             segment.clear();
             segment.resize(count as usize * BLOCK, 0);
             let start = n * B;
+            old.clear();
+            old.resize(
+                len.saturating_sub(start).min(segment.len() as u64) as usize,
+                0,
+            );
+            if !old.is_empty() {
+                self.inner.read_exact_at(&mut old, self.offset + start)?;
+            }
             // Bytes of the segment before and after the part `buf` covers.
             let head = (off.max(start) - start) as usize;
             let take = ((end - start) as usize).min(segment.len()) - head;
             if head > 0 {
-                self.load(n, len, &mut segment[..BLOCK])?;
+                self.plain_block(&old, n, 0, &mut segment[..BLOCK])?;
             }
             if head + take < segment.len() && !(head > 0 && count == 1) {
                 let tail = segment.len() - BLOCK;
-                self.load(n + count - 1, len, &mut segment[tail..])?;
+                self.plain_block(&old, n, count as usize - 1, &mut segment[tail..])?;
             }
             segment[head..head + take].copy_from_slice(&buf[done..done + take]);
             for (i, block) in segment.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
                 self.encrypt(n + i as u64, block)?;
             }
-            self.inner.write_all_at(&segment, self.offset + start)?;
+            if let Err(e) = self.inner.write_all_at(&segment, self.offset + start) {
+                let grew = start + segment.len() as u64 > len;
+                return Err(self.undo(e, start, &old, grew.then_some(len)));
+            }
             done += take;
             n += count;
         }
         Ok(())
+    }
+
+    /// After `err`, a failed write of the blocks from payload offset `start`: write back their
+    /// old ciphertext `old`, and cut the payload back to `cut` if given. Returns `err` if that
+    /// worked, else an error that names both and is no "no room" error.
+    fn undo(&self, err: io::Error, start: u64, old: &[u8], cut: Option<u64>) -> io::Error {
+        let restore = || {
+            if !old.is_empty() {
+                self.inner.write_all_at(old, self.offset + start)?;
+            }
+            match cut {
+                Some(len) => self.inner.set_len(self.offset + len),
+                None => Ok(()),
+            }
+        };
+        match restore() {
+            Ok(()) => err,
+            Err(again) => io::Error::other(format!(
+                "{err}; restoring the encrypted blocks this write may have torn failed: {again}"
+            )),
+        }
     }
 
     /// Write zeros over `from..to`, in pieces of at most [`SEGMENT`] bytes; blocks only partly

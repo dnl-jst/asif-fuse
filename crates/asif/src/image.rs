@@ -120,6 +120,13 @@ pub fn open_image(
     }
 }
 
+impl Image<AnyStorage> {
+    /// True if the image is encrypted, that is, read through the decrypted view of its file.
+    pub fn is_encrypted(&self) -> bool {
+        self.storage.is_encrypted()
+    }
+}
+
 /// Judge an attempt to lock the image file. Without lock support in the file system reading goes
 /// on, but writing (`exclusive`) is refused.
 pub(crate) fn lock_outcome(
@@ -191,11 +198,6 @@ impl<S: Storage> Image<S> {
             }),
             writable: false,
         })
-    }
-
-    /// The storage the image is read from and written to.
-    pub fn storage(&self) -> &S {
-        &self.storage
     }
 
     /// Logical size of the image in bytes.

@@ -9,10 +9,9 @@ use std::path::{Path, PathBuf};
 
 use asif::encrypted::{EncryptedStorage, EncryptionHeader, Keys, unlock};
 use asif::{
-    AnyStorage, CreateOptions, Error, FileStorage, Image, Storage, create, create_encrypted,
-    open_image,
+    CreateOptions, Error, FileStorage, Image, Storage, create, create_encrypted, open_image,
 };
-use common::{MemStorage, pseudo_random};
+use common::{Fault, MemStorage, Op, SimStorage, pseudo_random};
 
 const PASSPHRASE: &[u8] = b"asif-test-passphrase-1";
 
@@ -180,10 +179,10 @@ fn open_image_reads_plain_and_encrypted() {
     let calls = Cell::new(0);
     let p = open_image(&plain, false, &mut unlocker(b"pw", &calls)).unwrap();
     assert_eq!(calls.get(), 0, "no callback for plain images");
-    assert!(matches!(p.storage(), AnyStorage::Plain(_)));
+    assert!(!p.is_encrypted());
     let e = open_image(&encrypted, false, &mut unlocker(b"pw", &calls)).unwrap();
     assert_eq!(calls.get(), 1);
-    assert!(e.storage().is_encrypted());
+    assert!(e.is_encrypted());
     assert_eq!(p.size(), e.size());
     let content = read_all(&p);
     assert!(content == expected());
@@ -291,4 +290,112 @@ fn create_encrypted_wants_empty_storage_and_a_valid_count() {
     });
     assert_eq!(storage.bytes(), [0u8; 0]);
     assert_eq!(asif::CREATE_ITERATIONS, 300_000);
+}
+
+const ENOSPC: i32 = 28;
+
+/// A new encrypted image on a simulated disk, with 512 bytes of 0xAA at 0, flushed.
+fn encrypted_on_sim() -> (SimStorage, Image<EncryptedStorage<SimStorage>>) {
+    let disk = SimStorage::default();
+    let storage = create_encrypted(disk.clone(), b"pw", 1000).unwrap();
+    let image = create(storage, &options()).unwrap();
+    image.write_at(&[0xAA; 512], 0).unwrap();
+    image.flush().unwrap();
+    (disk, image)
+}
+
+fn reopen_encrypted(disk: &SimStorage) -> Image<EncryptedStorage<MemStorage>> {
+    let file = MemStorage::new(disk.bytes());
+    let header = EncryptionHeader::read(&file).unwrap();
+    let keys = unlock(&header, b"pw").unwrap();
+    let image = Image::from_storage(EncryptedStorage::new(file, &header, keys).unwrap()).unwrap();
+    assert_eq!(image.check().unwrap().problems, Vec::<String>::new());
+    image
+}
+
+fn first_sector<S: Storage>(image: &Image<S>) -> Vec<u8> {
+    let mut b = vec![0; 512];
+    image.read_at(&mut b, 0).unwrap();
+    b
+}
+
+/// Fail writes of one block, storing only 400 bytes of it; `times` of them, or all if `None`.
+fn tear_block_writes(disk: &SimStorage, times: Option<usize>) {
+    let mut left = times.unwrap_or(usize::MAX);
+    disk.fail_if(move |op| match op {
+        Op::Write { data, .. } if data.len() == 512 && left > 0 => {
+            left -= 1;
+            Some(Fault {
+                errno: ENOSPC,
+                written: 400,
+            })
+        }
+        _ => None,
+    });
+}
+
+/// Review finding: a short write tore the ciphertext block of a read-modify-write, so bytes the
+/// write did not cover decrypted to garbage, and as "no room" did not poison the image, the next
+/// flush made that durable. Now the old ciphertext is put back.
+#[test]
+fn torn_block_of_a_failed_write_is_restored() {
+    let (disk, image) = encrypted_on_sim();
+    tear_block_writes(&disk, Some(1));
+    match image.write_at(&[0x11; 10], 300) {
+        Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(ENOSPC), "{e}"),
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(!image.is_poisoned());
+    assert_eq!(first_sector(&image), [0xAA; 512]);
+    disk.heal();
+    image.flush().unwrap();
+    assert_eq!(first_sector(&reopen_encrypted(&disk)), [0xAA; 512]);
+    // And the image is still usable.
+    image.write_at(&[0x11; 10], 300).unwrap();
+    image.flush().unwrap();
+    let mut want = [0xAA; 512];
+    want[300..310].fill(0x11);
+    assert_eq!(first_sector(&reopen_encrypted(&disk)), want);
+}
+
+/// The same, when putting the old block back fails as well: the image is poisoned, and the
+/// message still names the first error.
+#[test]
+fn torn_block_that_cannot_be_restored_poisons() {
+    let (disk, image) = encrypted_on_sim();
+    tear_block_writes(&disk, None);
+    match image.write_at(&[0x11; 10], 300) {
+        Err(Error::Io(e)) => {
+            let m = e.to_string();
+            assert!(m.contains("os error 28") && m.contains("restoring"), "{m}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(image.is_poisoned());
+    disk.heal();
+    assert!(matches!(image.write_at(&[1], 0), Err(Error::Poisoned)));
+    assert!(matches!(image.flush(), Err(Error::Poisoned)));
+}
+
+/// A failed write past the end of the payload leaves no partial block behind: the payload is
+/// cut back to whole blocks, so the image still opens.
+#[test]
+fn failed_extension_is_cut_back() {
+    let disk = SimStorage::new(vec![]);
+    let storage = create_encrypted(disk.clone(), b"pw", 1000).unwrap();
+    storage.write_all_at(&[1; 1024], 0).unwrap();
+    let len = disk.bytes().len();
+    disk.fail_if(|op| {
+        matches!(op, Op::Write { .. }).then_some(Fault {
+            errno: ENOSPC,
+            written: 700,
+        })
+    });
+    let e = storage.write_all_at(&[2; 3000], 1024).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(ENOSPC));
+    assert_eq!(disk.bytes().len(), len);
+    assert_eq!(storage.len().unwrap(), 1024);
+    let mut b = [0; 1024];
+    storage.read_exact_at(&mut b, 0).unwrap();
+    assert_eq!(b, [1; 1024]);
 }

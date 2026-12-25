@@ -13,60 +13,8 @@ use std::sync::Barrier;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use asif::encrypted::{EncryptedStorage, EncryptionHeader, Keys, new_header};
 use asif::{Image, Storage};
 use common::*;
-
-/// How the storage the image uses is built on the file.
-trait Stack: Sync {
-    /// The storage the image uses, on top of a file of type `B`.
-    type On<B: Storage>: Storage;
-    /// The file that holds the plain image `image`.
-    fn file(&self, image: Vec<u8>) -> Vec<u8>;
-    /// The storage the image uses, on top of the file `base`.
-    fn on<B: Storage>(&self, base: B) -> Self::On<B>;
-}
-
-/// The image is the file.
-struct Plain;
-
-impl Stack for Plain {
-    type On<B: Storage> = B;
-    fn file(&self, image: Vec<u8>) -> Vec<u8> {
-        image
-    }
-    fn on<B: Storage>(&self, base: B) -> B {
-        base
-    }
-}
-
-/// The image is the decrypted payload of an encrypted file.
-struct Encrypted {
-    header: EncryptionHeader,
-    keys: [u8; 52],
-}
-
-impl Encrypted {
-    fn new() -> Self {
-        let (header, keys) = new_header(b"pw", 1000).unwrap();
-        Encrypted {
-            header,
-            keys: *keys.to_bytes(),
-        }
-    }
-}
-
-impl Stack for Encrypted {
-    type On<B: Storage> = EncryptedStorage<B>;
-    fn file(&self, image: Vec<u8>) -> Vec<u8> {
-        let file = MemStorage::new(self.header.serialize());
-        self.on(file.clone()).write_all_at(&image, 0).unwrap();
-        file.bytes()
-    }
-    fn on<B: Storage>(&self, base: B) -> EncryptedStorage<B> {
-        EncryptedStorage::new(base, &self.header, Keys::from_bytes(&self.keys)).unwrap()
-    }
-}
 
 const CS: usize = 32768;
 const SECTOR: usize = 512;
@@ -452,9 +400,10 @@ fn repeated_crashes_do_not_add_up() {
     crashes_do_not_add_up(&Plain, 4);
 }
 
-// Fewer seeds on encrypted images: the tests are built without optimization, and checking every
-// crash state decrypts a lot, about 25 times slower than reading a plain image. The write path
-// is the same; what these add is the encrypted storage under it.
+// Fewer seeds on encrypted images: checking every crash state decrypts a lot, and even with the
+// crypto crates optimized (see Cargo.toml) the CBC and HMAC code instantiated in the unoptimized
+// asif crate makes that much slower than reading a plain image. The write path is the same;
+// what these add is the encrypted storage under it.
 
 #[test]
 fn encrypted_crash_preserves_last_flush() {
