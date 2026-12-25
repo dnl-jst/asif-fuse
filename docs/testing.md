@@ -236,7 +236,7 @@ Found by comparing two volumes with the same UUIDs that different users had crea
 
 It also stores its own name, `mkapfs by eafer ()`, which stays, and random UUIDs. Host name, user name and paths are not in it.
 
-Run on 2026-12-22 at commit e4d71be with `sudo scripts/root-tests.sh`: all 24 root tests passed, including these three, none skipped, nothing left behind. `apfsck`, also with `-c` and `-w`, found nothing in the new volumes after writing.
+Run on 2026-12-22 at commit e4d71be and again on 2026-12-25 at commit eb79070 with `sudo scripts/root-tests.sh`: each time all 24 root tests passed, including these three, none skipped, nothing left behind. `apfsck`, also with `-c` and `-w`, found nothing in the new volumes after writing.
 
 | Test | Checks | Result |
 |---|---|---|
