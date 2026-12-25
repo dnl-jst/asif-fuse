@@ -294,27 +294,11 @@ impl PassphraseEntry {
 mod tests {
     use super::*;
     use crate::encrypted::keys::{new_header_with, tests::fixed_secrets};
-    use crate::encrypted::{Keys, MAGIC};
+    use crate::encrypted::{MAGIC, unlock};
     use crate::{Error, Storage};
     use std::io;
 
     const E: usize = 0x1dc;
-
-    fn be32(b: &[u8], o: usize) -> u32 {
-        u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
-    }
-
-    fn be64(b: &[u8], o: usize) -> u64 {
-        u64::from_be_bytes(b[o..o + 8].try_into().unwrap())
-    }
-
-    fn put32(b: &mut [u8], o: usize, v: u32) {
-        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
-    }
-
-    fn put64(b: &mut [u8], o: usize, v: u64) {
-        b[o..o + 8].copy_from_slice(&v.to_be_bytes());
-    }
 
     fn sample() -> (EncryptionHeader, Vec<u8>) {
         let (header, _) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
@@ -435,7 +419,7 @@ mod tests {
         raw[0x444..0x544].fill(0xEE);
         let parsed = EncryptionHeader::parse(&raw).unwrap();
         assert_eq!(parsed.passphrases, header.passphrases);
-        assert!(Keys::unlock(&parsed, b"pw").is_ok());
+        assert!(unlock(&parsed, b"pw").is_ok());
 
         // Only the type 2 entry.
         put32(&mut raw, 0x48, 1);

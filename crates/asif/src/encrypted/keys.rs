@@ -22,21 +22,6 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// Unwrap the keys with `passphrase`, trying each passphrase entry in turn.
-    ///
-    /// The passphrase is used as the exact bytes given, as macOS does: no Unicode normalisation,
-    /// no trimming. [`Error::WrongPassphrase`] if no entry unwraps.
-    pub fn unlock(header: &EncryptionHeader, passphrase: &[u8]) -> Result<Keys, Error> {
-        header
-            .passphrases
-            .iter()
-            .find_map(|entry| {
-                let kek = kek(passphrase, &entry.salt, entry.iterations);
-                unwrap(&kek, &entry.wrap_iv, &entry.wrapped)
-            })
-            .ok_or(Error::WrongPassphrase)
-    }
-
     /// The keys as 52 bytes, AES key first, for handing them to another process.
     pub fn to_bytes(&self) -> Zeroizing<[u8; 52]> {
         let mut b = Zeroizing::new([0; 52]);
@@ -81,9 +66,22 @@ impl Drop for Keys {
 
 impl ZeroizeOnDrop for Keys {}
 
-/// Shorthand for [`Keys::unlock`].
+/// Unwrap the keys of an encrypted image with `passphrase`, trying each passphrase entry in turn.
+///
+/// The passphrase is used as the exact bytes given, as macOS does: no Unicode normalisation,
+/// no trimming. Entries with an iteration count outside 1 to 10 000 000 are skipped, as
+/// [`EncryptionHeader::parse`] refuses them, so a header built by hand cannot make unlocking
+/// take hours. [`Error::WrongPassphrase`] if no entry unwraps.
 pub fn unlock(header: &EncryptionHeader, passphrase: &[u8]) -> Result<Keys, Error> {
-    Keys::unlock(header, passphrase)
+    header
+        .passphrases
+        .iter()
+        .filter(|entry| (1..=MAX_ITERATIONS).contains(&entry.iterations))
+        .find_map(|entry| {
+            let kek = kek(passphrase, &entry.salt, entry.iterations);
+            unwrap(&kek, &entry.wrap_iv, &entry.wrapped)
+        })
+        .ok_or(Error::WrongPassphrase)
 }
 
 /// The random values of a new header; given by the caller only in tests.
@@ -241,12 +239,8 @@ pub(crate) mod tests {
     fn unlock_finds_the_keys() {
         let (header, keys) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
         assert_eq!(*keys.to_bytes(), fixed_key_bytes());
-        let unlocked = Keys::unlock(&header, b"pw").unwrap();
+        let unlocked = unlock(&header, b"pw").unwrap();
         assert_eq!(*unlocked.to_bytes(), *keys.to_bytes());
-        assert_eq!(
-            *unlock(&header, b"pw").unwrap().to_bytes(),
-            *keys.to_bytes()
-        );
         assert_eq!(unlocked.aes_key()[..], fixed_key_bytes()[..32]);
         assert_eq!(unlocked.hmac_key()[..], fixed_key_bytes()[32..]);
     }
@@ -256,13 +250,13 @@ pub(crate) mod tests {
         let (header, _) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
         for wrong in [&b"pW"[..], b"", b"p", b"pw\n", b"pw\0\0x"] {
             assert!(matches!(
-                Keys::unlock(&header, wrong),
+                unlock(&header, wrong),
                 Err(Error::WrongPassphrase)
             ));
         }
         // A property of PBKDF2-HMAC, not of this code: HMAC pads a short key with zero bytes, so
         // trailing zero bytes of a passphrase make no difference.
-        assert!(Keys::unlock(&header, b"pw\0").is_ok());
+        assert!(unlock(&header, b"pw\0").is_ok());
     }
 
     #[test]
@@ -275,7 +269,7 @@ pub(crate) mod tests {
         plain[52..56].copy_from_slice(b"CKIF");
         entry.wrapped = wrap(&kek, &entry.wrap_iv, &plain);
         assert!(matches!(
-            Keys::unlock(&header, b"pw"),
+            unlock(&header, b"pw"),
             Err(Error::WrongPassphrase)
         ));
         // With the marker but a different last byte.
@@ -283,12 +277,12 @@ pub(crate) mod tests {
         plain[56] = 1;
         header.passphrases[0].wrapped = wrap(&kek, &header.passphrases[0].wrap_iv, &plain);
         assert!(matches!(
-            Keys::unlock(&header, b"pw"),
+            unlock(&header, b"pw"),
             Err(Error::WrongPassphrase)
         ));
         plain[56] = 0;
         header.passphrases[0].wrapped = wrap(&kek, &header.passphrases[0].wrap_iv, &plain);
-        assert!(Keys::unlock(&header, b"pw").is_ok());
+        assert!(unlock(&header, b"pw").is_ok());
     }
 
     #[test]
@@ -296,8 +290,31 @@ pub(crate) mod tests {
         let (mut header, keys) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
         let (other, _) = new_header_with(b"other", 1000, fixed_secrets()).unwrap();
         header.passphrases.insert(0, other.passphrases[0].clone());
-        let unlocked = Keys::unlock(&header, b"pw").unwrap();
+        let unlocked = unlock(&header, b"pw").unwrap();
         assert_eq!(*unlocked.to_bytes(), *keys.to_bytes());
+    }
+
+    #[test]
+    fn unlock_skips_entries_with_iteration_counts_parse_refuses() {
+        let (mut header, keys) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
+        let mut slow = header.passphrases[0].clone();
+        // Would take hours if it were tried; 0 lies outside the range as well.
+        slow.iterations = u32::MAX;
+        let mut zero = header.passphrases[0].clone();
+        zero.iterations = 0;
+        header.passphrases.insert(0, slow.clone());
+        header.passphrases.insert(0, zero.clone());
+        let start = std::time::Instant::now();
+        assert_eq!(
+            *unlock(&header, b"pw").unwrap().to_bytes(),
+            *keys.to_bytes()
+        );
+        header.passphrases = vec![slow, zero];
+        assert!(matches!(
+            unlock(&header, b"pw"),
+            Err(Error::WrongPassphrase)
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
@@ -349,8 +366,8 @@ pub(crate) mod tests {
             assert_eq!(h.data_offset, 0x4000);
             assert_eq!(EncryptionHeader::parse(&h.serialize()).unwrap(), *h);
         }
-        assert_eq!(*Keys::unlock(&a, b"pw").unwrap().to_bytes(), *ka.to_bytes());
-        assert_eq!(*Keys::unlock(&b, b"pw").unwrap().to_bytes(), *kb.to_bytes());
+        assert_eq!(*unlock(&a, b"pw").unwrap().to_bytes(), *ka.to_bytes());
+        assert_eq!(*unlock(&b, b"pw").unwrap().to_bytes(), *kb.to_bytes());
     }
 
     #[test]
@@ -369,9 +386,9 @@ pub(crate) mod tests {
         // The layout new images get is exactly the one macOS wrote.
         let raw = std::fs::read(path).unwrap();
         assert!(header.serialize() == raw[..0x4000], "{}", path.display());
-        assert!(Keys::unlock(&header, right).is_ok(), "{}", path.display());
+        assert!(unlock(&header, right).is_ok(), "{}", path.display());
         assert!(
-            matches!(Keys::unlock(&header, wrong), Err(Error::WrongPassphrase)),
+            matches!(unlock(&header, wrong), Err(Error::WrongPassphrase)),
             "{}",
             path.display()
         );
