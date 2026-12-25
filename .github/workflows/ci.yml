@@ -158,12 +158,10 @@ jobs:
           persist-credentials: false
       - name: actionlint
         run: docker run --rm --volume "$PWD:/repo:ro" --workdir /repo "$ACTIONLINT" -color
-      # scripts/root-tests.sh is not checked yet: shellcheck reports style findings there.
       - name: shellcheck
         run: >-
           docker run --rm --volume "$PWD:/repo:ro" --workdir /repo --entrypoint shellcheck
-          "$ACTIONLINT" scripts/container-tests.sh scripts/release-check.sh
-          packaging/containers/install-rust.sh ci/*.sh
+          "$ACTIONLINT" scripts/*.sh packaging/containers/install-rust.sh ci/*.sh
 
   containers:
     name: containers (${{ matrix.name }})

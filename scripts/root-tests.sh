@@ -206,6 +206,7 @@ stop_tests() {
 
 no_tests_left() {
     # Not with grep -q: it would close the pipe early, and with pipefail that looks like success.
+    # shellcheck disable=SC2143 # for the reason above
     [ -z "$(still_running | grep -v ' __serve ')" ]
 }
 
@@ -238,7 +239,7 @@ hold_loops() {
 
 # Detach exactly the loop devices that are held.
 detach_loops() {
-    local node fd= now try name
+    local node fd='' now name
     for node in "${!held[@]}"; do
         fd=${held[$node]}
         now=$(backing_of "$node")
@@ -257,7 +258,7 @@ detach_loops() {
         unset "held[$node]" "backing[$node]"
         [ -z "${unsure[$node]:-}" ] || continue
         # It is released when its last user is gone.
-        for try in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
             [ -e "/sys/block/${node#/dev/}/loop/backing_file" ] || continue 2
             sleep 0.2
         done
@@ -290,17 +291,17 @@ unmount_all() {
 # Remove everything that belongs to our directory. Fails if something had to be removed, or if
 # processes stay: then nothing below them is touched, as that would block as well.
 remove_left_over() {
-    local item round try found=0 seen now
+    local item found=0 seen now
     is_work_dir || { refuse; return 1; }
     # A process that we end may have finished its last step meanwhile, so look until there is
     # nothing.
-    for round in 1 2 3 4 5 6 7 8 9 10; do
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
         [ -n "$(left_over)" ] || [ "${#held[@]}" != 0 ] || return "$found"
         found=1
         # Nobody may create another loop device between looking for them and ending everything.
         # The servers go on, as whoever opens a device may need them.
         seen=
-        for try in 1 2 3 4 5; do
+        for _ in 1 2 3 4 5; do
             now=$(our_processes)
             [ "$now" != "$seen" ] || break
             seen=$now
@@ -405,12 +406,14 @@ as_user() {
 
 if [ $# = 1 ]; then
     # Opened by the user, so root never writes to a path that somebody else controls.
+    # shellcheck disable=SC2016 # $1 is expanded by the inner shell
     as_user sh -c ': > "$1"' sh "$1" || die "cannot write to $1"
     exec 3>&1 4>&2
     # In a session of its own: whatever ends us must not end it before we have cleaned up.
     # With -p it goes on writing the file if the terminal is gone.
     export -f as_user
     export user home
+    # shellcheck disable=SC2016 # $1 is expanded by the inner shell
     exec > >(exec setsid bash -c 'as_user tee -i -p -- "$1"' bash "$1") 2>&1
     tee_pid=$!
 fi
