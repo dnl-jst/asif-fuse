@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use asif::{Error, Image, Storage};
 use rustix::io::Errno;
 
-use crate::create::{SECTOR, new_image, sector_count};
+use crate::create::{SECTOR, new_image, new_passphrase, sector_count};
 use crate::output::NewFile;
+use crate::passphrase::Source;
 use crate::util::{Failure, nonzero_runs, print_error};
 
 /// Failure of [`copy_raw`], told apart so the message can name the right file.
@@ -24,11 +25,19 @@ pub enum CopyError {
     Interrupted,
 }
 
-pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failure> {
+/// Convert `source` to the new image `target`; with `encrypt`, an image encrypted with a new
+/// passphrase from there.
+pub fn run(
+    source: &Path,
+    target: &Path,
+    force: bool,
+    encrypt: Option<Source>,
+) -> Result<ExitCode, Failure> {
     let file = open_source(source)?;
     let size = size_of(&file).map_err(|e| Failure::at(source, e))?;
     let sectors = sector_count(size).map_err(|e| Failure::at(source, e))?;
     let meta = file.metadata().map_err(|e| Failure::at(source, e))?;
+    let passphrase = new_passphrase(target, Some(&meta), force, encrypt)?;
     let new = NewFile::new(target, Some(&meta), force)?;
     if meta.file_type().is_block_device() {
         let sector = rustix::fs::ioctl_blksszget(&file)
@@ -38,7 +47,7 @@ pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failur
         }
     }
 
-    let image = new_image(&new, target, sectors)?;
+    let image = new_image(&new, target, sectors, passphrase)?;
     match copy_raw(&file, size, &image, 0, || new.is_interrupted()) {
         Ok(()) => {}
         Err(CopyError::Read(e)) => {

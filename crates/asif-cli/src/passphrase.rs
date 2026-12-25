@@ -74,20 +74,32 @@ pub fn read(source: Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Failure>
 }
 
 /// Read the passphrase for a new image: on the terminal twice, and both must match. Empty
-/// passphrases are refused.
-#[expect(
-    dead_code,
-    reason = "used by `create --encrypt` and `from-raw --encrypt`"
-)]
+/// passphrases are refused, and so are control characters typed on the terminal (see
+/// [`refuse_control_characters`]). A passphrase from standard input is taken as it is.
 pub fn read_new(source: Source) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let first = read(source, "New passphrase: ")?;
     if source == Source::Terminal {
+        refuse_control_characters(&first)?;
         let second = read(source, "Repeat the new passphrase: ")?;
         if first != second {
             return Err(Failure::Message("the passphrases do not match".into()));
         }
     }
     Ok(first)
+}
+
+/// Refuse a typed passphrase with a control character in it. A key that is no editing key here,
+/// such as a habitual Ctrl-W, would put an invisible byte into it, which nobody could type again
+/// on another terminal or on the Mac.
+fn refuse_control_characters(passphrase: &[u8]) -> Result<(), Failure> {
+    if passphrase.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err(Failure::Message(
+            "the passphrase contains a control character, as typed with Tab, Esc or a key such \
+             as Ctrl-W; type it without"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn read_any(source: Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Unread> {
@@ -470,6 +482,24 @@ mod tests {
         let plain = dir.path().join("plain");
         std::fs::write(&plain, b"not an image").unwrap();
         assert!(keys(&plain, Source::Stdin).unwrap().is_none());
+    }
+
+    #[test]
+    fn new_typed_passphrases_have_no_control_characters() {
+        for ok in [&b"s3cret pass"[..], "Pr\u{fc}fung \u{20ac}~".as_bytes()] {
+            assert!(refuse_control_characters(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &b"a\x17b"[..],
+            b"\x00",
+            b"tab\there",
+            b"\x1b[A",
+            b"x\x7f",
+            b"\x1f",
+        ] {
+            let e = refuse_control_characters(bad).unwrap_err().to_string();
+            assert!(e.contains("control character"), "{bad:?}: {e}");
+        }
     }
 
     #[test]

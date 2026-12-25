@@ -70,6 +70,12 @@ impl<'a> NewFile<'a> {
         })
     }
 
+    /// Check what [`new`](Self::new) checks first, without changing anything: for a question to
+    /// the user that should not be asked in vain.
+    pub fn precheck(target: &Path, source: Option<&Metadata>, force: bool) -> Result<()> {
+        check_target(target, target, source.map(id), force)
+    }
+
     /// The file to write to.
     pub fn file(&self) -> &File {
         self.tmp.as_file()

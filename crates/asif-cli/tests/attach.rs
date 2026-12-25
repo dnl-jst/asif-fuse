@@ -3744,3 +3744,51 @@ fn the_attach_command_dumps_no_core_once_it_reads_a_passphrase() {
     f.assert_attached();
     f.unmount_ok();
 }
+
+#[test]
+fn a_new_encrypted_image_with_apfs_attaches_with_a_gpt_and_an_apfs_partition() {
+    let f = fixture!();
+    let found = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+        .iter()
+        .any(|d| Path::new(d).join("mkfs.apfs").exists());
+    if !found {
+        common::skip("mkfs.apfs is not installed");
+        return;
+    }
+    let img = f.root.join("e.asif");
+    let args = [
+        "create".as_ref(),
+        "--encrypt".as_ref(),
+        "--stdin-passphrase".as_ref(),
+        "--size".as_ref(),
+        "64m".as_ref(),
+        "--apfs=Secret".as_ref(),
+        img.as_os_str(),
+    ];
+    let r = f.asif_input(&args, PASSPHRASE);
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    let r = f.attach_encrypted(&[], &img, PASSPHRASE);
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    let disk = File::open(f.disk()).unwrap();
+    assert_eq!(disk.metadata().unwrap().len(), 64 << 20);
+    let mut gpt = [0; 1024];
+    disk.read_exact_at(&mut gpt, 0).unwrap();
+    // Protective MBR, GPT header, and the first partition entry at LBA 2.
+    assert_eq!(&gpt[510..512], [0x55, 0xAA]);
+    assert_eq!(&gpt[512..520], b"EFI PART");
+    let mut entry = [0; 128];
+    disk.read_exact_at(&mut entry, 1024).unwrap();
+    // The type GUID of APFS, 7C3457EF-0000-11AA-AA11-00306543ECAC, as stored.
+    let apfs = [
+        0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
+        0xAC,
+    ];
+    assert_eq!(&entry[..16], apfs);
+    let first = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+    assert_eq!(first, 40);
+    let mut superblock = [0; 36];
+    disk.read_exact_at(&mut superblock, first * 512).unwrap();
+    assert_eq!(&superblock[32..36], b"NXSB");
+    drop(disk);
+    f.unmount_ok();
+}

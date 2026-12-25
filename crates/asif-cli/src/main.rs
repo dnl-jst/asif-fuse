@@ -82,7 +82,16 @@ enum Command {
         force: bool,
     },
     /// Create a new image, empty or with an APFS volume
+    ///
+    /// With --encrypt, the image is encrypted with a passphrase (AES-256, as `diskutil image
+    /// create blank --encrypt` makes it), which is asked for twice on the terminal.
+    #[command(mut_arg("stdin_passphrase", |a| a.requires("encrypt")))]
     Create {
+        /// Encrypt the image with a new passphrase; macOS asks for it when the image is opened
+        #[arg(long)]
+        encrypt: bool,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// Size in bytes; k, m, g or t behind the number stand for powers of 1024
         #[arg(long = "size", value_name = "SIZE", value_parser = create::parse_size)]
         sectors: u64,
@@ -100,7 +109,16 @@ enum Command {
         image: PathBuf,
     },
     /// Convert a raw disk image or a block device to a new image; zeros take no room in it
+    ///
+    /// With --encrypt, the image is encrypted with a passphrase (AES-256, as `diskutil image
+    /// create blank --encrypt` makes it), which is asked for twice on the terminal.
+    #[command(mut_arg("stdin_passphrase", |a| a.requires("encrypt")))]
     FromRaw {
+        /// Encrypt the image with a new passphrase; macOS asks for it when the image is opened
+        #[arg(long)]
+        encrypt: bool,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The raw file or block device to read
         source: PathBuf,
         /// The ASIF image to create
@@ -205,16 +223,26 @@ fn main() -> ExitCode {
             force,
         } => to_raw::run(source, target, *force, passphrase.source()),
         Command::Create {
+            passphrase,
+            encrypt,
             sectors,
             volume,
             force,
             image,
-        } => create::run(*sectors, volume.as_deref(), image, *force),
+        } => create::run(
+            *sectors,
+            volume.as_deref(),
+            image,
+            *force,
+            encrypt.then(|| passphrase.source()),
+        ),
         Command::FromRaw {
+            passphrase,
+            encrypt,
             source,
             image,
             force,
-        } => from_raw::run(source, image, *force),
+        } => from_raw::run(source, image, *force, encrypt.then(|| passphrase.source())),
         Command::Attach {
             passphrase,
             writable,
