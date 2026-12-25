@@ -239,18 +239,28 @@ struct Fixture {
 const TEST_LIMIT: Duration = Duration::from_secs(90);
 
 /// All asif processes that work with the fixture at `root`, stopped and foreground ones too.
+/// Those that hold keys cannot be dumped, which hides their program and environment; their
+/// command line names the program and the paths, which are absolute in these tests.
 fn asif_processes_below(root: &Path) -> Vec<u32> {
     let needle = root.as_os_str().as_bytes();
+    let asif = Path::new(env!("CARGO_BIN_EXE_asif"));
     let mentions = |p: String| {
         let text = fs::read(p).unwrap_or_default();
         text.windows(needle.len()).any(|w| w == needle)
     };
+    let is_asif = |pid: u32| match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => exe == asif,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            cmd.split(|&b| b == 0).next() == Some(asif.as_os_str().as_bytes())
+        }
+        Err(_) => false,
+    };
     fs::read_dir("/proc")
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|pid: &u32| {
-            fs::read_link(format!("/proc/{pid}/exe"))
-                .is_ok_and(|exe| exe == Path::new(env!("CARGO_BIN_EXE_asif")))
+        .filter(|&pid: &u32| {
+            is_asif(pid)
                 && (mentions(format!("/proc/{pid}/cmdline"))
                     || mentions(format!("/proc/{pid}/environ")))
         })
@@ -3479,7 +3489,7 @@ fn decrypted_content(image: &Path) -> Vec<u8> {
     content
 }
 
-/// Whether the process holds a core file size limit of 0, soft and hard.
+/// Whether process `pid` holds a core file size limit of 0, soft and hard, and cannot be dumped.
 fn has_no_core_dumps(pid: u32) -> bool {
     let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
     let line = limits
@@ -3488,7 +3498,24 @@ fn has_no_core_dumps(pid: u32) -> bool {
         .unwrap();
     let fields: Vec<&str> = line.split_whitespace().collect();
     // Max core file size <soft> <hard> bytes
-    fields[4..6] == ["0", "0"]
+    fields[4..6] == ["0", "0"] && is_not_dumpable(pid)
+}
+
+/// Whether process `pid`, which runs as this user, cannot be dumped (`PR_SET_DUMPABLE` 0): the
+/// kernel then gives the files below `/proc/PID` to root. Root cannot see that difference, so
+/// for root this only checks that the process runs as root.
+fn is_not_dumpable(pid: u32) -> bool {
+    let status = format!("/proc/{pid}/status");
+    let Ok(owner) = fs::metadata(&status).map(|m| m.uid()) else {
+        return false;
+    };
+    let me = rustix::process::geteuid().as_raw();
+    let text = fs::read_to_string(&status).unwrap_or_default();
+    let euid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u32>().ok());
+    euid == Some(me) && (me == 0 || owner != me)
 }
 
 #[test]
@@ -3529,6 +3556,27 @@ fn encrypted_image_takes_writes() {
     assert!(r.out.contains("No problems found"), "{}", r.out);
 }
 
+/// The server of an encrypted image cannot be dumped, so the kernel gives the files of its `/proc`
+/// directory to root; `unmount` must find it without a record all the same, and let it save.
+#[test]
+fn unmount_without_record_finds_the_server_of_an_encrypted_image() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &writable_image());
+    let r = f.attach_encrypted(&["--experimental-write"], &img, PASSPHRASE);
+    assert_eq!(r.code, 0, "{}", r.err);
+    f.server();
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    let disk = open_rw(&f.disk());
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    let r = f.unmount();
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    f.wait_nothing_left();
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    assert_equal(&decrypted_content(&img), &want);
+}
+
 #[test]
 fn wrong_passphrase_starts_nothing() {
     let f = fixture!();
@@ -3558,7 +3606,15 @@ fn keys_are_not_visible_in_proc() {
     let server = f.server();
     let keys = keys_of(&img);
     for what in ["cmdline", "environ"] {
-        let text = fs::read(format!("/proc/{server}/{what}")).unwrap();
+        let text = match fs::read(format!("/proc/{server}/{what}")) {
+            Ok(text) => text,
+            // The server cannot be dumped: only root may read its environment, as its memory.
+            Err(e) if what == "environ" && !rustix::process::geteuid().is_root() => {
+                assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+                continue;
+            }
+            Err(e) => panic!("{what}: {e}"),
+        };
         assert!(!text.is_empty(), "{what}");
         assert!(
             !text.windows(PASSPHRASE.len()).any(|w| w == PASSPHRASE),

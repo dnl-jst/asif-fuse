@@ -16,7 +16,7 @@ use asif::encrypted::Keys;
 use asif::{AnyStorage, Storage};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal};
+use rustix::process::{DumpableBehavior, Pid, PidfdFlags, Resource, Rlimit, Signal};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use zeroize::Zeroizing;
@@ -425,16 +425,23 @@ fn receive_keys() -> Result<Keys> {
 }
 
 /// Make sure that no core dump can write the keys to disk: the soft and the hard limit of its
-/// size are 0, so they cannot be raised again.
+/// size are 0, so they cannot be raised again. The process also stops being dumpable: a core
+/// handler that the kernel feeds through a pipe (systemd-coredump, apport) ignores the size
+/// limit, but gets nothing from such a process. Other processes of the same user can no longer
+/// read its memory or attach to it with ptrace either, and the kernel gives the files in its
+/// `/proc` directory to root (the directory itself stays with the user, which
+/// [`find_unrecorded`] relies on).
 pub fn forbid_core_dumps() -> Result<()> {
+    let cannot = |e: Errno| {
+        let e = io::Error::from(e);
+        Failure::Message(format!("cannot switch off core dumps: {e}"))
+    };
     let none = Rlimit {
         current: Some(0),
         maximum: Some(0),
     };
-    rustix::process::setrlimit(Resource::Core, none).map_err(|e| {
-        let e = io::Error::from(e);
-        Failure::Message(format!("cannot switch off core dumps: {e}"))
-    })
+    rustix::process::setrlimit(Resource::Core, none).map_err(cannot)?;
+    rustix::process::set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(cannot)
 }
 
 /// Close everything except the standard streams, for example what a shell had open. Must run
@@ -1569,6 +1576,40 @@ m[0:100] = bytes([7]) * 100
         assert_eq!(words(&s), "");
         (s.writable, s.pid) = (true, 0);
         assert_eq!(words(&s), "");
+    }
+
+    /// [`forbid_core_dumps`] in a process of its own: the files of its `/proc` directory belong
+    /// to root then, but the directory, by which [`find_unrecorded`] recognises our servers,
+    /// still to the user.
+    #[test]
+    fn a_process_that_cannot_be_dumped_still_shows_its_user() {
+        let me = rustix::process::geteuid().as_raw();
+        let mut child = Reap(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::tests::undumpable_child"])
+                .args(["--ignored", "--nocapture", "--test-threads=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let out = io::BufReader::new(child.0.stdout.take().unwrap());
+        let ready = io::BufRead::lines(out).any(|l| l.unwrap() == "ready");
+        assert!(ready, "the helper process ended early");
+        let proc = PathBuf::from(format!("/proc/{}", child.0.id()));
+        assert_eq!(std::fs::metadata(&proc).unwrap().uid(), me);
+        if !rustix::process::geteuid().is_root() {
+            let owner = std::fs::metadata(proc.join("status")).unwrap().uid();
+            assert_ne!(owner, me, "the process can still be dumped");
+        }
+    }
+
+    /// Run by the test above in a process of its own: forbids core dumps, says so, waits.
+    #[test]
+    #[ignore = "a helper process of a_process_that_cannot_be_dumped_still_shows_its_user"]
+    fn undumpable_child() {
+        forbid_core_dumps().unwrap();
+        println!("\nready");
+        std::thread::sleep(Duration::from_secs(30));
     }
 
     #[test]

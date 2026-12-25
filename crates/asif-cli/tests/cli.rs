@@ -2613,7 +2613,7 @@ fn control_characters_in_a_new_passphrase_are_refused_on_the_terminal() {
     assert_eq!(names(d.path()), Vec::<String>::new());
 }
 
-/// Whether process `pid` holds a core file size limit of 0, soft and hard.
+/// Whether process `pid` holds a core file size limit of 0, soft and hard, and cannot be dumped.
 fn has_no_core_dumps(pid: u32) -> bool {
     let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
     let line = limits
@@ -2622,7 +2622,24 @@ fn has_no_core_dumps(pid: u32) -> bool {
         .unwrap();
     let fields: Vec<&str> = line.split_whitespace().collect();
     // Max core file size <soft> <hard> bytes
-    fields[4..6] == ["0", "0"]
+    fields[4..6] == ["0", "0"] && is_not_dumpable(pid)
+}
+
+/// Whether process `pid`, which runs as this user, cannot be dumped (`PR_SET_DUMPABLE` 0): the
+/// kernel then gives the files below `/proc/PID` to root. Root cannot see that difference, so
+/// for root this only checks that the process runs as root.
+fn is_not_dumpable(pid: u32) -> bool {
+    let status = format!("/proc/{pid}/status");
+    let Ok(owner) = fs::metadata(&status).map(|m| m.uid()) else {
+        return false;
+    };
+    let me = rustix::process::geteuid().as_raw();
+    let text = fs::read_to_string(&status).unwrap_or_default();
+    let euid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u32>().ok());
+    euid == Some(me) && (me == 0 || owner != me)
 }
 
 #[test]

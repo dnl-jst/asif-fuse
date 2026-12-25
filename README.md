@@ -302,9 +302,12 @@ asif to-raw --stdin-passphrase secret.asif disk.raw < passphrase-file
 - While an image is attached or mounted, whoever can read the mount can read the content, as
   for a plain image.
 - **Keys in memory.** The keys are held in the memory of the `asif` process, for `attach` and
-  `mount` in the server until it ends. `asif` switches core dumps off for itself by setting
-  the core size limit to 0 (a program that receives core dumps through a pipe can ignore that
-  limit). The memory is **not locked** (no `mlock`), so it can be written to swap.
+  `mount` in the server until it ends. Before `asif` reads a passphrase or receives keys, it
+  switches core dumps off for itself: it sets the core size limit to 0 and makes itself not
+  dumpable (`PR_SET_DUMPABLE`), so a program that receives core dumps through a pipe
+  (systemd-coredump, apport), which ignores the size limit, gets no dump either. Other
+  processes of your user then cannot read its memory or trace it; root still can. The memory
+  is **not locked** (no `mlock`), so it can be written to swap.
 - **Swap and kernel caches are outside asif's control.** Decrypted data passes through the
   kernel's page cache and, for `mount`, the loop device and the APFS driver, and any of it can
   end up in swap, as can the keys. Use encrypted swap (or none) if that matters.
