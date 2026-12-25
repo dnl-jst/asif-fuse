@@ -301,20 +301,28 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
    --format ASIF` creates `apple-files` (256 MB, APFS: random data, 300 small files, empty files,
    accented names, symbolic links, a deep directory), `apple-deleted` (the same, plus files that
    were written and deleted again), `apple-large` (500 GB nominal size, APFS) and `apple-blank`
-   (136 GB nominal size, `--fs none`). For each APFS image a list of the checksums of all files,
-   checked again after mounting a second time, and for the two small ones Apple's conversion to
-   RAW.
+   (136 GB nominal size, `--fs none`). With `--encrypt --stdinpassphrase` it creates
+   `apple-enc-files` (256 MB, APFS, the same files as `apple-files`, with the non-ASCII
+   passphrase) and `apple-enc-blank` (64 MB, `--fs None`). For each APFS image a list of the
+   checksums of all files, checked again after mounting a second time; for the two small plain
+   ones Apple's conversion to RAW, and for the two encrypted ones the checksum and size of
+   Apple's conversion of the decrypted content (`diskutil image create from --stdinpassphrase
+   --format RAW`). The encrypted images must start with `encrcdsa` and must not hold a text
+   written to the volume in plain.
 2. **linux** (`ubuntu-24.04`, `ci/modify-linux.sh`, one step each):
-   - `raw`: `asif to-raw` of Apple's images is byte-identical to Apple's RAW conversion.
+   - `raw`: `asif to-raw` of Apple's images is byte-identical to Apple's RAW conversion; for the
+     encrypted ones `asif to-raw --stdin-passphrase` has the checksum and size of Apple's.
    - `block`, without APFS and without root: through `asif attach --experimental-write`,
      patterns are written into a copy of `apple-blank` (aligned and unaligned), ranges discarded
      (whole chunks and parts of one), the last sectors written and the last one discarded, and
      ranges written across the end of the first table (126 GiB) and behind it, so that the image
      gets a second table. The same operations on a sparse file give the expected content; `asif
-     to-raw` must match it, and its checksum goes to macOS.
+     to-raw` must match it, and its checksum goes to macOS. Fewer patterns go into a copy of the
+     encrypted `apple-enc-blank` (64 000 000 bytes, so the last chunk is partial) the same way.
    - `new`: `asif create` of 64 MiB with patterns the same way; `asif from-raw` of Apple's RAW
      conversion of `apple-files` (the round trip back through `asif to-raw` is compared with
-     `cmp`), whose files must then be Apple's.
+     `cmp`), whose files must then be Apple's. Both again encrypted: `linux-enc-blank` from
+     `asif create --encrypt`, `linux-enc-from-raw` from `asif from-raw --encrypt`.
    - `tools` and `module`: mkfs.apfs of apfsprogs (commit `3721463`, v0.2.1) and the kernel
      module linux-apfs-rw (commit `80f5db0`, v0.3.22) are built from source for the runner.
      mkfs.apfs is installed as `/usr/sbin/mkfs.apfs`, since asif looks for programs only in
@@ -322,11 +330,12 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
      2023. If
      the module cannot be built or loaded for the runner's kernel, this step fails on its own;
      the file level is skipped, and the other images still go to macOS.
-   - `files`, with `sudo asif mount --experimental-write`: in copies of the three APFS images
-     from macOS, a file is appended to, a range inside another overwritten, a file and a
+   - `files`, with `sudo asif mount --experimental-write`: in copies of the four APFS images
+     from macOS (the encrypted one with `--stdin-passphrase`), a file is appended to, a range inside another overwritten, a file and a
      directory with an accented name renamed, 50 files deleted, one truncated, one empty file
      filled, and a directory of new files of all kinds added; `asif create --apfs` of 300 MiB
-     gets the same new files. A new list of checksums for each, compared on a read-only mount.
+     gets the same new files, and so does `linux-enc-apfs` from `asif create --encrypt --apfs`,
+     with the non-ASCII passphrase. A new list of checksums for each, compared on a read-only mount.
      For Apple's images, every file that Linux did not touch must still have Apple's checksum
      and every deleted file must be gone, and the new 12 MB file must have the checksum of the
      pattern computed off the volume; otherwise damage that a write did elsewhere would go into
@@ -339,25 +348,36 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
    attached and its disk device read instead. Every APFS image, including those created on
    Linux, is mounted with `diskutil image attach`: all checksums, `diskutil verifyVolume`, then
    macOS writes 22 files, ejects, mounts again, and all checksums, its own included, and
-   `diskutil verifyVolume` must pass again. All seven images that the Linux job must deliver,
-   with their lists, have to be there; one missing (because a step under Linux failed) fails
-   verify too, instead of making the check smaller.
+   `diskutil verifyVolume` must pass again. The five encrypted images (names with `-enc-`) get
+   their passphrase on standard input in every command (`--stdinpassphrase`) and are checked the
+   same way; `diskutil image info` must report "Is Encrypted: 1" for them and not for the
+   others. All twelve images that the Linux job must deliver, with their lists, have to be
+   there; one missing (because a step under Linux failed) fails verify too, instead of making
+   the check smaller.
+
+The test passphrases are in `ci/test-passphrases.sh`: `asif-ci-passphrase-1`, and
+`Prüfung-äöüß-ci` as NFC bytes written with `printf` octal escapes, for `apple-enc-files` (made on
+macOS, written to on Linux) and `linux-enc-apfs` (made on Linux), so that a non-ASCII passphrase
+goes both ways. They reach `diskutil` and `asif` only on standard input, never as an argument or
+in the environment, and without a trailing newline.
 
 The runner label of both macOS jobs is an input of the manual run (default `macos-26`), so a new
 macOS release can be tried without changing the file. The monthly run shows changes of the
 runners, such as a new kernel for which linux-apfs-rw does not build.
 
 **Control test:** with the input `corrupt` (`gh workflow run macos-roundtrip.yml -f
-corrupt=true`) the Linux job changes one byte of `linux-blank` through `asif attach` after its
-checksum was recorded (`ci/modify-linux.sh corrupt`). `asif check` still passes, since the
-structure is intact, but **verify must fail** with a wrong content checksum for `linux-blank`.
-A run with `corrupt` that passes means the round trip checks nothing.
+corrupt=true`) the Linux job changes one byte of `linux-blank` and one of the decrypted content
+of `linux-enc-blank`, through `asif attach`, after their checksums were recorded
+(`ci/modify-linux.sh corrupt`). `asif check` still passes, since the structure is intact, but
+**verify must fail** with a wrong content checksum for both images: look for both in the log.
+A run with `corrupt` that passes, or one in which only one of the two fails, means the round
+trip does not check what it should.
 
 Results (2026-12-25, `macos-26` runner, commit 1dc33c0): run 51707725718 passed, "7 images: 59
 passed, 0 failed" on macOS, after Linux had passed every step including the file level with
 linux-apfs-rw. The control test, run 51710048709 with `corrupt=true`, failed as it must: create
 and Linux passed, verify found `linux-blank` with "content is 31e71a…, expected d0af72…" (58
-passed, 1 failed).
+passed, 1 failed). These runs were before the encrypted images were added.
 
 ## More tests without root (Task 11)
 
