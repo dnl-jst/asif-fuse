@@ -53,6 +53,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+        env:
+          # The terminal tests need script and setsid (util-linux); fail instead of skip.
+          ASIF_REQUIRE_TTY_TOOLS: "1"
 
   coverage:
     name: coverage

@@ -190,27 +190,32 @@ fn from_terminal(prompt: &str) -> Result<Zeroizing<Vec<u8>>, Unread> {
     let restore = Restore { tty: &tty, saved };
 
     (&tty).write_all(prompt.as_bytes()).map_err(failed)?;
-    let mut line = Zeroizing::new(Vec::new());
-    let end = loop {
-        let mut byte = [0u8];
-        let n = rustix::io::retry_on_intr(|| rustix::io::read(&tty, &mut byte))
-            .map_err(|e| failed(e.into()))?;
-        if n == 0 {
-            break End::Enter;
-        }
-        if let Some(end) = edit(&mut line, byte[0], &keys).map_err(failed)? {
-            break end;
-        }
-    };
+    let read = read_line(&tty, &keys);
     drop(restore);
     // The Enter that ended the line was not echoed.
     let _ = tty.write_all(b"\n");
-    match end {
-        End::Interrupt => Err(Unread::Failed(Failure::Interrupted)),
-        End::Enter if line.is_empty() => Err(Unread::Failed(Failure::Message(
+    match read.map_err(failed)? {
+        (_, End::Interrupt) => Err(Unread::Failed(Failure::Interrupted)),
+        (line, End::Enter) if !line.is_empty() => Ok(line),
+        // A hangup is no passphrase, whatever was typed before it.
+        (_, End::Enter | End::Hangup) => Err(Unread::Failed(Failure::Message(
             "no passphrase given".into(),
         ))),
-        End::Enter => Ok(line),
+    }
+}
+
+/// Read and edit one line typed on `fd`, byte by byte.
+fn read_line(fd: impl AsFd, keys: &EditKeys) -> io::Result<(Zeroizing<Vec<u8>>, End)> {
+    let mut line = Zeroizing::new(Vec::new());
+    loop {
+        let mut byte = [0u8];
+        let n = rustix::io::retry_on_intr(|| rustix::io::read(&fd, &mut byte))?;
+        if n == 0 {
+            return Ok((line, End::Hangup));
+        }
+        if let Some(end) = edit(&mut line, byte[0], keys)? {
+            return Ok((line, end));
+        }
     }
 }
 
@@ -241,6 +246,8 @@ impl EditKeys {
 enum End {
     Enter,
     Interrupt,
+    /// The terminal went away (end of file): not a finished line.
+    Hangup,
 }
 
 /// Apply one typed `byte` to `line`; `Some` once the line is finished.
@@ -364,14 +371,33 @@ mod tests {
         assert_eq!(buf.len(), MAX_LEN);
     }
 
-    fn typed(bytes: &[u8]) -> (Vec<u8>, Option<End>) {
-        let keys = EditKeys {
+    fn usual_keys() -> EditKeys {
+        EditKeys {
             interrupt: 3,
             quit: 0x1c,
             erase: 0x7f,
             kill: 0x15,
             end_of_file: 4,
-        };
+        }
+    }
+
+    #[test]
+    fn a_hangup_does_not_submit_the_partial_line() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"partial").unwrap();
+        drop(writer);
+        let (_, end) = read_line(&reader, &usual_keys()).unwrap();
+        assert_eq!(end, End::Hangup);
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"pw\nrest").unwrap();
+        drop(writer);
+        let (line, end) = read_line(&reader, &usual_keys()).unwrap();
+        assert_eq!((line.as_slice(), end), (&b"pw"[..], End::Enter));
+    }
+
+    fn typed(bytes: &[u8]) -> (Vec<u8>, Option<End>) {
+        let keys = usual_keys();
         let mut line = Zeroizing::new(Vec::new());
         for &b in bytes {
             if let Some(end) = edit(&mut line, b, &keys).unwrap() {

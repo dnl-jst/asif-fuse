@@ -1871,11 +1871,21 @@ fn asif_without_terminal(args: &[&OsStr]) -> Option<Run> {
         c.args(["--wait", env!("CARGO_BIN_EXE_asif")]);
         c
     } else {
-        common::skip("a terminal is open and setsid is missing");
+        skip_without_tty_tools("a terminal is open and setsid is missing");
         return None;
     };
     let o = command.args(args).stdin(Stdio::null()).output().unwrap();
     Some(run_of(o))
+}
+
+/// Report a terminal test skipped because `script` or `setsid` is missing.
+/// `ASIF_REQUIRE_TTY_TOOLS=1`, which CI sets, makes that a failure.
+fn skip_without_tty_tools(reason: &str) {
+    assert!(
+        std::env::var_os("ASIF_REQUIRE_TTY_TOOLS").is_none_or(|v| v != "1"),
+        "ASIF_REQUIRE_TTY_TOOLS=1, but {reason}"
+    );
+    common::skip(reason);
 }
 
 fn no_terminal_message(image: &Path) -> String {
@@ -2037,6 +2047,24 @@ fn to_raw_of_an_encrypted_image_writes_the_decrypted_content() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(fs::read(&from_encrypted).unwrap() == fs::read(&from_plain).unwrap());
     assert!(fs::read(&from_encrypted).unwrap() == small_raw());
+
+    // A wrong passphrase leaves no file behind.
+    let raw = d.path().join("wrong.raw");
+    let r = asif_input(
+        [
+            OsStr::new("to-raw"),
+            OsStr::new("--stdin-passphrase"),
+            img.as_os_str(),
+            raw.as_os_str(),
+        ],
+        b"wrong\n",
+    );
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.err,
+        format!("asif: {}: wrong passphrase\n", img.display())
+    );
+    assert!(!raw.exists());
 }
 
 #[test]
@@ -2130,7 +2158,7 @@ fn info_of_a_broken_encrypted_image_still_shows_the_header() {
 fn on_terminal(shell: &str, img: &Path, keys: &[u8]) -> Option<(String, i32)> {
     use std::io::Write;
     if !Path::new("/usr/bin/script").exists() {
-        common::skip("script (util-linux) is not installed");
+        skip_without_tty_tools("script (util-linux) is not installed");
         return None;
     }
     let mut child = Command::new("/usr/bin/script")
