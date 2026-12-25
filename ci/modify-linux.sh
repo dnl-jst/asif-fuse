@@ -267,36 +267,40 @@ add_files() {
 }
 
 # The paths, as in a checksum list, of the files whose content change_files changes (a link
-# counts with its target) or which it deletes. It also renames "naïve café" and re-points the link
-# into it; the content stays, so those files are compared under their new paths.
+# counts with its target) or which it deletes. It also moves small/f300.txt, renames "naïve café"
+# and re-points the link into it; their content stays, so they are compared under the new paths.
 changed_paths() {
-    printf '%s\n' ./nested/a/b/c/deep.txt ./random.bin ./link-to-random ./small/f300.txt \
-        ./small/f100.txt ./empty/e1
+    printf '%s\n' ./nested/a/b/c/deep.txt ./random.bin ./link-to-random ./small/f100.txt ./empty/e1
     seq -f './small/f%g.txt' 10 59
 }
 
 # check_untouched APPLE_LIST LINUX_LIST: every file that macOS created and change_files leaves
 # alone must still have Apple's checksum, and the deleted ones must be gone. Otherwise damage
 # that Linux did to them while writing elsewhere would go into the list and macOS would agree.
+# Called behind ||, so set -e does not apply here: every status is checked.
 check_untouched() {
-    local differing gone
-    changed_paths | LC_ALL=C sort > "$work/changed"
-    sed 's|^\([0-9a-f]\{64\}  \)\./naïve café/|\1./naïve café renamed/|' "$1" |
+    local differing gone count
+    [ -s "$1" ] || { echo "Apple's list $1 is missing or empty" >&2; return 1; }
+    [ -s "$2" ] || { echo "the list $2 is missing or empty" >&2; return 1; }
+    changed_paths | LC_ALL=C sort > "$work/changed" || return 1
+    sed -e 's|^\([0-9a-f]\{64\}  \)\./naïve café/|\1./naïve café renamed/|' \
+        -e 's|^\([0-9a-f]\{64\}  \)\./small/f300\.txt$|\1./nested/moved.txt|' "$1" |
         awk -v changed="$work/changed" '
             BEGIN { while ((getline line < changed) > 0) skip[line] = 1 }
-            !(substr($0, 67) in skip)' | LC_ALL=C sort > "$work/untouched"
-    LC_ALL=C sort -- "$2" > "$work/written"
-    differing=$(LC_ALL=C comm -23 "$work/untouched" "$work/written")
+            !(substr($0, 67) in skip)' | LC_ALL=C sort > "$work/untouched" || return 1
+    count=$(grep -c . "$work/untouched") || { echo "no untouched files in $1" >&2; return 1; }
+    LC_ALL=C sort -- "$2" > "$work/written" || return 1
+    differing=$(LC_ALL=C comm -23 "$work/untouched" "$work/written") || return 1
     gone=$(seq -f './small/f%g.txt' 10 59 | awk -v list="$work/written" '
         BEGIN { while ((getline line < list) > 0) have[substr(line, 67)] = 1 }
-        $0 in have')
+        $0 in have') || return 1
     if [ -n "$differing" ] || [ -n "$gone" ]; then
         [ -z "$differing" ] || printf 'changed or missing, though Linux did not touch them:\n%s\n' \
             "$differing" >&2
         [ -z "$gone" ] || printf 'still there, though Linux deleted them:\n%s\n' "$gone" >&2
         return 1
     fi
-    echo "$(grep -c . "$work/untouched") files of macOS that Linux did not touch are unchanged"
+    echo "$count files of macOS that Linux did not touch are unchanged"
 }
 
 # check_new_random LIST: the checksum of linux/random.bin, computed without the volume.
