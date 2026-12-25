@@ -1,6 +1,6 @@
 # Design: encrypted ASIF images
 
-As of: 2026-12-25. Status: draft, not approved yet. Builder check done.
+As of: 2026-12-25. Status: approved on 2026-12-25 (builder check done).
 Markers as in the first design: **[User]** = decided by the client, **[Proposal]** = determination
 made in this design, open to correction. Builds on `2026-12-21-asif-fuse-design.md`.
 
