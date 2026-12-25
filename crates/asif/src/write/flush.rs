@@ -166,10 +166,13 @@ impl<S: Storage> Image<S> {
                     self.put_table_sector(state, short.table, sector)?;
                     // Written now, so not again below. `publish` recorded the new bitmap entry
                     // as a change of this table, and a successful flush clears both together.
-                    let changed = tables.get_mut(&short.table);
-                    changed
-                        .expect("the new bitmap entry is a pending change")
-                        .remove(&sector);
+                    // Never panic here: the image lock is held, and a panic would poison it
+                    // and lose every change still in memory.
+                    debug_assert!(
+                        tables.contains_key(&short.table),
+                        "the new bitmap entry is a pending change"
+                    );
+                    tables.entry(short.table).or_default().remove(&sector);
                 }
                 self.sync(&mut state.pending)?;
             }
