@@ -102,7 +102,10 @@ fn refuse_control_characters(passphrase: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Every passphrase is read here. Before it is, this process stops dumping core for good, so
+/// neither the passphrase nor the keys made from it can end up in a core file.
 fn read_any(source: Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Unread> {
+    crate::serve::forbid_core_dumps().map_err(Unread::Failed)?;
     match source {
         Source::Terminal => from_terminal(prompt),
         Source::Stdin => {
@@ -341,8 +344,8 @@ pub fn open(image: &Path, writable: bool, source: Source) -> Result<Image<AnySto
 /// The keys of `image` if it is encrypted, unlocked with a passphrase from `source`, for a
 /// server that opens the image itself. `None` for a plain image, which never asks.
 ///
-/// Before the passphrase is read, this process stops dumping core for good, so neither the
-/// passphrase nor the keys can end up in a core file.
+/// Before the passphrase is read, this process stops dumping core for good (see [`read_any`]),
+/// so neither the passphrase nor the keys can end up in a core file.
 pub fn keys(image: &Path, source: Source) -> Result<Option<Keys>, Failure> {
     let file = File::open(image).map_err(|e| open_failure(image, Error::Io(e)))?;
     let header = match EncryptionHeader::read(&FileStorage::new(file)) {
@@ -350,7 +353,6 @@ pub fn keys(image: &Path, source: Source) -> Result<Option<Keys>, Failure> {
         Err(Error::NotAsif) => return Ok(None),
         Err(e) => return Err(open_failure(image, e)),
     };
-    crate::serve::forbid_core_dumps()?;
     let mut unlocker = Unlocker::new(image, source);
     unlocker
         .unlock(&header)

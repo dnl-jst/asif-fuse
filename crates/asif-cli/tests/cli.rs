@@ -2612,3 +2612,70 @@ fn control_characters_in_a_new_passphrase_are_refused_on_the_terminal() {
     assert!(!out.contains("Repeat"), "{out}");
     assert_eq!(names(d.path()), Vec::<String>::new());
 }
+
+/// Whether process `pid` holds a core file size limit of 0, soft and hard.
+fn has_no_core_dumps(pid: u32) -> bool {
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    // Max core file size <soft> <hard> bytes
+    fields[4..6] == ["0", "0"]
+}
+
+#[test]
+fn every_command_dumps_no_core_once_it_reads_a_passphrase() {
+    use std::io::Write;
+    let d = tmp();
+    let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
+    let raw = write_image(d.path(), "s.raw", &small_raw());
+    let (new, from, to) = (
+        d.path().join("new.asif"),
+        d.path().join("from.asif"),
+        d.path().join("e.raw"),
+    );
+    let commands: [&[&OsStr]; 5] = [
+        &[
+            "create".as_ref(),
+            "--encrypt".as_ref(),
+            "--size".as_ref(),
+            "1m".as_ref(),
+            new.as_ref(),
+        ],
+        &[
+            "from-raw".as_ref(),
+            "--encrypt".as_ref(),
+            raw.as_ref(),
+            from.as_ref(),
+        ],
+        &["info".as_ref(), img.as_ref()],
+        &["check".as_ref(), img.as_ref()],
+        &["to-raw".as_ref(), img.as_ref(), to.as_ref()],
+    ];
+    for args in commands {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_asif"))
+            .args(args)
+            .arg("--stdin-passphrase")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The command waits for the end of the passphrase meanwhile, so this is no race.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !has_no_core_dumps(child.id()) {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("{args:?}: core dumps are still on while the passphrase is read");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(PASSPHRASE).unwrap();
+        drop(stdin);
+        let r = run_of(child.wait_with_output().unwrap());
+        assert_eq!(r.code, 0, "{args:?}: {}{}", r.out, r.err);
+    }
+}
