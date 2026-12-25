@@ -10,7 +10,9 @@ workflow refuses the tag otherwise and uses the text of the entry as the release
 
 ## [Unreleased]
 
-The first version, not released yet.
+## [0.1.0] - 2026-12-25
+
+The first version.
 
 ### Added
 
