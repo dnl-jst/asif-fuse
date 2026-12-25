@@ -12,7 +12,7 @@ mod space;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,8 @@ const STORED: (u32, u32) = (99, 99);
 /// Number of files in the checksum lists.
 const FILES: usize = 506;
 const CS: usize = 32768;
+/// Passphrase of the encrypted images that the tests create.
+const PASSPHRASE: &[u8] = b"s3cret-pass";
 
 #[derive(Debug)]
 struct Run {
@@ -49,11 +51,28 @@ struct Mount {
 
 fn run(c: &mut Command) -> Run {
     let o = c.stdin(Stdio::null()).output().unwrap();
+    run_of(o)
+}
+
+fn run_of(o: std::process::Output) -> Run {
     Run {
         code: o.status.code(),
         out: String::from_utf8_lossy(&o.stdout).into_owned(),
         err: String::from_utf8_lossy(&o.stderr).into_owned(),
     }
+}
+
+/// Like [`run`], with `input` on standard input, such as a passphrase.
+fn run_input(c: &mut Command, input: &[u8]) -> Run {
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // A command that does not read its input may already have ended.
+    let _ = stdin.write_all(input);
+    drop(stdin);
+    run_of(child.wait_with_output().unwrap())
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -81,6 +100,9 @@ struct Fixture {
     root: PathBuf,
     mnt: PathBuf,
     dir: Option<tempfile::TempDir>,
+    /// The passphrase of the images of an encrypted test. The helpers that open an image give it
+    /// with `--stdin-passphrase` then.
+    passphrase: Option<Vec<u8>>,
 }
 
 impl Drop for Fixture {
@@ -141,6 +163,7 @@ impl Fixture {
             root,
             mnt,
             dir: Some(dir),
+            passphrase: None,
         }
     }
 
@@ -174,11 +197,21 @@ impl Fixture {
         c
     }
 
+    /// Run `asif ARGS` on an image, with [`Fixture::passphrase`] if there is one.
+    fn unlocked(&self, args: &[&Path]) -> Run {
+        let Some(passphrase) = &self.passphrase else {
+            return run(&mut self.command(args));
+        };
+        let mut all = vec![args[0], Path::new("--stdin-passphrase")];
+        all.extend(&args[1..]);
+        run_input(&mut self.command(&all), passphrase)
+    }
+
     fn mount(&self, options: &[&str], image: &Path) -> Run {
         let mut args = vec![Path::new("mount")];
         args.extend(options.iter().map(Path::new));
         args.extend([image, &self.mnt]);
-        run(&mut self.command(&args))
+        self.unlocked(&args)
     }
 
     fn mount_ok(&self, options: &[&str], image: &Path) {
@@ -746,7 +779,7 @@ impl Fixture {
     fn asif(&self, args: &[&str], image: &Path) -> Run {
         let mut all: Vec<&Path> = args.iter().map(Path::new).collect();
         all.push(image);
-        run(&mut self.command(&all))
+        self.unlocked(&all)
     }
 
     fn assert_no_problems(&self, image: &Path) {
@@ -762,7 +795,7 @@ impl Fixture {
         }
         let dir = self.root.join("apfsck");
         fs::create_dir_all(&dir).unwrap();
-        let r = run(&mut self.command(&[Path::new("attach"), image, &dir]));
+        let r = self.unlocked(&[Path::new("attach"), image, &dir]);
         assert_eq!(r.code, Some(0), "{}", r.err);
         let mut c = Command::new("losetup");
         c.args(["--find", "--show", "--partscan", "--read-only"]);
@@ -819,7 +852,8 @@ impl Fixture {
     /// Everything that can be said about a changed copy without the files in it.
     fn verify_image(&self, original: &Path, copy: &Path) {
         self.assert_no_problems(copy);
-        let [before, after] = [original, copy].map(|image| free_space(image).unwrap());
+        let passphrase = self.passphrase.as_deref();
+        let [before, after] = [original, copy].map(|image| free_space(image, passphrase).unwrap());
         assert!(
             after.transaction >= before.transaction,
             "{before:?} {after:?}"
@@ -834,8 +868,14 @@ impl Fixture {
     }
 }
 
-fn free_space(image: &Path) -> Result<space::Space, String> {
-    let image = asif::Image::open(image).map_err(|e| e.to_string())?;
+/// The free space data of the APFS container in `image`, which is unlocked with `passphrase` if
+/// it is encrypted.
+fn free_space(image: &Path, passphrase: Option<&[u8]>) -> Result<space::Space, String> {
+    let image = asif::open_image(image, false, &mut |header| match passphrase {
+        Some(p) => asif::encrypted::unlock(header, p),
+        None => Err(asif::Error::Encrypted),
+    })
+    .map_err(|e| e.to_string())?;
     space::check(&space::Container::new(image))
 }
 
@@ -1591,8 +1631,9 @@ fn a_driver_that_falls_back_to_reading_is_refused() {
 
 // ---------------------------------------------------------------- new images
 
-/// Create an image with an empty APFS volume. `None` after reporting a skip without mkfs.apfs.
-fn new_volume(dir: &Path, size: &str) -> Option<PathBuf> {
+/// Create an image with an empty APFS volume, encrypted with `passphrase` if there is one.
+/// `None` after reporting a skip without mkfs.apfs.
+fn new_volume(dir: &Path, size: &str, passphrase: Option<&[u8]>) -> Option<PathBuf> {
     let dirs = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
     if !dirs.iter().any(|d| Path::new(d).join("mkfs.apfs").exists()) {
         common::skip("mkfs.apfs is not installed");
@@ -1601,21 +1642,36 @@ fn new_volume(dir: &Path, size: &str) -> Option<PathBuf> {
     let image = dir.join("new.asif");
     let mut c = Command::new(ASIF);
     c.args(["create", "--size", size, "--apfs", "New Volume"]);
-    let r = run(c.arg(&image));
+    c.arg(&image);
+    let r = match passphrase {
+        Some(p) => run_input(c.args(["--encrypt", "--stdin-passphrase"]), p),
+        None => run(&mut c),
+    };
     assert_eq!(r.code, Some(0), "{}", r.err);
     Some(image)
 }
 
-/// The check behind `verify_image` also works for volumes of mkfs.apfs.
+/// The check behind `verify_image` also works for volumes of mkfs.apfs, encrypted or not.
 #[test]
 fn free_space_of_a_new_volume_is_consistent() {
-    for size in ["1m", "300m", "200g"] {
+    for (size, passphrase) in [
+        ("1m", None),
+        ("300m", None),
+        ("200g", None),
+        ("300m", Some(PASSPHRASE)),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        let Some(image) = new_volume(dir.path(), size) else {
+        let Some(image) = new_volume(dir.path(), size, passphrase) else {
             return;
         };
-        let found = free_space(&image).unwrap();
+        let found = free_space(&image, passphrase).unwrap();
         assert!(found.free_blocks > 100, "{size}: {found:?}");
+        if passphrase.is_some() {
+            let e = free_space(&image, None).unwrap_err();
+            assert!(e.contains("encrypted"), "{e}");
+            let e = free_space(&image, Some(b"wrong")).unwrap_err();
+            assert!(e.contains("passphrase"), "{e}");
+        }
     }
 }
 
@@ -1623,7 +1679,7 @@ fn use_new_volume(size: &str) {
     let Some(f) = Fixture::for_writing() else {
         return;
     };
-    let Some(image) = new_volume(&f.root, size) else {
+    let Some(image) = new_volume(&f.root, size, None) else {
         return;
     };
     let original = f.root.join("original.asif");
@@ -1740,4 +1796,124 @@ fn block_devices_are_sources_but_never_targets() {
     assert_eq!(r.code, Some(0), "{}", r.err);
     assert!(fs::read(&raw).unwrap() == content[..2 * MIB]);
     detach(&node);
+}
+
+// ---------------------------------------------------------------- encrypted images
+
+/// Whether `needle` occurs somewhere in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn contains_finds_only_what_is_there() {
+    assert!(contains(b"abcdef", b"cde"));
+    assert!(!contains(b"abcdef", b"ced"));
+    assert!(!contains(b"ab", b"abc"));
+}
+
+#[test]
+#[ignore = "needs root"]
+fn encrypted_apfs_mounts_reads_and_writes() {
+    let Some(mut f) = Fixture::for_writing() else {
+        return;
+    };
+    let Some(image) = new_volume(&f.root, "300m", Some(PASSPHRASE)) else {
+        return;
+    };
+    let mut magic = [0; 8];
+    File::open(&image).unwrap().read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"encrcdsa");
+    // From here on every helper gives the passphrase on standard input.
+    f.passphrase = Some(PASSPHRASE.to_vec());
+    let original = f.root.join("original.asif");
+    fs::copy(&image, &original).unwrap();
+
+    let log = KernelLog::start();
+    f.mount_writable(&[], &image);
+    let names = fs::read_dir(&f.mnt).unwrap();
+    assert_eq!(names.count(), 0, "a new volume is empty");
+    let written = write_many_files(&f.mnt, 0);
+    written.verify(&f.mnt);
+    assert_eq!(f.unmount_ok(), "");
+    log.finish();
+    // `asif check`, the counts of free blocks, and `apfsck` with and without `-c` and `-w`, each
+    // through the decrypting server.
+    f.verify_image(&original, &image);
+
+    // What was written is in the image, but not in plain text.
+    let data = pseudo_random(1001, 20 * MIB);
+    assert!(!contains(
+        &fs::read(&image).unwrap(),
+        &data[8192..8192 + 64]
+    ));
+
+    // Mounted again, read-only: everything is there, with the right names.
+    f.mount_ok(&[], &image);
+    written.verify(&f.mnt);
+    written.verify_names(&f.mnt, "new");
+    f.unmount_ok();
+}
+
+/// The loop devices on `image` itself, by both ways of finding them.
+fn loops_on(image: &Path) -> (Vec<String>, String) {
+    let mut by_sysfs = all_loops();
+    by_sysfs.retain(|_, file| file == image);
+    let r = run(Command::new("losetup").arg("--associated").arg(image));
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    (by_sysfs.into_keys().collect(), r.out)
+}
+
+#[test]
+#[ignore = "needs root"]
+fn encrypted_mount_with_wrong_passphrase_leaves_nothing() {
+    let f = Fixture::new();
+    let image = f.root.join("e.asif");
+    let mut c = Command::new(ASIF);
+    c.args(["create", "--encrypt", "--stdin-passphrase", "--size", "1m"]);
+    let r = run_input(c.arg(&image), PASSPHRASE);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let content = fs::read(&image).unwrap();
+    let nothing = (vec![], String::new());
+    assert_eq!(loops_on(&image), nothing);
+
+    for options in [
+        &["mount"][..],
+        &["mount", "--experimental-write"],
+        &["attach"],
+        &["attach", "--experimental-write"],
+    ] {
+        let mut args: Vec<&Path> = options.iter().map(Path::new).collect();
+        args.extend([Path::new("--stdin-passphrase"), &image, &f.mnt]);
+        let r = run_input(&mut f.command(&args), b"wrong\n");
+        assert_eq!(r.code, Some(1), "{options:?}: {}", r.err);
+        assert_eq!(r.out, "", "{options:?}");
+        assert_eq!(
+            r.err,
+            format!("asif: {}: wrong passphrase\n", image.display()),
+            "{options:?}"
+        );
+        assert_eq!(loops_on(&image), nothing, "{options:?}");
+        f.assert_nothing_left();
+        let names = fs::read_dir(&f.mnt).unwrap();
+        assert_eq!(names.count(), 0, "{options:?}");
+    }
+    assert!(
+        fs::read(&image).unwrap() == content,
+        "the image is unchanged"
+    );
+
+    // The right passphrase works, so it was the passphrase that was refused.
+    let args = [
+        Path::new("attach"),
+        Path::new("--stdin-passphrase"),
+        &image,
+        &f.mnt,
+    ];
+    let r = run_input(&mut f.command(&args), PASSPHRASE);
+    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    assert_eq!(r.out, format!("{}\n", f.mnt.join("disk.raw").display()));
+    assert_eq!(fs::metadata(f.mnt.join("disk.raw")).unwrap().len(), 1 << 20);
+    assert_eq!(f.unmount_ok(), "");
+    assert_eq!(loops_on(&image), nothing);
 }

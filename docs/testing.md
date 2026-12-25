@@ -244,6 +244,17 @@ Run on 2026-12-22 at commit e4d71be and again on 2026-12-25 at commit eb79070 wi
 | `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | OK |
 | `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target; a warning for sectors of 4096 bytes | OK |
 
+## Encrypted images with root
+
+Two root tests for images encrypted like macOS does it, run by `sudo scripts/root-tests.sh` together with all others. The passphrase goes in with `--stdin-passphrase`; the helpers of the other root tests (`asif check`, the mounts, the attach behind `apfsck`) add it when a test sets one. Nothing else in the script changed. Without root, `cargo test` checks the rest: the free space data of a new encrypted volume (`free_space_of_a_new_volume_is_consistent`, which also unlocks it in the test itself), attach, write, a wrong passphrase and core dumps (`tests/attach.rs`, `tests/cli.rs`).
+
+Not run yet with root; the results follow after the first run.
+
+| Test | Checks | Result |
+|---|---|---|
+| `encrypted_apfs_mounts_reads_and_writes` | `asif create --encrypt --apfs --size 300m`, `mount --experimental-write --stdin-passphrase`, the files of `a_new_apfs_volume_can_be_used` written and compared, `unmount`; then `asif check`, the counts of free blocks and `apfsck`, also with `-c` and `-w`, each against a copy of the new image; a piece of a written file is not in the image file in plain text; mounted read-only again, files and names compared | not run yet |
+| `encrypted_mount_with_wrong_passphrase_leaves_nothing` | `mount`, `mount --experimental-write`, `attach` and `attach --experimental-write` with a wrong passphrase: exit status 1, only `IMAGE: wrong passphrase`, no loop device on the image (neither in `/sys/block/loop*/loop/backing_file` nor in `losetup --associated`), no mount, no server, no state, an empty mount directory and an unchanged image; then `attach` with the right passphrase works | not run yet |
+
 ## On a Mac
 
 Run once on 2026-12-22 on macOS 27.3 (arm64), with the bundle that `mac-test/1-linux-paket.sh` (outside this repository) built at commit e4d71be. All images were copies. Five images were checked:
