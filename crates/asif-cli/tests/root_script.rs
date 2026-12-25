@@ -164,6 +164,49 @@ fn a_second_signal_does_not_end_the_cleanup() {
     }
 }
 
+/// A signal that arrives as the script ends must not skip the cleanup. Signals are ignored
+/// before the cleanup begins, which then gets the status with which the script ended, also when
+/// a signal ended it.
+#[test]
+fn a_signal_at_the_end_does_not_skip_the_cleanup() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/root-tests.sh");
+    let ends = [
+        ("exit 3", 3),
+        ("kill -s INT $$", 130),
+        ("kill -s TERM $$", 143),
+    ];
+    for (end, status) in ends {
+        for signal in ["INT", "TERM", "HUP", "PIPE"] {
+            // Only the functions are loaded, and the cleanup is replaced: nothing is touched.
+            // The replacement is hit by a signal as soon as it begins.
+            let code = format!(
+                r#"
+                source "$SCRIPT" || exit 9
+                set_traps
+                clean_up() {{
+                    kill -s {signal} $$
+                    echo "cleaned up after ${{1-nothing}}"
+                    exit "$1"
+                }}
+                {end}
+                while :; do sleep 0.1; done
+                "#
+            );
+            let o = Command::new("timeout")
+                .args(["-k", "5", "20", "bash", "-c", &code])
+                .env("SCRIPT", &script)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&o.stdout);
+            let err = String::from_utf8_lossy(&o.stderr);
+            let what = format!("{end}, then {signal}: {err}");
+            assert_eq!(out, format!("cleaned up after {status}\n"), "{what}");
+            assert_eq!(o.status.code(), Some(status), "{what}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- tests that cannot be ended
 
 const STUCK: &str = "ASIF_TEST_GET_STUCK";

@@ -328,10 +328,9 @@ remove_work_dir() {
     rm -rf --one-file-system -- "$work"
 }
 
+# Called by on_exit with the status with which the script ends, while all signals are ignored.
 clean_up() {
-    local status=$?
-    # Nothing may interrupt this, not even a closed terminal.
-    trap '' INT TERM HUP PIPE
+    local status=$1
     trap - EXIT
     [ -z "$work" ] || hold_loops
     if [ -n "$work" ]; then
@@ -358,6 +357,14 @@ clean_up() {
     fi
     exit "$status"
 }
+
+# Nothing may interrupt the cleanup, not even a closed terminal, so signals are ignored before it
+# begins. Called by the EXIT trap with the status, which the first command here would overwrite.
+on_exit() {
+    trap '' INT TERM HUP PIPE
+    clean_up "$1"
+}
+
 # A signal ends the script through clean_up. The same signal often comes twice, from the terminal
 # and passed on by sudo or timeout, and Control-C may be pressed again. Running in clean_up, a
 # second `exit` would end it at once, so from the first signal on all of them are ignored.
@@ -367,12 +374,13 @@ on_signal() {
 }
 
 set_traps() {
-    trap clean_up EXIT
+    trap 'on_exit "$?"' EXIT
     trap 'on_signal 130' INT
     trap 'on_signal 143' TERM
     trap 'on_signal 129' HUP
     trap 'on_signal 141' PIPE
 }
+
 # Only the functions, for crates/asif-cli/tests/root_script.rs.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
