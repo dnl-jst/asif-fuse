@@ -298,7 +298,13 @@ asif to-raw --stdin-passphrase secret.asif disk.raw < passphrase-file
   way within a block, without knowing the passphrase, and nothing notices. The encryption
   protects confidentiality only.
 - **`to-raw` writes plaintext** to the target you name. Anyone who can read that file can read
-  the data without the passphrase.
+  the data without the passphrase. The target is readable only by you (mode 0600). It is
+  written as a hidden `.asif-new-*` file next to the target and renamed at the end, so a
+  `to-raw` that is killed (SIGKILL, power loss) can leave that file behind, with plaintext.
+- **`create --encrypt --apfs`** lets `mkfs.apfs` format a scratch file next to the image
+  (mode 0600) and copies it in encrypted. That file holds the freshly formatted, empty volume
+  in plaintext (its name and UUIDs, no data of yours) and is removed afterwards; a kill
+  (SIGKILL) can leave it behind.
 - While an image is attached or mounted, whoever can read the mount can read the content, as
   for a plain image.
 - **Keys in memory.** The keys are held in the memory of the `asif` process, for `attach` and

@@ -69,7 +69,12 @@ pub fn run(
 ) -> Result<ExitCode, Failure> {
     let source_meta = fs::metadata(source).map_err(|e| Failure::at(source, e))?;
     let image = passphrase::open(source, false, passphrase)?;
-    let new = NewFile::new(target, Some(&source_meta), force)?;
+    // The plaintext of an encrypted image is for this user only.
+    let new = if image.is_encrypted() {
+        NewFile::new_private(target, Some(&source_meta), force)?
+    } else {
+        NewFile::new(target, Some(&source_meta), force)?
+    };
     match write_raw(&image, new.file(), || new.is_interrupted()) {
         Ok(()) => new.finish(),
         Err(RawError::Read(e)) => Err(Failure::at(source, e)),

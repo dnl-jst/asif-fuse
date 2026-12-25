@@ -2081,6 +2081,9 @@ fn to_raw_of_an_encrypted_image_writes_the_decrypted_content() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(fs::read(&from_encrypted).unwrap() == fs::read(&from_plain).unwrap());
     assert!(fs::read(&from_encrypted).unwrap() == small_raw());
+    // The plaintext is for this user only, whatever the umask lets others read otherwise.
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&from_encrypted), 0o600);
 
     // A wrong passphrase leaves no file behind.
     let raw = d.path().join("wrong.raw");
