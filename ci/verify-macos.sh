@@ -5,7 +5,9 @@
 #   ci/verify-macos.sh DIR
 #
 # For each DIR/NAME.asif:
-#   - `diskutil image info` must read it;
+#   - `diskutil image info` must read it, and report it encrypted exactly when NAME has "-enc-"
+#     in it. Encrypted images get their passphrase (ci/test-passphrases.sh) on standard input in
+#     every command, `--stdinpassphrase`; apart from that they are checked like the others;
 #   - with NAME.raw-sha256 ("CHECKSUM  SIZE"): Apple's view of the whole content must have that
 #     checksum. Up to 8 GiB through `diskutil image create from --format RAW`; larger images, which
 #     would not fit on the runner's disk as raw files, are attached and their disk is read (only
@@ -70,23 +72,25 @@ compare() {
     fi
 }
 
-# content_sum IMAGE SIZE: write the checksum of Apple's view of the content of IMAGE, whose
-# nominal size is SIZE, to $scratch/sum.
+# content_sum IMAGE SIZE PASS: write the checksum of Apple's view of the content of IMAGE, whose
+# nominal size is SIZE, to $scratch/sum. PASS: see attach_image.
 content_sum() {
+    local pass=$3
     rm -f -- "$scratch/content.raw" "$scratch/sum"
     if [ "$2" -le "$RAW_LIMIT" ]; then
-        diskutil image create from --format RAW "$1" "$scratch/content.raw" || return 1
+        piped "$pass" diskutil image create from ${pass:+--stdinpassphrase} --format RAW "$1" \
+            "$scratch/content.raw" || return 1
         shasum -a 256 < "$scratch/content.raw" | cut -d' ' -f1 > "$scratch/sum" || return 1
         rm -f -- "$scratch/content.raw"
     else
-        attach_image "$1" none "$scratch" || return 1
+        attach_image "$1" none "$scratch" "$pass" || return 1
         sudo dd if="/dev/r${DISK#/dev/}" bs=4m | shasum -a 256 | cut -d' ' -f1 > "$scratch/sum" ||
             { detach_image; return 1; }
         detach_image
     fi
 }
 
-check_content() { # IMAGE NAME
+check_content() { # IMAGE NAME PASS
     local want size got how="RAW conversion"
     read -r want size < "$dir/$2.raw-sha256"
     if [ "$size" -gt "$RAW_LIMIT" ]; then
@@ -96,7 +100,7 @@ check_content() { # IMAGE NAME
             return
         fi
     fi
-    if step "Apple's view of the content ($how)" content_sum "$1" "$size"; then
+    if step "Apple's view of the content ($how)" content_sum "$1" "$size" "$3"; then
         got=$(cat "$scratch/sum")
         if [ "$got" = "$want" ]; then ok "content is $want"; else
             bad "content is $got, expected $want"; fi
@@ -115,9 +119,9 @@ write_files() {
     sync
 }
 
-check_files() { # IMAGE NAME
-    local image=$1 name=$2
-    step "attach" attach_image "$image" volume "$scratch" || { detach_image; return 0; }
+check_files() { # IMAGE NAME PASS
+    local image=$1 name=$2 pass=$3
+    step "attach" attach_image "$image" volume "$scratch" "$pass" || { detach_image; return 0; }
     echo "        volume $VOLUME on $DISK"
     compare "$dir/$name.sha256"
     step "diskutil verifyVolume" diskutil verifyVolume "$VOLUME"
@@ -126,7 +130,8 @@ check_files() { # IMAGE NAME
     (cd "$VOLUME" && find ./from-macos -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) \
         >> "$scratch/after.sha256" || bad "checksums of the new files"
     step "eject" detach_image || return 0
-    step "attach again" attach_image "$image" volume "$scratch" || { detach_image; return 0; }
+    step "attach again" attach_image "$image" volume "$scratch" "$pass" ||
+        { detach_image; return 0; }
     compare "$scratch/after.sha256"
     step "diskutil verifyVolume after macOS wrote" diskutil verifyVolume "$VOLUME"
     step "eject" detach_image
@@ -139,14 +144,22 @@ for image in "$dir"/*.asif; do
     [ -e "$image" ] || continue
     found=$((found + 1))
     name=$(basename "$image" .asif)
+    pass=$(pass_for "$name")
     echo
-    echo "== $name"
-    if step "diskutil image info" diskutil image info "$image"; then
+    echo "== $name${pass:+ (encrypted)}"
+    if step "diskutil image info" piped "$pass" diskutil image info ${pass:+--stdinpassphrase} \
+        "$image"; then
         sed 's/^/        /' "$scratch/output"
+        # A Linux image that should be encrypted and is not would otherwise pass all the same.
+        if grep -q 'Is Encrypted: 1' "$scratch/output"; then
+            if [ -n "$pass" ]; then ok "encrypted"; else bad "encrypted, but should not be"; fi
+        elif [ -n "$pass" ]; then
+            bad "not encrypted according to diskutil image info"
+        fi
     fi
     [ -f "$dir/$name.raw-sha256" ] || [ -f "$dir/$name.sha256" ] || bad "nothing to compare with"
-    if [ -f "$dir/$name.raw-sha256" ]; then check_content "$image" "$name"; fi
-    if [ -f "$dir/$name.sha256" ]; then check_files "$image" "$name"; fi
+    if [ -f "$dir/$name.raw-sha256" ]; then check_content "$image" "$name" "$pass"; fi
+    if [ -f "$dir/$name.sha256" ]; then check_files "$image" "$name" "$pass"; fi
 done
 [ "$found" -gt 0 ] || bad "no images in $dir"
 echo

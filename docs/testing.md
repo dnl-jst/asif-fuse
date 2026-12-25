@@ -10,13 +10,15 @@ All commands run from the root of the repository.
 
 **Without root**, everything that `cargo test` can do on this computer. Tests that need FUSE, user
 namespaces, `mkfs.apfs`, e2fsprogs or Apple's sample images report `skipped: <reason>` without
-them; the two variables turn missing FUSE or user namespaces into failures, as in CI:
+them; the two variables turn missing FUSE or user namespaces into failures, as in CI, and
+`ASIF_REQUIRE_TTY_TOOLS=1` does the same for the terminal tests, which need `script` and `setsid`
+from util-linux:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-ASIF_REQUIRE_FUSE=1 ASIF_REQUIRE_USERNS=1 cargo test --workspace --locked
+ASIF_REQUIRE_FUSE=1 ASIF_REQUIRE_USERNS=1 ASIF_REQUIRE_TTY_TOOLS=1 cargo test --workspace --locked
 # Apple's sample images somewhere else than next to the repository:
 ASIF_TEST_IMAGES=/some/dir cargo test --workspace --locked
 ```
@@ -43,11 +45,14 @@ sudo scripts/root-tests.sh root-tests.log
 sudo ASIF_TEST_IMAGES=/some/dir scripts/root-tests.sh root-tests.log
 ```
 
+**Encrypted samples from macOS:** see [below](#encrypted-samples-from-macos).
+
 **Fuzzing** (nightly compiler and `cargo install cargo-fuzz`; findings go to `fuzz/artifacts/`):
 
 ```sh
 cargo +nightly fuzz run open_read -- -max_total_time=600
 cargo +nightly fuzz run write_ops -- -max_total_time=600
+cargo +nightly fuzz run encryption_header -- -max_total_time=600
 cargo +nightly fuzz run open_read fuzz/artifacts/open_read/crash-...   # reproduce a finding
 ```
 
@@ -89,6 +94,28 @@ cargo llvm-cov --workspace --locked --summary-only
 cargo llvm-cov --workspace --locked --show-missing-lines
 cargo llvm-cov --workspace --locked --html           # target/llvm-cov/html/index.html
 ```
+
+### Encrypted samples from macOS
+
+Two ignored tests of the library read encrypted images that macOS made. The samples are Apple's
+output and stay **outside the repository**; `cargo test` does not need them.
+
+```sh
+ASIF_TEST_ENCRYPTED=/some/dir ASIF_TEST_ENCRYPTED_UMLAUT=/other/dir \
+  cargo test -p asif --locked -- --ignored macos_samples --nocapture
+```
+
+The images are made with `diskutil image create blank --encrypt --stdinpassphrase`; the RAW
+files are macOS's own conversion of the same images (`diskutil image create from
+--stdinpassphrase --format RAW`). The test passphrases are written into the tests.
+
+| Variable | Files in the directory | Test |
+|---|---|---|
+| `ASIF_TEST_ENCRYPTED` | `enc-daten`, `enc-apfs` and `enc-none-a`, each as `.asif` and `.raw` | `reads_macos_samples_like_macos`: the decrypted logical disk is byte-identical to the RAW file |
+| `ASIF_TEST_ENCRYPTED` | `enc-none-a.asif` and `enc-none-p2.asif` (the second with the second passphrase) | `unlocks_macos_samples`: the right passphrase unlocks, the wrong one does not, and the parsed header serialises to the same bytes |
+| `ASIF_TEST_ENCRYPTED_UMLAUT` (optional) | `enc-nfc.asif` and `enc-nfd.asif`, the same non-ASCII passphrase in NFC and NFD bytes | `unlocks_macos_samples`: each opens only with its own form |
+
+Without the variables the tests report themselves as skipped.
 
 ## APFS baseline (2026-12-21)
 
@@ -244,6 +271,19 @@ Run on 2026-12-22 at commit e4d71be and again on 2026-12-25 at commit eb79070 wi
 | `a_large_new_apfs_volume_can_be_used` | the same with 200 GiB, which needs more than one table | OK |
 | `block_devices_are_sources_but_never_targets` | `asif from-raw` from a loop device; `create` and `from-raw` refuse one as target; a warning for sectors of 4096 bytes | OK |
 
+## Encrypted images with root
+
+Two root tests for images encrypted like macOS does it, run by `sudo scripts/root-tests.sh` together with all others. The passphrase goes in with `--stdin-passphrase`; the helpers of the other root tests (`asif check`, the mounts, the attach behind `apfsck`) add it when a test sets one. Nothing else in the script changed. Without root, `cargo test` checks the rest: the free space data of a new encrypted volume (`free_space_of_a_new_volume_is_consistent`, which also unlocks it in the test itself), attach, write, a wrong passphrase and core dumps (`tests/attach.rs`, `tests/cli.rs`).
+
+Run on 2026-12-25 at commit 6318889 with `sudo scripts/root-tests.sh`: all 26 root tests passed, including these two, none skipped, nothing left behind. The tests took 86 s. `apfsck`, also with `-c` and `-w`, found nothing in the new encrypted volume after writing.
+
+| Test | Checks | Result |
+|---|---|---|
+| `encrypted_apfs_mounts_reads_and_writes` | `asif create --encrypt --apfs --size 300m`, `mount --experimental-write --stdin-passphrase`, the files of `a_new_apfs_volume_can_be_used` written and compared, `unmount`; then `asif check`, the counts of free blocks and `apfsck`, also with `-c` and `-w`, each against a copy of the new image, and `-c` and `-w` must exit with 0; a piece of a written file is not in the image file in plain text; mounted read-only again, files and names compared | OK |
+| `encrypted_mount_with_wrong_passphrase_leaves_nothing` | `mount`, `mount --experimental-write`, `attach` and `attach --experimental-write` with a wrong passphrase: exit status 1, only `IMAGE: wrong passphrase`, no loop device on the image (neither in `/sys/block/loop*/loop/backing_file` nor in `losetup --associated`), no mount, no server, no state, an empty mount directory and an unchanged image; then `attach` with the right passphrase works | OK |
+
+`loops_on(image)` only finds loop devices on the image file itself. A loop device on the `disk.raw` of a decrypting server would have a different backing file; the check of all loop devices on files below the directory of the test (`assert_nothing_left`) is what rules that out. The write test asserts that `apfsck -c` and `-w` exit with 0 on the written image, beyond the comparison with the original that the other tests do.
+
 ## On a Mac
 
 Run once on 2026-12-22 on macOS 27.3 (arm64), with the bundle that `mac-test/1-linux-paket.sh` (outside this repository) built at commit e4d71be. All images were copies. Five images were checked:
@@ -288,20 +328,28 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
    --format ASIF` creates `apple-files` (256 MB, APFS: random data, 300 small files, empty files,
    accented names, symbolic links, a deep directory), `apple-deleted` (the same, plus files that
    were written and deleted again), `apple-large` (500 GB nominal size, APFS) and `apple-blank`
-   (136 GB nominal size, `--fs none`). For each APFS image a list of the checksums of all files,
-   checked again after mounting a second time, and for the two small ones Apple's conversion to
-   RAW.
+   (136 GB nominal size, `--fs none`). With `--encrypt --stdinpassphrase` it creates
+   `apple-enc-files` (256 MB, APFS, the same files as `apple-files`, with the non-ASCII
+   passphrase) and `apple-enc-blank` (64 MB, `--fs None`). For each APFS image a list of the
+   checksums of all files, checked again after mounting a second time; for the two small plain
+   ones Apple's conversion to RAW, and for the two encrypted ones the checksum and size of
+   Apple's conversion of the decrypted content (`diskutil image create from --stdinpassphrase
+   --format RAW`). The encrypted images must start with `encrcdsa`, and
+   `apple-enc-files` must not hold a text written to its volume in plain.
 2. **linux** (`ubuntu-24.04`, `ci/modify-linux.sh`, one step each):
-   - `raw`: `asif to-raw` of Apple's images is byte-identical to Apple's RAW conversion.
+   - `raw`: `asif to-raw` of Apple's images is byte-identical to Apple's RAW conversion; for the
+     encrypted ones `asif to-raw --stdin-passphrase` has the checksum and size of Apple's.
    - `block`, without APFS and without root: through `asif attach --experimental-write`,
      patterns are written into a copy of `apple-blank` (aligned and unaligned), ranges discarded
      (whole chunks and parts of one), the last sectors written and the last one discarded, and
      ranges written across the end of the first table (126 GiB) and behind it, so that the image
      gets a second table. The same operations on a sparse file give the expected content; `asif
-     to-raw` must match it, and its checksum goes to macOS.
+     to-raw` must match it, and its checksum goes to macOS. Fewer patterns go into a copy of the
+     encrypted `apple-enc-blank` (64 000 000 bytes, so the last chunk is partial) the same way.
    - `new`: `asif create` of 64 MiB with patterns the same way; `asif from-raw` of Apple's RAW
      conversion of `apple-files` (the round trip back through `asif to-raw` is compared with
-     `cmp`), whose files must then be Apple's.
+     `cmp`), whose files must then be Apple's. Both again encrypted: `linux-enc-blank` from
+     `asif create --encrypt`, `linux-enc-from-raw` from `asif from-raw --encrypt`.
    - `tools` and `module`: mkfs.apfs of apfsprogs (commit `3721463`, v0.2.1) and the kernel
      module linux-apfs-rw (commit `80f5db0`, v0.3.22) are built from source for the runner.
      mkfs.apfs is installed as `/usr/sbin/mkfs.apfs`, since asif looks for programs only in
@@ -309,11 +357,13 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
      2023. If
      the module cannot be built or loaded for the runner's kernel, this step fails on its own;
      the file level is skipped, and the other images still go to macOS.
-   - `files`, with `sudo asif mount --experimental-write`: in copies of the three APFS images
-     from macOS, a file is appended to, a range inside another overwritten, a file and a
-     directory with an accented name renamed, 50 files deleted, one truncated, one empty file
-     filled, and a directory of new files of all kinds added; `asif create --apfs` of 300 MiB
-     gets the same new files. A new list of checksums for each, compared on a read-only mount.
+   - `files`, with `sudo asif mount --experimental-write`: in copies of the four APFS images
+     from macOS (the encrypted one with `--stdin-passphrase`), a file is appended to, a range
+     inside another overwritten, a file and a directory with an accented name renamed, 50 files
+     deleted, one truncated, one empty file filled, and a directory of new files of all kinds
+     added; `asif create --apfs` of 300 MiB gets the same new files, and so does `linux-enc-apfs`
+     from `asif create --encrypt --apfs`, with the non-ASCII passphrase. A new list of checksums
+     for each, compared on a read-only mount.
      For Apple's images, every file that Linux did not touch must still have Apple's checksum
      and every deleted file must be gone, and the new 12 MB file must have the checksum of the
      pattern computed off the volume; otherwise damage that a write did elsewhere would go into
@@ -326,25 +376,42 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
    attached and its disk device read instead. Every APFS image, including those created on
    Linux, is mounted with `diskutil image attach`: all checksums, `diskutil verifyVolume`, then
    macOS writes 22 files, ejects, mounts again, and all checksums, its own included, and
-   `diskutil verifyVolume` must pass again. All seven images that the Linux job must deliver,
-   with their lists, have to be there; one missing (because a step under Linux failed) fails
-   verify too, instead of making the check smaller.
+   `diskutil verifyVolume` must pass again. The five encrypted images (names with `-enc-`) get
+   their passphrase on standard input in every command (`--stdinpassphrase`) and are checked the
+   same way; `diskutil image info` must report "Is Encrypted: 1" for them and not for the
+   others. All twelve images that the Linux job must deliver, with their lists, have to be
+   there; one missing (because a step under Linux failed) fails verify too, instead of making
+   the check smaller.
+
+The test passphrases are in `ci/test-passphrases.sh`: `asif-ci-passphrase-1`, and
+`Prüfung-äöüß-ci` as NFC bytes written with `printf` octal escapes, for `apple-enc-files` (made on
+macOS, written to on Linux) and `linux-enc-apfs` (made on Linux), so that a non-ASCII passphrase
+goes both ways. They reach `diskutil` and `asif` only on standard input, never as an argument or
+in the environment, and without a trailing newline.
 
 The runner label of both macOS jobs is an input of the manual run (default `macos-26`), so a new
 macOS release can be tried without changing the file. The monthly run shows changes of the
 runners, such as a new kernel for which linux-apfs-rw does not build.
 
 **Control test:** with the input `corrupt` (`gh workflow run macos-roundtrip.yml -f
-corrupt=true`) the Linux job changes one byte of `linux-blank` through `asif attach` after its
-checksum was recorded (`ci/modify-linux.sh corrupt`). `asif check` still passes, since the
-structure is intact, but **verify must fail** with a wrong content checksum for `linux-blank`.
-A run with `corrupt` that passes means the round trip checks nothing.
+corrupt=true`) the Linux job changes one byte of `linux-blank` and one of the decrypted content
+of `linux-enc-blank`, through `asif attach`, after their checksums were recorded
+(`ci/modify-linux.sh corrupt`). `asif check` still passes, since the structure is intact, but
+**verify must fail** with a wrong content checksum for both images: look for both in the log.
+A run with `corrupt` that passes, or one in which only one of the two fails, means the round
+trip does not check what it should.
 
 Results (2026-12-25, `macos-26` runner, commit 1dc33c0): run 51707725718 passed, "7 images: 59
 passed, 0 failed" on macOS, after Linux had passed every step including the file level with
 linux-apfs-rw. The control test, run 51710048709 with `corrupt=true`, failed as it must: create
 and Linux passed, verify found `linux-blank` with "content is 31e71a…, expected d0af72…" (58
-passed, 1 failed).
+passed, 1 failed). These runs were before the encrypted images were added.
+
+With the encrypted images (2026-12-25, `macos-26` runner, commit 6318889): run 51850884412
+passed, "12 images: 102 passed, 0 failed" on macOS. `asif to-raw` of Apple's two encrypted
+images was identical to Apple's conversion, and all five encrypted images from Linux were
+reported as encrypted and had the expected content. The control test with `corrupt=true` has
+not been run again since the encrypted images were added.
 
 ## More tests without root (Task 11)
 

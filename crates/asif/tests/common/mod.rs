@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use asif::Storage;
+use asif::encrypted::{EncryptedStorage, EncryptionHeader, Keys, new_header};
 
 pub const BLOCK: u64 = 512;
 
@@ -65,6 +66,90 @@ pub fn sample(name: &str) -> Option<PathBuf> {
     } else {
         skip(&format!("sample image {} not found", p.display()));
         None
+    }
+}
+
+/// How the storage an image uses is built on its file: the file itself, or the decrypted view
+/// of an encrypted file. Tests that take a stack run on both, with faults and crashes always
+/// on the outer file.
+pub trait Stack: Clone + Send + Sync + 'static {
+    /// The storage the image uses, on top of a file of type `B`.
+    type On<B: Storage>: Storage;
+    /// The file that holds the plain image `image`.
+    fn file(&self, image: Vec<u8>) -> Vec<u8>;
+    /// The storage the image uses, on top of the file `base`.
+    fn on<B: Storage>(&self, base: B) -> Self::On<B>;
+    /// What a write to the file writes to the image: the plaintext of `op` if it is a write.
+    fn plain_data(&self, op: &Op) -> Option<Vec<u8>>;
+}
+
+/// The image is the file.
+#[derive(Clone)]
+pub struct Plain;
+
+impl Stack for Plain {
+    type On<B: Storage> = B;
+    fn file(&self, image: Vec<u8>) -> Vec<u8> {
+        image
+    }
+    fn on<B: Storage>(&self, base: B) -> B {
+        base
+    }
+    fn plain_data(&self, op: &Op) -> Option<Vec<u8>> {
+        match op {
+            Op::Write { data, .. } => Some(data.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The image is the decrypted payload of an encrypted file, always with the same keys.
+#[derive(Clone)]
+pub struct Encrypted {
+    header: EncryptionHeader,
+    keys: [u8; 52],
+}
+
+impl Encrypted {
+    pub fn new() -> Self {
+        let (header, keys) = new_header(b"pw", 1000).unwrap();
+        Encrypted {
+            header,
+            keys: *keys.to_bytes(),
+        }
+    }
+}
+
+impl Default for Encrypted {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stack for Encrypted {
+    type On<B: Storage> = EncryptedStorage<B>;
+    fn file(&self, image: Vec<u8>) -> Vec<u8> {
+        let file = MemStorage::new(self.header.serialize());
+        self.on(file.clone()).write_all_at(&image, 0).unwrap();
+        file.bytes()
+    }
+    fn on<B: Storage>(&self, base: B) -> EncryptedStorage<B> {
+        EncryptedStorage::new(base, &self.header, Keys::from_bytes(&self.keys)).unwrap()
+    }
+    /// Writes of the encrypted storage are whole blocks after the header; others are `None`.
+    fn plain_data(&self, op: &Op) -> Option<Vec<u8>> {
+        let Op::Write { off, data } = op else {
+            return None;
+        };
+        let start = off.checked_sub(self.header.data_offset)?;
+        if !start.is_multiple_of(512) || !data.len().is_multiple_of(512) || data.is_empty() {
+            return None;
+        }
+        let file = MemStorage::new(self.header.serialize());
+        file.write_all_at(data, *off).unwrap();
+        let mut plain = vec![0; data.len()];
+        self.on(file).read_exact_at(&mut plain, start).unwrap();
+        Some(plain)
     }
 }
 

@@ -3,9 +3,14 @@
 //! A new image consists of four chunks: header and directories, the table for the metadata, the
 //! metadata, and the bitmap for the metadata. Everything else is allocated when it is written.
 
+use crate::encrypted::{EncryptedStorage, new_header};
 use crate::entry::ChunkState;
 use crate::write::mark_allocated;
 use crate::{Error, Geometry, Header, Image, Storage};
+
+/// PBKDF2 iteration count of the passphrase entry of new encrypted images, in the range macOS
+/// uses (macOS calibrates its count to the machine; a fixed one is simpler).
+pub const CREATE_ITERATIONS: u32 = 300_000;
 
 const CHUNK_SIZE: u32 = 1 << 20;
 const BLOCK_SIZE: u16 = 512;
@@ -98,6 +103,26 @@ pub fn create<S: Storage>(storage: S, options: &CreateOptions) -> Result<Image<S
     storage.write_all_at(&header.encode(), 0)?;
     storage.sync_data()?;
     Image::from_storage_writable(storage)
+}
+
+/// Make `storage`, which must be empty, an encrypted image with an empty payload: write a new
+/// header (see [`new_header`]) with one passphrase entry for `passphrase` and `iterations`
+/// PBKDF2 iterations (normally [`CREATE_ITERATIONS`]), and return the decrypted view of the
+/// payload. [`create`] then makes the image inside it.
+///
+/// Nothing is synced here; `create` syncs before it writes the ASIF header, which is what makes
+/// the result an image.
+pub fn create_encrypted<S: Storage>(
+    storage: S,
+    passphrase: &[u8],
+    iterations: u32,
+) -> Result<EncryptedStorage<S>, Error> {
+    if storage.len()? != 0 {
+        return Err(Error::InvalidOptions("the storage is not empty".into()));
+    }
+    let (header, keys) = new_header(passphrase, iterations)?;
+    storage.write_all_at(&header.serialize(), 0)?;
+    EncryptedStorage::new(storage, &header, keys)
 }
 
 /// The metadata: a header and a property list, written exactly as Apple does it.

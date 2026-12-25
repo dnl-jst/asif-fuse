@@ -3,6 +3,9 @@
 //!
 //! Every write stamps its sectors with its own number, so each sector of a crashed image tells
 //! which write it is from. The journal of the calls then decides whether it may still be there.
+//!
+//! Everything runs twice: on a plain image file, and on an encrypted one, whose decrypted view
+//! the image uses while the simulated disk with its faults and crashes is the outer file.
 
 mod common;
 
@@ -152,7 +155,7 @@ struct Journal {
 }
 
 impl Journal {
-    fn new(disk: &SimStorage, img: &Image<SimStorage>) -> Self {
+    fn new<S: Storage>(disk: &SimStorage, img: &Image<S>) -> Self {
         Journal {
             disk: disk.clone(),
             initial: origins(img, "before"),
@@ -167,7 +170,7 @@ impl Journal {
     }
 
     /// Write (`id` > 0) or discard (`id` = 0) `count` sectors.
-    fn change(&self, img: &Image<SimStorage>, id: u64, first: u64, count: u64) {
+    fn change<S: Storage>(&self, img: &Image<S>, id: u64, first: u64, count: u64) {
         let (started, ops_before) = (self.tick(), self.disk.op_count());
         let off = first * SECTOR as u64;
         if id == 0 {
@@ -187,7 +190,7 @@ impl Journal {
         });
     }
 
-    fn flush(&self, img: &Image<SimStorage>) {
+    fn flush<S: Storage>(&self, img: &Image<S>) {
         let started = self.tick();
         img.flush().unwrap();
         let ops_after = self.disk.op_count();
@@ -196,9 +199,9 @@ impl Journal {
     }
 
     /// Do `steps` random things. `ids` are the numbers of the writes.
-    fn work(
+    fn work<S: Storage>(
         &self,
-        img: &Image<SimStorage>,
+        img: &Image<S>,
         random: &mut Random,
         steps: usize,
         ids: impl IntoIterator<Item = u64>,
@@ -224,7 +227,7 @@ impl Journal {
 
     /// Crash after every operation. What is left must open, have no problems, and hold every
     /// sector as of the last completed flush or a later write. Some are written to again.
-    fn assert_crash_safe(&self, seed: u64) {
+    fn assert_crash_safe(&self, stack: &impl Stack, seed: u64) {
         let changes = self.changes.lock().unwrap();
         let flushes = self.flushes.lock().unwrap();
         // From which log length on a change must survive.
@@ -263,7 +266,7 @@ impl Journal {
                 .collect();
             for file in state.images(seed ^ (cut as u64) << 8) {
                 let what = format!("seed {seed}, crash after {cut} operations");
-                let img = Image::from_storage(MemStorage::new(file.clone()))
+                let img = Image::from_storage(stack.on(MemStorage::new(file.clone())))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert_eq!(img.check().unwrap().problems, [""; 0], "{what}");
                 let got = origins(&img, &what);
@@ -274,7 +277,7 @@ impl Journal {
                     );
                 }
                 if random.below(16) == 0 {
-                    continue_after_crash(file, &got, &mut random, &what);
+                    continue_after_crash(stack, file, &got, &mut random, &what);
                 }
             }
         });
@@ -282,10 +285,17 @@ impl Journal {
 }
 
 /// A crashed image must accept further changes without harm to anything else.
-fn continue_after_crash(file: Vec<u8>, content: &[u64], random: &mut Random, what: &str) {
+fn continue_after_crash(
+    stack: &impl Stack,
+    file: Vec<u8>,
+    content: &[u64],
+    random: &mut Random,
+    what: &str,
+) {
     let what = format!("{what}, then written again");
     let disk = SimStorage::new(file);
-    let img = Image::from_storage_writable(disk.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let img = Image::from_storage_writable(stack.on(disk.clone()))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
     let mut want = content.to_vec();
     let all: Vec<u64> = sectors().collect();
     for id in [1 << 30, (1 << 30) + 1] {
@@ -295,14 +305,15 @@ fn continue_after_crash(file: Vec<u8>, content: &[u64], random: &mut Random, wha
         want[i] = id;
     }
     img.flush().unwrap();
-    let img = Image::from_storage(MemStorage::new(disk.bytes())).unwrap();
+    let img = Image::from_storage(stack.on(MemStorage::new(disk.bytes()))).unwrap();
     assert_eq!(img.check().unwrap().problems, [""; 0], "{what}");
     assert!(origins(&img, &what) == want, "{what}: wrong content");
 }
 
-fn open(bytes: Vec<u8>) -> (SimStorage, Image<SimStorage>, Journal) {
+/// Open the image in the file `bytes`.
+fn open<T: Stack>(stack: &T, bytes: Vec<u8>) -> (SimStorage, Image<T::On<SimStorage>>, Journal) {
     let disk = SimStorage::new(bytes);
-    let img = Image::from_storage_writable(disk.clone()).unwrap();
+    let img = Image::from_storage_writable(stack.on(disk.clone())).unwrap();
     let journal = Journal::new(&disk, &img);
     (disk, img, journal)
 }
@@ -326,22 +337,20 @@ fn for_seeds(count: u64, body: impl Fn(u64) + Sync) {
     });
 }
 
-#[test]
-fn crash_preserves_last_flush() {
-    for_seeds(6, |seed| {
+fn last_flush_is_kept(stack: &impl Stack, seeds: u64) {
+    for_seeds(seeds, |seed| {
         let mut random = Random(seed);
-        let (_, img, journal) = open(random_image(&mut random));
+        let (_, img, journal) = open(stack, stack.file(random_image(&mut random)));
         journal.work(&img, &mut random, 60, 2..);
         journal.flush(&img);
-        journal.assert_crash_safe(seed);
+        journal.assert_crash_safe(stack, seed);
     });
 }
 
-#[test]
-fn crash_preserves_last_flush_of_two_threads() {
-    for_seeds(6, |seed| {
+fn last_flush_of_two_threads_is_kept(stack: &impl Stack, seeds: u64) {
+    for_seeds(seeds, |seed| {
         let seed = 1000 + seed;
-        let (_, img, journal) = open(random_image(&mut Random(seed)));
+        let (_, img, journal) = open(stack, stack.file(random_image(&mut Random(seed))));
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
             for thread in 0..2 {
@@ -354,27 +363,61 @@ fn crash_preserves_last_flush_of_two_threads() {
             }
         });
         journal.flush(&img);
-        journal.assert_crash_safe(seed);
+        journal.assert_crash_safe(stack, seed);
     });
 }
 
-#[test]
-fn repeated_crashes_do_not_add_up() {
-    for_seeds(4, |seed| {
+fn crashes_do_not_add_up(stack: &impl Stack, seeds: u64) {
+    for_seeds(seeds, |seed| {
         let seed = 2000 + seed;
         let mut random = Random(seed);
-        let mut bytes = random_image(&mut random);
+        let mut bytes = stack.file(random_image(&mut random));
         for generation in 0..5 {
-            let (disk, img, journal) = open(bytes);
+            let (disk, img, journal) = open(stack, bytes);
             let first_id = 2 + generation * 100;
             journal.work(&img, &mut random, 15, first_id..);
-            journal.assert_crash_safe(seed);
+            journal.assert_crash_safe(stack, seed);
             // Go on with one of the states that a crash at this moment may leave.
             let images: Vec<_> = disk.crash_images(seed).collect();
             let choice = random.below(images.len() as u64) as usize;
             bytes = images[choice].clone();
         }
     });
+}
+
+#[test]
+fn crash_preserves_last_flush() {
+    last_flush_is_kept(&Plain, 6);
+}
+
+#[test]
+fn crash_preserves_last_flush_of_two_threads() {
+    last_flush_of_two_threads_is_kept(&Plain, 6);
+}
+
+#[test]
+fn repeated_crashes_do_not_add_up() {
+    crashes_do_not_add_up(&Plain, 4);
+}
+
+// Fewer seeds on encrypted images: checking every crash state decrypts a lot, and even with the
+// crypto crates optimized (see Cargo.toml) the CBC and HMAC code instantiated in the unoptimized
+// asif crate makes that much slower than reading a plain image. The write path is the same;
+// what these add is the encrypted storage under it.
+
+#[test]
+fn encrypted_crash_preserves_last_flush() {
+    last_flush_is_kept(&Encrypted::new(), 2);
+}
+
+#[test]
+fn encrypted_crash_preserves_last_flush_of_two_threads() {
+    last_flush_of_two_threads_is_kept(&Encrypted::new(), 2);
+}
+
+#[test]
+fn encrypted_repeated_crashes_do_not_add_up() {
+    crashes_do_not_add_up(&Encrypted::new(), 1);
 }
 
 #[test]

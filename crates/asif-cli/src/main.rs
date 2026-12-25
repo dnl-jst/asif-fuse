@@ -12,6 +12,7 @@ mod manual;
 mod mount;
 mod mounts;
 mod output;
+mod passphrase;
 mod serve;
 mod state;
 mod system;
@@ -30,6 +31,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+use passphrase::PassphraseArgs;
 use util::{Failure, print_error};
 
 #[derive(Parser)]
@@ -49,16 +51,25 @@ struct Cli {
 enum Command {
     /// Show size, geometry and chunk counters of an image
     Info {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The ASIF image
         image: PathBuf,
     },
     /// Check the complete structure of an image and list every problem
     Check {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The ASIF image
         image: PathBuf,
     },
     /// Convert an image to a sparse raw disk image
+    ///
+    /// For an encrypted image, the raw file holds the decrypted content: anyone who can read it
+    /// can read the data without the passphrase.
     ToRaw {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The ASIF image to read
         source: PathBuf,
         /// The raw file to create
@@ -71,7 +82,16 @@ enum Command {
         force: bool,
     },
     /// Create a new image, empty or with an APFS volume
+    ///
+    /// With --encrypt, the image is encrypted with a passphrase (AES-256, as `diskutil image
+    /// create blank --encrypt` makes it), which is asked for twice on the terminal.
+    #[command(mut_arg("stdin_passphrase", |a| a.requires("encrypt")))]
     Create {
+        /// Encrypt the image with a new passphrase; macOS asks for it when the image is opened
+        #[arg(long)]
+        encrypt: bool,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// Size in bytes; k, m, g or t behind the number stand for powers of 1024
         #[arg(long = "size", value_name = "SIZE", value_parser = create::parse_size)]
         sectors: u64,
@@ -89,7 +109,16 @@ enum Command {
         image: PathBuf,
     },
     /// Convert a raw disk image or a block device to a new image; zeros take no room in it
+    ///
+    /// With --encrypt, the image is encrypted with a passphrase (AES-256, as `diskutil image
+    /// create blank --encrypt` makes it), which is asked for twice on the terminal.
+    #[command(mut_arg("stdin_passphrase", |a| a.requires("encrypt")))]
     FromRaw {
+        /// Encrypt the image with a new passphrase; macOS asks for it when the image is opened
+        #[arg(long)]
+        encrypt: bool,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// The raw file or block device to read
         source: PathBuf,
         /// The ASIF image to create
@@ -103,6 +132,8 @@ enum Command {
     },
     /// Show the content of an image as the file DIR/disk.raw, read-only by default
     Attach {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// Allow changes to the image. EXPERIMENTAL: can damage it, so keep a backup copy
         #[arg(long = serve::WRITE_FLAG)]
         writable: bool,
@@ -116,6 +147,8 @@ enum Command {
     },
     /// Mount the APFS file system in an image, read-only by default (needs root)
     Mount {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// Allow changes to the files. EXPERIMENTAL: can damage the image, so keep a backup copy.
         /// Needs the kernel module linux-apfs-rw
         #[arg(long = serve::WRITE_FLAG)]
@@ -146,6 +179,8 @@ enum Command {
         writable: bool,
         #[arg(long = serve::FILE_SYSTEM_FLAG, requires = "writable")]
         file_system: bool,
+        #[arg(long = serve::KEYS_FLAG)]
+        keys_on_stdin: bool,
         image: PathBuf,
         dir: PathBuf,
     },
@@ -179,42 +214,64 @@ fn main() -> ExitCode {
         }
     };
     let result = match &cli.command {
-        Command::Info { image } => info::run(image),
-        Command::Check { image } => check::run(image),
+        Command::Info { passphrase, image } => info::run(image, passphrase.source()),
+        Command::Check { passphrase, image } => check::run(image, passphrase.source()),
         Command::ToRaw {
+            passphrase,
             source,
             target,
             force,
-        } => to_raw::run(source, target, *force),
+        } => to_raw::run(source, target, *force, passphrase.source()),
         Command::Create {
+            passphrase,
+            encrypt,
             sectors,
             volume,
             force,
             image,
-        } => create::run(*sectors, volume.as_deref(), image, *force),
+        } => create::run(
+            *sectors,
+            volume.as_deref(),
+            image,
+            *force,
+            encrypt.then(|| passphrase.source()),
+        ),
         Command::FromRaw {
+            passphrase,
+            encrypt,
             source,
             image,
             force,
-        } => from_raw::run(source, image, *force),
+        } => from_raw::run(source, image, *force, encrypt.then(|| passphrase.source())),
         Command::Attach {
+            passphrase,
             writable,
             foreground,
             image,
             dir,
-        } => attach::attach(image, dir, *foreground, *writable),
+        } => attach::attach(image, dir, *foreground, *writable, passphrase.source()),
         Command::Mount {
+            passphrase,
             writable,
             partition,
             volume,
             keep_owner,
             image,
             dir,
-        } => mount::mount(image, dir, *writable, *partition, *volume, *keep_owner),
+        } => mount::mount(
+            image,
+            dir,
+            *writable,
+            *partition,
+            *volume,
+            *keep_owner,
+            passphrase.source(),
+        ),
         Command::Unmount { dir } => attach::unmount(dir),
         Command::Serve {
             writable,
             file_system,
+            keys_on_stdin,
             image,
             dir,
         } => {
@@ -223,7 +280,7 @@ fn main() -> ExitCode {
                 (true, false) => fs::Access::Programs,
                 (true, true) => fs::Access::FileSystem,
             };
-            serve::run_background(image, dir, access)
+            serve::run_background(image, dir, access, *keys_on_stdin)
         }
         Command::Probe { save, path } => Ok(mounts::probe(path, save.as_deref())),
         Command::GenerateDocs { dir } => manual::run(&Cli::command(), dir),
@@ -231,6 +288,10 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(Failure::BrokenPipe) => ExitCode::from(1),
+        Err(e @ Failure::Interrupted) => {
+            print_error(&e.to_string());
+            ExitCode::from(130)
+        }
         Err(e) => {
             print_error(&e.to_string());
             ExitCode::from(1)

@@ -5,11 +5,13 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use asif::{CreateOptions, FileStorage, Image};
+use asif::{AnyStorage, CREATE_ITERATIONS, CreateOptions, FileStorage, Image};
+use zeroize::Zeroizing;
 
 use crate::from_raw::{CopyError, copy_raw};
 use crate::gpt;
 use crate::output::NewFile;
+use crate::passphrase::{self, Source};
 use crate::system::{self, Host};
 use crate::util::{Failure, Result, human_size, print_error, random_uuid};
 use crate::volume;
@@ -90,8 +92,15 @@ pub fn parse_volume_name(name: &str) -> std::result::Result<String, String> {
     Ok(name.into())
 }
 
-/// Create the image `target` with `sectors` sectors, and in it an APFS volume called `name`.
-pub fn run(sectors: u64, name: Option<&str>, target: &Path, force: bool) -> Result<ExitCode> {
+/// Create the image `target` with `sectors` sectors, and in it an APFS volume called `name`. With
+/// `encrypt`, the image is encrypted with a new passphrase from there.
+pub fn run(
+    sectors: u64,
+    name: Option<&str>,
+    target: &Path,
+    force: bool,
+    encrypt: Option<Source>,
+) -> Result<ExitCode> {
     // Everything that can be found out before something is created.
     if name.is_some() {
         let min = gpt::disk_size_for(MIN_CONTAINER);
@@ -103,8 +112,9 @@ pub fn run(sectors: u64, name: Option<&str>, target: &Path, force: bool) -> Resu
         }
         system::require_program(&Host::new(), MKFS)?;
     }
+    let passphrase = new_passphrase(target, None, force, encrypt)?;
     let new = NewFile::new(target, None, force)?;
-    let image = new_image(&new, target, sectors)?;
+    let image = new_image(&new, target, sectors, passphrase)?;
     if let Some(name) = name
         && !add_volume(&image, name, &new, target)?
     {
@@ -125,20 +135,55 @@ pub fn run(sectors: u64, name: Option<&str>, target: &Path, force: bool) -> Resu
     Ok(code)
 }
 
-/// Create an empty image with new identifiers in the file of `new`.
-pub fn new_image(new: &NewFile, target: &Path, sectors: u64) -> Result<Image> {
+/// The passphrase for a new encrypted image at `target`, if `encrypt` says where to read it.
+///
+/// Asked before anything is created, so that a mistake leaves nothing behind, and before
+/// [`NewFile::new`] takes over the termination signals, so that they still end the process while
+/// it waits for the passphrase. But not in vain: a target that [`NewFile::new`] would refuse is
+/// refused first.
+pub fn new_passphrase(
+    target: &Path,
+    source: Option<&std::fs::Metadata>,
+    force: bool,
+    encrypt: Option<Source>,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(from) = encrypt else {
+        return Ok(None);
+    };
+    NewFile::precheck(target, source, force)?;
+    passphrase::read_new(target, from).map(Some)
+}
+
+/// Create an empty image with new identifiers in the file of `new`; encrypted with `passphrase`
+/// if there is one, which is dropped, and so zeroed, as soon as it has served.
+pub fn new_image(
+    new: &NewFile,
+    target: &Path,
+    sectors: u64,
+    passphrase: Option<Zeroizing<Vec<u8>>>,
+) -> Result<Image<AnyStorage>> {
     let options = CreateOptions {
         sector_count: sectors,
         uuid: random_uuid()?,
         stable_uuid: random_uuid()?,
     };
-    let file = new.file().try_clone().map_err(asif::Error::Io);
-    file.and_then(|file| asif::create(FileStorage::new(file), &options))
-        .map_err(|e| Failure::at(target, format!("cannot write: {e}")))
+    let failed = |e: asif::Error| Failure::at(target, format!("cannot write: {e}"));
+    let file = new
+        .file()
+        .try_clone()
+        .map_err(|e| failed(asif::Error::Io(e)))?;
+    let storage = FileStorage::new(file);
+    let storage = match passphrase {
+        None => AnyStorage::Plain(storage),
+        Some(passphrase) => AnyStorage::Encrypted(
+            asif::create_encrypted(storage, &passphrase, CREATE_ITERATIONS).map_err(failed)?,
+        ),
+    };
+    asif::create(storage, &options).map_err(failed)
 }
 
 /// Partition `image` and create an APFS volume. False if the user wants to stop.
-fn add_volume(image: &Image, name: &str, new: &NewFile, target: &Path) -> Result<bool> {
+fn add_volume(image: &Image<AnyStorage>, name: &str, new: &NewFile, target: &Path) -> Result<bool> {
     let partition = gpt::write_gpt(image, random_uuid()?, random_uuid()?)
         .map_err(|e| Failure::at(target, e))?;
     let start = partition.first_lba * SECTOR;

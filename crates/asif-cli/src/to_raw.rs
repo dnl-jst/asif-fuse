@@ -1,6 +1,6 @@
 //! `asif to-raw`: convert an image to a sparse raw file.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use asif::{ChunkState, Error, Image, Storage};
 
-use crate::attach::open_failure;
 use crate::output::NewFile;
+use crate::passphrase::{self, Source};
 use crate::util::{Failure, nonzero_runs};
 
 /// Failure of [`write_raw`], told apart so the message can name the right file.
@@ -61,11 +61,20 @@ pub fn write_raw<S: Storage>(
     out.set_len(size).map_err(RawError::Write)
 }
 
-pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failure> {
-    let file = File::open(source).map_err(|e| Failure::at(source, e))?;
-    let source_meta = file.metadata().map_err(|e| Failure::at(source, e))?;
-    let image = Image::from_file(file).map_err(|e| open_failure(source, e))?;
-    let new = NewFile::new(target, Some(&source_meta), force)?;
+pub fn run(
+    source: &Path,
+    target: &Path,
+    force: bool,
+    passphrase: Source,
+) -> Result<ExitCode, Failure> {
+    let source_meta = fs::metadata(source).map_err(|e| Failure::at(source, e))?;
+    let image = passphrase::open(source, false, passphrase)?;
+    // The plaintext of an encrypted image is for this user only.
+    let new = if image.is_encrypted() {
+        NewFile::new_private(target, Some(&source_meta), force)?
+    } else {
+        NewFile::new(target, Some(&source_meta), force)?
+    };
     match write_raw(&image, new.file(), || new.is_interrupted()) {
         Ok(()) => new.finish(),
         Err(RawError::Read(e)) => Err(Failure::at(source, e)),

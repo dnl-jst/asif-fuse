@@ -24,6 +24,10 @@ What the samples showed beyond the public specification is listed in the
 bitmap is LSB-first and that the field at offset 0x48 is the logical chunk number of the
 metadata.
 
+Encrypted images (the `encrcdsa` container macOS puts around an ASIF file) were examined in
+the same way, from samples made on a Mac with test passphrases; see
+[format-encryption.md](format-encryption.md).
+
 ## What is not used
 
 - **No code from Apple**, and no decompiled or disassembled code of Apple's software. This

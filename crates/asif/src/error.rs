@@ -21,6 +21,11 @@ pub enum Error {
     OutOfRange,
     /// An earlier failure left the image in an unusable state.
     Poisoned,
+    /// The image is encrypted; it can only be opened with its keys, after unlocking it with a
+    /// passphrase (see [`encrypted`](crate::encrypted)).
+    Encrypted,
+    /// No key entry of an encrypted image unwraps with the passphrase given.
+    WrongPassphrase,
 }
 
 impl fmt::Display for Error {
@@ -35,6 +40,8 @@ impl fmt::Display for Error {
             Error::Locked => f.write_str("image is locked by another process"),
             Error::OutOfRange => f.write_str("access out of range"),
             Error::Poisoned => f.write_str("image is poisoned by an earlier failure"),
+            Error::Encrypted => f.write_str("encrypted ASIF image; a passphrase is needed"),
+            Error::WrongPassphrase => f.write_str("wrong passphrase"),
         }
     }
 }
@@ -84,6 +91,11 @@ mod tests {
             Error::Poisoned.to_string(),
             "image is poisoned by an earlier failure"
         );
+        assert_eq!(
+            Error::Encrypted.to_string(),
+            "encrypted ASIF image; a passphrase is needed"
+        );
+        assert_eq!(Error::WrongPassphrase.to_string(), "wrong passphrase");
         let io = Error::Io(io::Error::other("boom"));
         assert_eq!(io.to_string(), "I/O error: boom");
     }

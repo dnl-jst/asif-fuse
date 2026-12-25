@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use asif::encrypted::Keys;
 use rustix::fs::{OFlags, major, minor};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
@@ -84,8 +85,15 @@ pub trait System {
     fn save(&self, s: &Session) -> Result<()>;
     fn forget(&self, s: &Session) -> Result<()>;
 
-    /// Start a server that shows `image` at `dir`; returns once the content is accessible.
-    fn start_server(&self, image: &Path, dir: &Path, writable: bool) -> Result<Process>;
+    /// Start a server that shows `image` at `dir`, encrypted with `keys` if given; returns once
+    /// the content is accessible.
+    fn start_server(
+        &self,
+        image: &Path,
+        dir: &Path,
+        writable: bool,
+        keys: Option<&Keys>,
+    ) -> Result<Process>;
     fn is_server_running(&self, s: &Session) -> Result<bool>;
     /// See [`attach::end_server`].
     fn end_server(&self, s: &Session, note: &dyn Fn(&str)) -> Result<Result<()>>;
@@ -204,13 +212,19 @@ impl System for Host {
         state::remove(s)
     }
 
-    fn start_server(&self, image: &Path, dir: &Path, writable: bool) -> Result<Process> {
+    fn start_server(
+        &self,
+        image: &Path,
+        dir: &Path,
+        writable: bool,
+        keys: Option<&Keys>,
+    ) -> Result<Process> {
         let access = if writable {
             Access::FileSystem
         } else {
             Access::ReadOnly
         };
-        let pid = serve::start(image, dir, access)?;
+        let pid = serve::start(image, dir, access, keys)?;
         let start_time = start_time(pid)
             .map_err(|e| Failure::Message(format!("cannot identify the server: {e}")))?;
         Ok(Process { pid, start_time })

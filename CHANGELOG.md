@@ -10,6 +10,16 @@ workflow refuses the tag otherwise and uses the text of the entry as the release
 
 ## [Unreleased]
 
+### Added
+
+- Encrypted images, as `diskutil image create blank --encrypt` makes them (AES-256, unlocked
+  with a passphrase): `info`, `check`, `to-raw`, `attach` and `mount` read them.
+- Writing to encrypted images with `--experimental-write`. Experimental; keep backup copies.
+- `asif create --encrypt` and `asif from-raw --encrypt`: new encrypted images.
+- The passphrase is asked for on the terminal, or read from standard input with
+  `--stdin-passphrase`.
+- The round trip in CI includes encrypted images.
+
 ## [0.1.0] - 2026-12-25
 
 The first version.

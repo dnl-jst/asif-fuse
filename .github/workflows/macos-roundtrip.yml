@@ -6,6 +6,7 @@ name: macOS round trip
 #   - linux (Ubuntu): ci/modify-linux.sh, one step per part, so that a kernel module that cannot
 #     be built for the runner's kernel fails only its own step
 #   - verify (macOS): ci/verify-macos.sh
+# Some images are encrypted, with the test passphrases of ci/test-passphrases.sh.
 # The artifacts hold only artificial data and are kept for one day.
 on:
   push:
@@ -27,7 +28,7 @@ on:
         type: string
         default: macos-26
       corrupt:
-        description: "Control test: change one byte under Linux after its checksum was recorded; verify must fail"
+        description: "Control test: change one byte of a plain and one of an encrypted image under Linux after their checksums were recorded; verify must fail for both"
         type: boolean
         default: false
 

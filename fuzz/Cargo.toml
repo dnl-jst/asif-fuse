@@ -29,3 +29,10 @@ path = "fuzz_targets/write_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "encryption_header"
+path = "fuzz_targets/encryption_header.rs"
+test = false
+doc = false
+bench = false

@@ -13,14 +13,13 @@
 mod flush;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{OnceLock, RwLockWriteGuard};
 
 use crate::entry::{ChunkState, decode_ref, table_entry_count};
-use crate::image::{State, Table, lock_outcome, poisoned, sector_runs};
+use crate::image::{State, Table, open_locked, poisoned, sector_runs};
 use crate::{Error, FileStorage, Image, Slot, Storage};
 
 /// Unit in which metadata is written. A write of one such sector is assumed not to be torn.
@@ -165,13 +164,11 @@ impl Image<FileStorage> {
     /// the image open. The file must be a regular one on a file system that supports locks. See
     /// [`from_storage_writable`](Self::from_storage_writable) for what is checked, and
     /// [`Image`] about the need to call [`flush`](Self::flush).
+    ///
+    /// [`Error::Encrypted`] for an encrypted image; [`open_image`](crate::open_image) opens
+    /// those.
     pub fn open_writable(path: &Path) -> Result<Self, Error> {
-        let file = File::options().read(true).write(true).open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Unsupported("not a regular file".into()));
-        }
-        lock_outcome(file.try_lock(), true)?;
-        Self::from_storage_writable(FileStorage::new(file))
+        Self::from_storage_writable(FileStorage::new(open_locked(path, true)?))
     }
 }
 

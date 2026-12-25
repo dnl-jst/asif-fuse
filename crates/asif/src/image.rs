@@ -8,12 +8,13 @@ use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
 use rustix::io::Errno;
 
+use crate::encrypted::{EncryptedStorage, EncryptionHeader, Keys, MAGIC, is_encrypted};
 use crate::entry::{
     ChunkState, check_chunk_start, decode_ref, read_raw_table, read_raw_u64s, sector_state,
     validate_directory, validate_table,
 };
 use crate::write::Pending;
-use crate::{Error, FileStorage, Geometry, Header, Slot, Storage};
+use crate::{AnyStorage, Error, FileStorage, Geometry, Header, Slot, Storage};
 
 /// A validated table: raw entries, all of which passed [`validate_table`].
 #[derive(Clone)]
@@ -57,15 +58,72 @@ pub struct Image<S: Storage = FileStorage> {
 impl Image<FileStorage> {
     /// Open the image file at `path` read-only, see [`from_file`](Self::from_file).
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::from_file(File::open(path)?)
+        Self::from_storage(FileStorage::new(open_locked(path, false)?))
     }
 
     /// Use an already open image file read-only. Takes a shared lock, so it fails with
     /// [`Error::Locked`] while the image is open for writing elsewhere. File systems that do not
-    /// support locks are accepted.
+    /// support locks are accepted. [`Error::Encrypted`] for an encrypted image; [`open_image`]
+    /// opens those.
     pub fn from_file(file: File) -> Result<Self, Error> {
         lock_outcome(file.try_lock_shared(), false)?;
         Image::from_storage(FileStorage::new(file))
+    }
+}
+
+/// Open the image file at `path` and lock it: shared for reading, see [`Image::from_file`];
+/// exclusive for writing, see [`Image::open_writable`], which also wants a regular file.
+pub(crate) fn open_locked(path: &Path, writable: bool) -> Result<File, Error> {
+    if !writable {
+        let file = File::open(path)?;
+        lock_outcome(file.try_lock_shared(), false)?;
+        return Ok(file);
+    }
+    let file = File::options().read(true).write(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Unsupported("not a regular file".into()));
+    }
+    lock_outcome(file.try_lock(), true)?;
+    Ok(file)
+}
+
+/// Whether `storage` starts with the magic of an encrypted image.
+fn starts_encrypted<S: Storage>(storage: &S) -> Result<bool, Error> {
+    let mut first = [0; MAGIC.len()];
+    let n = storage.len()?.min(first.len() as u64) as usize;
+    storage.read_exact_at(&mut first[..n], 0)?;
+    Ok(is_encrypted(&first[..n]))
+}
+
+/// Open the image file at `path`, plain or encrypted, read-only or for `writable`. Locks it
+/// exactly like [`Image::open`] and [`Image::open_writable`] do. For an encrypted image,
+/// `unlock` is then called with its header and must return the keys, normally from
+/// [`encrypted::unlock`](crate::encrypted::unlock) with a passphrase; its error is returned
+/// as it is. It is not called for a plain image.
+pub fn open_image(
+    path: &Path,
+    writable: bool,
+    unlock: &mut dyn FnMut(&EncryptionHeader) -> Result<Keys, Error>,
+) -> Result<Image<AnyStorage>, Error> {
+    let file = FileStorage::new(open_locked(path, writable)?);
+    let storage = if starts_encrypted(&file)? {
+        let header = EncryptionHeader::read(&file)?;
+        let keys = unlock(&header)?;
+        AnyStorage::Encrypted(EncryptedStorage::new(file, &header, keys)?)
+    } else {
+        AnyStorage::Plain(file)
+    };
+    if writable {
+        Image::from_storage_writable(storage)
+    } else {
+        Image::from_storage(storage)
+    }
+}
+
+impl Image<AnyStorage> {
+    /// True if the image is encrypted, that is, read through the decrypted view of its file.
+    pub fn is_encrypted(&self) -> bool {
+        self.storage.is_encrypted()
     }
 }
 
@@ -99,16 +157,20 @@ pub(crate) fn poisoned<T>(_: T) -> Error {
 
 impl<S: Storage> Image<S> {
     /// Parse the header and both directories of the image held by `storage`.
+    ///
+    /// [`Error::Encrypted`] if `storage` holds an encrypted image: then it is opened through an
+    /// [`EncryptedStorage`], or with [`open_image`].
     pub fn from_storage(storage: S) -> Result<Self, Error> {
         let file_len = storage.len()?;
         let mut raw = [0u8; 512];
-        storage.read_exact_at(&mut raw, 0).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                Error::NotAsif
-            } else {
-                Error::Io(e)
-            }
-        })?;
+        let n = file_len.min(raw.len() as u64) as usize;
+        storage.read_exact_at(&mut raw[..n], 0)?;
+        if is_encrypted(&raw[..n]) {
+            return Err(Error::Encrypted);
+        }
+        if n < raw.len() {
+            return Err(Error::NotAsif);
+        }
         let header = Header::parse(&raw)?;
         let geometry = Geometry::new(&header)?;
 

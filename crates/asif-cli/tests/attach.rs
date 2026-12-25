@@ -239,18 +239,28 @@ struct Fixture {
 const TEST_LIMIT: Duration = Duration::from_secs(90);
 
 /// All asif processes that work with the fixture at `root`, stopped and foreground ones too.
+/// Those that hold keys cannot be dumped, which hides their program and environment; their
+/// command line names the program and the paths, which are absolute in these tests.
 fn asif_processes_below(root: &Path) -> Vec<u32> {
     let needle = root.as_os_str().as_bytes();
+    let asif = Path::new(env!("CARGO_BIN_EXE_asif"));
     let mentions = |p: String| {
         let text = fs::read(p).unwrap_or_default();
         text.windows(needle.len()).any(|w| w == needle)
     };
+    let is_asif = |pid: u32| match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => exe == asif,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            cmd.split(|&b| b == 0).next() == Some(asif.as_os_str().as_bytes())
+        }
+        Err(_) => false,
+    };
     fs::read_dir("/proc")
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|pid: &u32| {
-            fs::read_link(format!("/proc/{pid}/exe"))
-                .is_ok_and(|exe| exe == Path::new(env!("CARGO_BIN_EXE_asif")))
+        .filter(|&pid: &u32| {
+            is_asif(pid)
                 && (mentions(format!("/proc/{pid}/cmdline"))
                     || mentions(format!("/proc/{pid}/environ")))
         })
@@ -3388,4 +3398,453 @@ fn foreground_attach_can_be_unmounted_from_elsewhere() {
     assert_eq!((r.code, r.err.as_str()), (0, ""));
     assert_eq!(child.0.wait().unwrap().code(), Some(0));
     f.assert_nothing_left();
+}
+
+// ---------------------------------------------------------------- encrypted images
+
+const PASSPHRASE: &[u8] = b"s3cret-pass";
+
+impl Fixture {
+    /// Write `plain`, a complete ASIF file, as an image encrypted with [`PASSPHRASE`]. Few
+    /// iterations, so the tests stay fast.
+    fn encrypted_image(&self, name: &str, plain: &[u8]) -> PathBuf {
+        let p = self.root.join(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .unwrap();
+        let storage =
+            asif::create_encrypted(asif::FileStorage::new(file), PASSPHRASE, 1000).unwrap();
+        storage.write_all_at(plain, 0).unwrap();
+        storage.sync_data().unwrap();
+        p
+    }
+
+    /// Start `asif` with `input` on its standard input.
+    fn start_with_input<S: AsRef<OsStr>>(&self, args: &[S], input: &[u8]) -> Child {
+        let mut c = self.command(args);
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.start().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // A command that fails early may not read it.
+        let _ = stdin.write_all(input);
+        drop(stdin);
+        child
+    }
+
+    /// Run `asif` to the end with `input` on its standard input.
+    fn asif_input<S: AsRef<OsStr>>(&self, args: &[S], input: &[u8]) -> Run {
+        let child = self.start_with_input(args, input);
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(child.wait_with_output()));
+        let o = rx.recv_timeout(PATIENCE);
+        let o = o
+            .unwrap_or_else(|_| panic!("asif (pid {pid}) hangs"))
+            .unwrap();
+        let r = Run {
+            code: o.status.code().unwrap(),
+            out: String::from_utf8_lossy(&o.stdout).into_owned(),
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        };
+        eprintln!("exit code {}\n{}{}", r.code, r.out, r.err);
+        r
+    }
+
+    /// Attach the encrypted `image` with the passphrase on standard input, `extra` options first.
+    fn attach_encrypted(&self, extra: &[&str], image: &Path, passphrase: &[u8]) -> Run {
+        let mut args: Vec<&OsStr> = vec!["attach".as_ref(), "--stdin-passphrase".as_ref()];
+        args.extend(extra.iter().map(OsStr::new));
+        args.extend([image.as_os_str(), self.mnt.as_os_str()]);
+        self.asif_input(&args, passphrase)
+    }
+}
+
+/// The 52 key bytes of the encrypted `image`, through the library.
+fn keys_of(image: &Path) -> Vec<u8> {
+    let storage = asif::FileStorage::new(File::open(image).unwrap());
+    let header = asif::encrypted::EncryptionHeader::read(&storage).unwrap();
+    let keys = asif::encrypted::unlock(&header, PASSPHRASE).unwrap();
+    keys.to_bytes().to_vec()
+}
+
+/// The content of the encrypted `image`, through the library.
+fn decrypted_content(image: &Path) -> Vec<u8> {
+    let img = asif::open_image(image, false, &mut |h| {
+        asif::encrypted::unlock(h, PASSPHRASE)
+    })
+    .unwrap();
+    assert!(img.is_encrypted());
+    let mut content = vec![0; img.size() as usize];
+    let mut done = 0;
+    while done < content.len() {
+        let n = img.read_at(&mut content[done..], done as u64).unwrap();
+        assert!(n > 0);
+        done += n;
+    }
+    content
+}
+
+/// Whether process `pid` holds a core file size limit of 0, soft and hard, and cannot be dumped.
+fn has_no_core_dumps(pid: u32) -> bool {
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    // Max core file size <soft> <hard> bytes
+    fields[4..6] == ["0", "0"] && is_not_dumpable(pid)
+}
+
+/// Whether process `pid`, which runs as this user, cannot be dumped (`PR_SET_DUMPABLE` 0): the
+/// kernel then gives the files below `/proc/PID` to root. Root cannot see that difference, so
+/// for root this only checks that the process runs as root.
+fn is_not_dumpable(pid: u32) -> bool {
+    let status = format!("/proc/{pid}/status");
+    let Ok(owner) = fs::metadata(&status).map(|m| m.uid()) else {
+        return false;
+    };
+    let me = rustix::process::geteuid().as_raw();
+    let text = fs::read_to_string(&status).unwrap_or_default();
+    let euid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u32>().ok());
+    euid == Some(me) && (me == 0 || owner != me)
+}
+
+#[test]
+fn encrypted_image_attaches_and_reads() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let r = f.attach_encrypted(&[], &img, PASSPHRASE);
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    assert_eq!(r.out, format!("{}\n", f.disk().display()));
+    f.server();
+    f.assert_attached();
+    f.unmount_ok();
+}
+
+#[test]
+fn encrypted_image_takes_writes() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &writable_image());
+    let r = f.attach_encrypted(&["--experimental-write"], &img, PASSPHRASE);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let disk = open_rw(&f.disk());
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    f.unmount_ok();
+
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    assert_equal(&decrypted_content(&img), &want);
+    let r = f.asif_input(
+        &[
+            "check".as_ref(),
+            "--stdin-passphrase".as_ref(),
+            img.as_os_str(),
+        ],
+        PASSPHRASE,
+    );
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("No problems found"), "{}", r.out);
+}
+
+/// The server of an encrypted image cannot be dumped, so the kernel gives the files of its `/proc`
+/// directory to root; `unmount` must find it without a record all the same, and let it save.
+#[test]
+fn unmount_without_record_finds_the_server_of_an_encrypted_image() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &writable_image());
+    let r = f.attach_encrypted(&["--experimental-write"], &img, PASSPHRASE);
+    assert_eq!(r.code, 0, "{}", r.err);
+    f.server();
+    fs::remove_file(f.state_files().remove(0)).unwrap();
+    let disk = open_rw(&f.disk());
+    disk.write_all_at(&[7; 5000], CS as u64).unwrap();
+    drop(disk);
+    let r = f.unmount();
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    f.wait_nothing_left();
+    let mut want = small_raw();
+    want[CS..CS + 5000].fill(7);
+    assert_equal(&decrypted_content(&img), &want);
+}
+
+#[test]
+fn wrong_passphrase_starts_nothing() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &writable_image());
+    let before = fs::read(&img).unwrap();
+    for extra in [&[][..], &["--experimental-write"], &["--foreground"]] {
+        let r = f.attach_encrypted(extra, &img, b"wrong\n");
+        assert_eq!(r.code, 1, "{extra:?}");
+        assert_eq!(r.out, "", "{extra:?}");
+        assert_eq!(
+            r.err,
+            format!("asif: {}: wrong passphrase\n", img.display()),
+            "{extra:?}"
+        );
+        f.assert_nothing_left();
+        assert!(!f.state_dir().exists(), "{extra:?}");
+    }
+    assert!(fs::read(&img).unwrap() == before);
+}
+
+#[test]
+fn keys_are_not_visible_in_proc() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let r = f.attach_encrypted(&[], &img, PASSPHRASE);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let server = f.server();
+    let keys = keys_of(&img);
+    for what in ["cmdline", "environ"] {
+        let text = match fs::read(format!("/proc/{server}/{what}")) {
+            Ok(text) => text,
+            // The server cannot be dumped: only root may read its environment, as its memory.
+            Err(e) if what == "environ" && !rustix::process::geteuid().is_root() => {
+                assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+                continue;
+            }
+            Err(e) => panic!("{what}: {e}"),
+        };
+        assert!(!text.is_empty(), "{what}");
+        assert!(
+            !text.windows(PASSPHRASE.len()).any(|w| w == PASSPHRASE),
+            "the passphrase is in {what}"
+        );
+        for key in keys.windows(8) {
+            assert!(
+                !text.windows(8).any(|w| w == key),
+                "key bytes are in {what}"
+            );
+        }
+    }
+    assert!(has_no_core_dumps(server));
+    f.unmount_ok();
+}
+
+/// The files below `dir`, without those below `skip`.
+fn files_below(dir: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if Some(path.as_path()) == skip {
+            continue;
+        }
+        let m = fs::symlink_metadata(&path).unwrap();
+        if m.is_dir() {
+            found.extend(files_below(&path, skip));
+        } else if m.is_file() {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Files below `dir` (without `skip`) that hold any 64-byte piece of `secret`.
+fn files_with_plaintext(dir: &Path, skip: Option<&Path>, secret: &[u8]) -> Vec<PathBuf> {
+    let pieces: std::collections::HashSet<&[u8]> = secret.windows(64).collect();
+    files_below(dir, skip)
+        .into_iter()
+        .filter(|p| {
+            let bytes = fs::read(p).unwrap();
+            bytes.windows(64).any(|w| pieces.contains(w))
+        })
+        .collect()
+}
+
+#[test]
+fn no_plaintext_file_in_the_state_dir() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &writable_image());
+    let r = f.attach_encrypted(&["--experimental-write"], &img, PASSPHRASE);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let secret = pseudo_random(77, 5000);
+    let disk = open_rw(&f.disk());
+    disk.write_all_at(&secret, 2 * CS as u64 + 100).unwrap();
+    disk.sync_all().unwrap();
+    // The data is there, decrypted, only in disk.raw.
+    let mut back = vec![0; secret.len()];
+    disk.read_exact_at(&mut back, 2 * CS as u64 + 100).unwrap();
+    assert!(back == secret);
+    drop(disk);
+    assert_eq!(
+        files_with_plaintext(&f.root, Some(&f.mnt), &secret),
+        Vec::<PathBuf>::new()
+    );
+    f.unmount_ok();
+    assert_eq!(
+        files_with_plaintext(&f.root, None, &secret),
+        Vec::<PathBuf>::new()
+    );
+    // It was saved, encrypted.
+    let content = decrypted_content(&img);
+    assert!(content[2 * CS + 100..2 * CS + 100 + secret.len()] == secret[..]);
+}
+
+#[test]
+fn foreground_attach_of_an_encrypted_image_keeps_the_keys_in_process() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let args = [
+        "attach".as_ref(),
+        "--foreground".as_ref(),
+        "--stdin-passphrase".as_ref(),
+        img.as_os_str(),
+        f.mnt.as_os_str(),
+    ];
+    let mut child = KillOnDrop(f.start_with_input(&args, PASSPHRASE));
+    wait_until("the foreground attach is ready", || f.is_ready());
+    assert_eq!(servers_below(&f.root), Vec::<u32>::new());
+    f.assert_attached();
+    assert!(has_no_core_dumps(child.0.id()));
+    let r = f.unmount();
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+    f.assert_nothing_left();
+}
+
+#[test]
+fn a_server_whose_keys_end_early_says_so() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    for input in [&b""[..], &[1; 51]] {
+        let args = [
+            "__serve".as_ref(),
+            "--keys-on-stdin".as_ref(),
+            img.as_os_str(),
+            f.mnt.as_os_str(),
+        ];
+        let r = f.asif_input(&args, input);
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "asif: cannot receive the keys: they ended early\n");
+        f.assert_nothing_left();
+    }
+}
+
+#[test]
+fn encrypted_image_without_terminal_or_flag_names_the_flag_and_starts_nothing() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let mut c = if File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_err()
+    {
+        f.command(&["attach".as_ref(), img.as_os_str(), f.mnt.as_os_str()])
+    } else if Path::new("/usr/bin/setsid").exists() {
+        // A new session has no controlling terminal.
+        let mut c = Command::new("/usr/bin/setsid");
+        c.args(["--wait", env!("CARGO_BIN_EXE_asif"), "attach"])
+            .args([&img, &f.mnt])
+            .stdin(Stdio::null());
+        f.isolate(&mut c);
+        c
+    } else {
+        assert!(
+            std::env::var_os("ASIF_REQUIRE_TTY_TOOLS").is_none_or(|v| v != "1"),
+            "ASIF_REQUIRE_TTY_TOOLS=1, but a terminal is open and setsid is missing"
+        );
+        common::skip("a terminal is open and setsid is missing");
+        return;
+    };
+    let r = finish(&mut c);
+    assert_eq!(r.code, 1);
+    assert_eq!(r.out, "");
+    assert_eq!(
+        r.err,
+        format!(
+            "asif: {}: encrypted, but there is no terminal to ask for the passphrase on; give \
+             it with --stdin-passphrase\n",
+            img.display()
+        )
+    );
+    f.assert_nothing_left();
+    assert!(!f.state_dir().exists());
+}
+
+#[test]
+fn the_attach_command_dumps_no_core_once_it_reads_a_passphrase() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let args = [
+        "attach".as_ref(),
+        "--stdin-passphrase".as_ref(),
+        img.as_os_str(),
+        f.mnt.as_os_str(),
+    ];
+    let mut c = f.command(&args);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = KillOnDrop(c.start().unwrap());
+    // It waits for the end of the passphrase meanwhile.
+    let pid = child.0.id();
+    wait_until("core dumps are off in the command", || {
+        has_no_core_dumps(pid)
+    });
+    let mut stdin = child.0.stdin.take().unwrap();
+    stdin.write_all(PASSPHRASE).unwrap();
+    drop(stdin);
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+    f.server();
+    f.assert_attached();
+    f.unmount_ok();
+}
+
+#[test]
+fn a_new_encrypted_image_with_apfs_attaches_with_a_gpt_and_an_apfs_partition() {
+    let f = fixture!();
+    let found = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+        .iter()
+        .any(|d| Path::new(d).join("mkfs.apfs").exists());
+    if !found {
+        common::skip("mkfs.apfs is not installed");
+        return;
+    }
+    let img = f.root.join("e.asif");
+    let args = [
+        "create".as_ref(),
+        "--encrypt".as_ref(),
+        "--stdin-passphrase".as_ref(),
+        "--size".as_ref(),
+        "64m".as_ref(),
+        "--apfs=Secret".as_ref(),
+        img.as_os_str(),
+    ];
+    let r = f.asif_input(&args, PASSPHRASE);
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    let r = f.attach_encrypted(&[], &img, PASSPHRASE);
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    let disk = File::open(f.disk()).unwrap();
+    assert_eq!(disk.metadata().unwrap().len(), 64 << 20);
+    let mut gpt = [0; 1024];
+    disk.read_exact_at(&mut gpt, 0).unwrap();
+    // Protective MBR, GPT header, and the first partition entry at LBA 2.
+    assert_eq!(&gpt[510..512], [0x55, 0xAA]);
+    assert_eq!(&gpt[512..520], b"EFI PART");
+    let mut entry = [0; 128];
+    disk.read_exact_at(&mut entry, 1024).unwrap();
+    // The type GUID of APFS, 7C3457EF-0000-11AA-AA11-00306543ECAC, as stored.
+    let apfs = [
+        0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
+        0xAC,
+    ];
+    assert_eq!(&entry[..16], apfs);
+    let first = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+    assert_eq!(first, 40);
+    let mut superblock = [0; 36];
+    disk.read_exact_at(&mut superblock, first * 512).unwrap();
+    assert_eq!(&superblock[32..36], b"NXSB");
+    drop(disk);
+    f.unmount_ok();
 }

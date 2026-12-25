@@ -35,6 +35,22 @@ impl<'a> NewFile<'a> {
     ///
     /// From now on termination signals only show up in [`is_interrupted`](Self::is_interrupted).
     pub fn new(target: &'a Path, source: Option<&Metadata>, force: bool) -> Result<Self> {
+        // 0o666 minus the umask, so the result needs no permission fix-up.
+        Self::with_mode(target, source, force, 0o666)
+    }
+
+    /// Like [`new`](Self::new), for plaintext of an encrypted image: only this user may read
+    /// the file, from the start, whatever the umask.
+    pub fn new_private(target: &'a Path, source: Option<&Metadata>, force: bool) -> Result<Self> {
+        Self::with_mode(target, source, force, 0o600)
+    }
+
+    fn with_mode(
+        target: &'a Path,
+        source: Option<&Metadata>,
+        force: bool,
+        mode: u32,
+    ) -> Result<Self> {
         let source = source.map(id);
         check_target(target, target, source, force)?;
         let held = if force {
@@ -54,10 +70,10 @@ impl<'a> NewFile<'a> {
                 .map_err(|e| Failure::Message(format!("cannot install a signal handler: {e}")))?;
         }
         let dir = directory(target);
-        // Created with 0o666 minus the umask, so the result needs no permission fix-up.
+        // Created with `mode` minus the umask.
         let tmp = Builder::new()
             .prefix(".asif-new-")
-            .permissions(Permissions::from_mode(0o666))
+            .permissions(Permissions::from_mode(mode))
             .tempfile_in(dir)
             .map_err(|e| Failure::at(dir, format!("cannot create a temporary file: {e}")))?;
         Ok(NewFile {
@@ -68,6 +84,12 @@ impl<'a> NewFile<'a> {
             held: held.into_iter().collect(),
             signal,
         })
+    }
+
+    /// Check what [`new`](Self::new) checks first, without changing anything: for a question to
+    /// the user that should not be asked in vain.
+    pub fn precheck(target: &Path, source: Option<&Metadata>, force: bool) -> Result<()> {
+        check_target(target, target, source.map(id), force)
     }
 
     /// The file to write to.
@@ -357,6 +379,18 @@ mod tests {
         let new = NewFile::new(target, source, force).unwrap();
         new.file().write_all(b"new").unwrap();
         new
+    }
+
+    #[test]
+    fn private_files_and_scratch_files_are_only_for_this_user() {
+        let mode = |f: &File| f.metadata().unwrap().permissions().mode() & 0o777;
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("t");
+        let new = NewFile::new_private(&target, None, false).unwrap();
+        assert_eq!(mode(new.file()), 0o600);
+        assert_eq!(mode(new.scratch().unwrap().as_file()), 0o600);
+        assert_eq!(new.finish().unwrap(), ExitCode::SUCCESS);
+        assert_eq!(mode(&File::open(&target).unwrap()), 0o600);
     }
 
     #[test]

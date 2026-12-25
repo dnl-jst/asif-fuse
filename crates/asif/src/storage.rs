@@ -5,6 +5,8 @@ use std::os::unix::fs::FileExt;
 use rustix::fs::{FallocateFlags, fallocate};
 use rustix::io::Errno;
 
+use crate::encrypted::EncryptedStorage;
+
 /// Positioned byte storage backing an image.
 ///
 /// All offsets are absolute byte offsets into the backing object.
@@ -66,6 +68,56 @@ impl Storage for FileStorage {
             off,
             len,
         ))
+    }
+}
+
+/// The storage of an image file that may or may not be encrypted: the file itself, or the
+/// decrypted view of an encrypted one.
+pub enum AnyStorage {
+    Plain(FileStorage),
+    Encrypted(EncryptedStorage<FileStorage>),
+}
+
+impl AnyStorage {
+    /// True for the decrypted view of an encrypted image.
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, AnyStorage::Encrypted(_))
+    }
+}
+
+/// Call `$method` on whichever storage `$self` holds.
+macro_rules! delegate {
+    ($self:ident.$method:ident($($arg:expr),*)) => {
+        match $self {
+            AnyStorage::Plain(s) => s.$method($($arg),*),
+            AnyStorage::Encrypted(s) => s.$method($($arg),*),
+        }
+    };
+}
+
+impl Storage for AnyStorage {
+    fn len(&self) -> io::Result<u64> {
+        delegate!(self.len())
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        delegate!(self.read_exact_at(buf, off))
+    }
+
+    fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        delegate!(self.write_all_at(buf, off))
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        delegate!(self.set_len(len))
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        delegate!(self.sync_data())
+    }
+
+    fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
+        delegate!(self.punch_hole(off, len))
     }
 }
 
@@ -169,6 +221,43 @@ mod tests {
         assert!(punch_result(Err(Errno::OPNOTSUPP)).is_ok());
         let e = punch_result(Err(Errno::IO)).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(rustix::io::Errno::IO.raw_os_error()));
+    }
+
+    #[test]
+    fn any_storage_delegates() {
+        use crate::encrypted::{EncryptionHeader, new_header};
+        let (p, s) = tmp();
+        let plain = AnyStorage::Plain(s);
+        assert!(!plain.is_encrypted());
+        plain.write_all_at(b"plain", 3).unwrap();
+        assert_eq!(plain.len().unwrap(), 8);
+        let mut b = [0u8; 5];
+        plain.read_exact_at(&mut b, 3).unwrap();
+        assert_eq!(&b, b"plain");
+
+        // The same file as an encrypted image: header, then the payload.
+        let AnyStorage::Plain(s) = plain else {
+            unreachable!()
+        };
+        let (header, keys) = new_header(b"pw", 1000).unwrap();
+        s.set_len(0).unwrap();
+        s.write_all_at(&header.serialize(), 0).unwrap();
+        let enc = AnyStorage::Encrypted(EncryptedStorage::new(s, &header, keys).unwrap());
+        assert!(enc.is_encrypted());
+        assert_eq!(enc.len().unwrap(), 0);
+        enc.write_all_at(b"secret", 10).unwrap();
+        assert_eq!(enc.len().unwrap(), 512);
+        enc.punch_hole(10, 1).unwrap();
+        enc.read_exact_at(&mut b, 11).unwrap();
+        assert_eq!(&b, b"ecret");
+        enc.set_len(1024).unwrap();
+        enc.sync_data().unwrap();
+        assert_eq!(enc.len().unwrap(), 1024);
+        let raw = std::fs::read(&p).unwrap();
+        assert_eq!(raw.len(), 0x4000 + 1024);
+        assert!(!raw.windows(5).any(|w| w == b"ecret"), "stored encrypted");
+        assert!(EncryptionHeader::parse(&raw).unwrap() == header);
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]

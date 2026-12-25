@@ -4,7 +4,9 @@ mod common;
 
 use std::os::unix::fs::MetadataExt;
 
-use asif::{ChunkState, CreateOptions, Error, FileStorage, Image, Storage, create};
+use asif::{
+    ChunkState, CreateOptions, Error, FileStorage, Image, Storage, create, create_encrypted,
+};
 use common::{Fault, MemStorage, SimStorage, pseudo_random, sample};
 use proptest::prelude::*;
 
@@ -345,16 +347,43 @@ fn a_crash_leaves_no_image_or_a_complete_one() {
     assert!(complete > 0);
 }
 
+/// Create an image, plain or encrypted, on a simulated disk.
+type Make = fn(SimStorage) -> Result<(), Error>;
+
+fn make_plain(storage: SimStorage) -> Result<(), Error> {
+    create(storage, &options(5000)).map(drop)
+}
+
+fn make_encrypted(storage: SimStorage) -> Result<(), Error> {
+    create(create_encrypted(storage, b"pw", 1000)?, &options(5000)).map(drop)
+}
+
 #[test]
 fn every_failed_operation_is_reported() {
+    every_failed_operation_is_reported_by(make_plain);
+}
+
+#[test]
+fn every_failed_operation_is_reported_when_encrypted() {
+    every_failed_operation_is_reported_by(make_encrypted);
+}
+
+fn every_failed_operation_is_reported_by(make: Make) {
     let good = SimStorage::default();
-    create(good.clone(), &options(5000)).unwrap();
+    make(good.clone()).unwrap();
     for n in 0..good.op_count() {
-        let storage = SimStorage::default();
-        storage.fail_nth(n, 28);
-        match create(storage, &options(5000)) {
-            Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(28)),
-            other => panic!("operation {n}: {:?}", other.err()),
+        // Failing at once, or after storing part of a write.
+        for written in [0, 300] {
+            let storage = SimStorage::default();
+            let mut seen = 0;
+            storage.fail_if(move |_| {
+                seen += 1;
+                (seen == n + 1).then_some(Fault { errno: 28, written })
+            });
+            match make(storage) {
+                Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(28), "{e}"),
+                other => panic!("operation {n}, {written} written: {:?}", other.err()),
+            }
         }
     }
     let storage = SimStorage::default();
@@ -364,7 +393,7 @@ fn every_failed_operation_is_reported() {
             written: 0,
         })
     });
-    assert!(create(storage.clone(), &options(5000)).is_err());
+    assert!(make(storage.clone()).is_err());
     assert_eq!(storage.bytes().len(), 0);
 }
 

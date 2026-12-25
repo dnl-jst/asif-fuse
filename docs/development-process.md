@@ -10,7 +10,8 @@ from 2026-12-21.
 **The AI** wrote all of the code, the tests, the scripts, the CI configuration and the
 documentation, including this file. It also did the code reviews. The work ran in
 [Claude Code](https://claude.com/claude-code); according to the `Co-Authored-By` lines of the
-commits, the models were Claude Opus 5.5 (most commits) and Claude Sonnet 5.5 (a few).
+commits, the models were Claude Opus 5.5 (most commits), Claude Sonnet 5.5 and
+Claude Sonnet 5.6 (a few).
 
 **The maintainer** (one person) directed the project:
 
@@ -60,6 +61,27 @@ created on a Mac, and later observations on a Mac. No Apple code, no decompiled 
 code from AGPL-licensed projects such as Dissect were used. Details:
 [format-sources.md](format-sources.md).
 
+## How the encryption format was analysed
+
+Encrypted images were added on 2026-12-25, again from the outside only:
+
+1. **Samples.** On a Mac, `diskutil image create blank --encrypt --stdinpassphrase` made small
+   images (empty, with a data pattern, with APFS) with test passphrases, and macOS converted
+   them to RAW files. `diskutil image info` gave the cipher, key size and UUID.
+2. **Hypothesis and spike.** The container around the ASIF file is the `encrcdsa` version 2 of
+   encrypted DMG images, whose layout others have documented publicly. A throwaway script
+   (Python and the `openssl` program, not part of the repository) checked what the samples
+   suggested, including the one difference found: AES-192 instead of 3DES around the keys.
+3. **Comparison with macOS.** The two samples the script decrypted and `asif to-raw` then
+   converted were byte-identical to the RAW files of macOS.
+4. **Passphrase bytes.** A second run made two images with the same non-ASCII passphrase, in
+   NFC and in NFD bytes. macOS opens each only with its own form: it does not normalise.
+
+The result is [format-encryption.md](format-encryption.md). No Apple code or files are in the
+repository; the samples stay outside it, and tests that can use them are ignored by default
+([testing.md](testing.md#encrypted-samples-from-macos)). The cryptography comes from the
+RustCrypto crates only; no cryptographic primitive is implemented in this project.
+
 ## How it was tested
 
 The layers, from cheapest to most realistic. What was actually run, when and with which
@@ -91,9 +113,8 @@ result is recorded in [testing.md](testing.md); this is only the overview.
   the 32 lines of the library that `cargo llvm-cov --show-missing-lines` names as not run (its
   summary counts 51; the difference was not investigated).
 
-Not done yet: an automated round trip on macOS in CI (Task 12), tests on other distributions
-in containers (Task 14), mutation testing of the server, FUSE and mount code, reading what the
-Mac wrote back through APFS on Linux, and human code review.
+Not done yet: mutation testing of the server, FUSE and mount code, reading what the Mac wrote
+back through APFS on Linux, and human code review.
 
 ## Problems that reviews and tests found
 
@@ -154,7 +175,7 @@ A selection of real problems, to show what the checks were good for:
   APFS driver.
 - The Mac check was done once, on one macOS version, with five images.
 - The knowledge of the format comes from observation. Apple can change the format, and cases
-  that no sample shows (for example encrypted images, other chunk sizes, images after a crash
-  on macOS) may be handled wrongly or refused.
+  that no sample shows (for example other kinds of keys in encrypted images, other chunk sizes,
+  images after a crash on macOS) may be handled wrongly or refused.
 
 If you find a problem, please open an issue; see [CONTRIBUTING.md](../CONTRIBUTING.md).

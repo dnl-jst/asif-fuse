@@ -128,3 +128,35 @@ asif from-raw disk.raw from-raw.asif             # from a raw disk image
 For a `from-raw` image, `diskutil image create from --format RAW` on the Mac must produce a
 file identical to the raw disk image it was made from (when that raw image has the full size;
 compare `asif to-raw` output if in doubt).
+
+## Encrypted images
+
+The same steps work for encrypted images; every command then needs the passphrase. Without
+`--stdin-passphrase`, `asif` asks for it on the terminal. In scripts, give it to `asif` and
+`diskutil` on standard input, never as an argument (`ps` shows arguments):
+
+```sh
+asif create --encrypt --size 300m --apfs TEST new.asif           # asks twice
+asif from-raw --encrypt disk.raw from-raw.asif
+asif to-raw --stdin-passphrase test.asif test.raw < passphrase-file
+sudo asif mount --experimental-write --stdin-passphrase test.asif ~/mnt/test < passphrase-file
+```
+
+On the Mac:
+
+```sh
+diskutil image info --stdinpassphrase test.asif < passphrase-file
+diskutil image attach --stdinpassphrase test.asif < passphrase-file
+diskutil image create from --stdinpassphrase --format RAW test.asif test.raw < passphrase-file
+```
+
+`diskutil image info` must show "Is Encrypted: 1" under "Encryption Info". `asif` removes one
+trailing newline from what it reads; `diskutil` was only tried with a passphrase without one
+(`printf '%s' "$PASSPHRASE" | diskutil ...`), so write the file that way. A passphrase with
+characters beyond ASCII must be the same bytes on both sides: macOS does not normalise it, so a
+passphrase typed as NFC does not open an image created with the NFD form, and the other way
+round.
+
+`asif to-raw` of an encrypted image writes the decrypted content; delete the raw file when done.
+The round trip in CI ([testing.md](testing.md#round-trip-on-macos-in-ci)) does all of this with
+five encrypted images.
