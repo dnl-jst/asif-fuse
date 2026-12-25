@@ -37,8 +37,7 @@ pub fn run(
     let size = size_of(&file).map_err(|e| Failure::at(source, e))?;
     let sectors = sector_count(size).map_err(|e| Failure::at(source, e))?;
     let meta = file.metadata().map_err(|e| Failure::at(source, e))?;
-    let passphrase = new_passphrase(target, Some(&meta), force, encrypt)?;
-    let new = NewFile::new(target, Some(&meta), force)?;
+    // Before the question for a new passphrase, which a failure here would make in vain.
     if meta.file_type().is_block_device() {
         let sector = rustix::fs::ioctl_blksszget(&file)
             .map_err(|e| Failure::at(source, format!("cannot get the sector size: {e}")))?;
@@ -46,6 +45,8 @@ pub fn run(
             print_error(&format!("{}: {warning}", source.display()));
         }
     }
+    let passphrase = new_passphrase(target, Some(&meta), force, encrypt)?;
+    let new = NewFile::new(target, Some(&meta), force)?;
 
     let image = new_image(&new, target, sectors, passphrase)?;
     match copy_raw(&file, size, &image, 0, || new.is_interrupted()) {

@@ -1924,7 +1924,8 @@ fn skip_without_tty_tools(reason: &str) {
 
 fn no_terminal_message(image: &Path) -> String {
     format!(
-        "asif: {} is encrypted; give the passphrase on a terminal or with --stdin-passphrase\n",
+        "asif: {}: encrypted, but there is no terminal to ask for the passphrase on; give it \
+         with --stdin-passphrase\n",
         image.display()
     )
 }
@@ -2501,7 +2502,11 @@ fn create_encrypt_without_terminal_or_flag_names_the_flag() {
     assert_eq!(r.code, 1);
     assert_eq!(
         r.err,
-        "asif: no terminal to ask for the passphrase on; give it with --stdin-passphrase\n"
+        format!(
+            "asif: {}: to be encrypted, but there is no terminal to ask for the passphrase on; \
+             give it with --stdin-passphrase\n",
+            img.display()
+        )
     );
     assert_eq!(names(d.path()), Vec::<String>::new());
 }

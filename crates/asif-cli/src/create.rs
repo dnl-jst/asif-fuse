@@ -151,7 +151,7 @@ pub fn new_passphrase(
         return Ok(None);
     };
     NewFile::precheck(target, source, force)?;
-    passphrase::read_new(from).map(Some)
+    passphrase::read_new(target, from).map(Some)
 }
 
 /// Create an empty image with new identifiers in the file of `new`; encrypted with `passphrase`

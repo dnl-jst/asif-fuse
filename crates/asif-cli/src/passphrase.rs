@@ -57,30 +57,27 @@ enum Unread {
     Failed(Failure),
 }
 
-impl From<Unread> for Failure {
-    fn from(u: Unread) -> Failure {
-        match u {
-            Unread::NoTerminal => Failure::Message(
-                "no terminal to ask for the passphrase on; give it with --stdin-passphrase".into(),
-            ),
-            Unread::Failed(f) => f,
-        }
-    }
-}
+/// How to give the passphrase when there is no terminal, after the path of the image: for an
+/// image that exists, [`crate::attach::open_failure`] says that it is encrypted first.
+pub const NO_TERMINAL: &str = "there is no terminal to ask for the passphrase on; give it with \
+                               --stdin-passphrase";
 
-/// Read a passphrase, on the terminal after showing `prompt`. Empty passphrases are refused.
-pub fn read(source: Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    read_any(source, prompt).map_err(Failure::from)
-}
-
-/// Read the passphrase for a new image: on the terminal twice, and both must match. Empty
-/// passphrases are refused, and so are control characters typed on the terminal (see
+/// Read the passphrase for the new image `target`: on the terminal twice, and both must match.
+/// Empty passphrases are refused, and so are control characters typed on the terminal (see
 /// [`refuse_control_characters`]). A passphrase from standard input is taken as it is.
-pub fn read_new(source: Source) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let first = read(source, "New passphrase: ")?;
+pub fn read_new(target: &Path, source: Source) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let read = |prompt| {
+        read_any(source, prompt).map_err(|u| match u {
+            Unread::NoTerminal => {
+                Failure::at(target, format!("to be encrypted, but {NO_TERMINAL}"))
+            }
+            Unread::Failed(f) => f,
+        })
+    };
+    let first = read("New passphrase: ")?;
     if source == Source::Terminal {
         refuse_control_characters(&first)?;
-        let second = read(source, "Repeat the new passphrase: ")?;
+        let second = read("Repeat the new passphrase: ")?;
         if first != second {
             return Err(Failure::Message("the passphrases do not match".into()));
         }

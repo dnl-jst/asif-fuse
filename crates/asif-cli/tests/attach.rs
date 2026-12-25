@@ -3763,8 +3763,8 @@ fn encrypted_image_without_terminal_or_flag_names_the_flag_and_starts_nothing() 
     assert_eq!(
         r.err,
         format!(
-            "asif: {} is encrypted; give the passphrase on a terminal or with \
-             --stdin-passphrase\n",
+            "asif: {}: encrypted, but there is no terminal to ask for the passphrase on; give \
+             it with --stdin-passphrase\n",
             img.display()
         )
     );
