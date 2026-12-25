@@ -263,12 +263,17 @@ have a backup copy.**
 
 What is known:
 
-- **Not yet verified on macOS by automated tests.** Images written on Linux were checked once
-  on a real Mac by the maintainer (macOS 27.3, see [docs/testing.md](docs/testing.md#on-a-mac)):
-  `diskutil` read and verified all of them, all file checksums matched, and the Mac could
-  write to them. One manual check is not a guarantee. The planned automated round trip on
-  macOS in CI is not in place yet. Before relying on an image written on Linux, check it on a
-  Mac yourself: [docs/macos-verification.md](docs/macos-verification.md).
+- **Checked with Apple's tools on macOS, in CI and once by hand.** A round trip in CI
+  ([details](docs/testing.md#round-trip-on-macos-in-ci)) has macOS 26 create images, asif
+  write to them on Linux (raw blocks through `asif attach`, files through `asif mount`) and
+  create new ones (`create`, `create --apfs`, `from-raw`), and then macOS check all of them:
+  `diskutil image info` reads them, Apple's conversion to RAW is byte-identical to what was
+  written, `diskutil verifyVolume` passes, every file checksum matches, and macOS can write
+  to them and mount them again. It runs on changes to the code and monthly. The maintainer
+  also checked images once on a real Mac (macOS 27.3, see
+  [docs/testing.md](docs/testing.md#on-a-mac)). These checks cover the cases they try, not
+  every possible image or way of writing: writing stays experimental. To check an image of
+  your own on a Mac: [docs/macos-verification.md](docs/macos-verification.md).
 - Changes are saved at least every 5 seconds, on `fsync`, and on unmount. The Linux APFS
   driver never asks its disk to flush, so the server saves before and after every APFS
   superblock it receives; see [How changes reach the image](docs/testing.md#how-changes-reach-the-image).

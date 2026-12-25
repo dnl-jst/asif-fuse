@@ -336,6 +336,12 @@ checksum was recorded (`ci/modify-linux.sh corrupt`). `asif check` still passes,
 structure is intact, but **verify must fail** with a wrong content checksum for `linux-blank`.
 A run with `corrupt` that passes means the round trip checks nothing.
 
+Results (2026-12-25, `macos-26` runner, commit 1dc33c0): run 51707725718 passed, "7 images: 59
+passed, 0 failed" on macOS, after Linux had passed every step including the file level with
+linux-apfs-rw. The control test, run 51710048709 with `corrupt=true`, failed as it must: create
+and Linux passed, verify found `linux-blank` with "content is 31e71a…, expected d0af72…" (58
+passed, 1 failed).
+
 ## More tests without root (Task 11)
 
 Everything in this section runs without root. The fuzzing, mutation and coverage runs were done on 2026-12-22 and 2026-12-23 on the system above (12 cores, 15 GB of memory), each in a `systemd-run --user --scope` with at most 6 GB of memory.

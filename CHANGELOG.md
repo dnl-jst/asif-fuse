@@ -26,3 +26,5 @@ The first version, not released yet.
 - Writing to images with `--experimental-write`. Experimental; keep backup copies.
 - Man pages and completions for bash, zsh and fish.
 - Static binaries for x86_64 and aarch64, `.deb` and `.rpm` packages, and a PKGBUILD for the AUR.
+- A round trip in CI: images that macOS creates, asif writes to on Linux or creates there, are
+  checked again on macOS with Apple's tools.

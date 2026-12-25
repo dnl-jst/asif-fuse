@@ -813,8 +813,6 @@ fn to_raw_says_that_the_file_exists_when_only_the_directory_sync_fails() {
 
 // ---------------------------------------------------------------- create
 
-/// Said after every new image, until somebody has tried one on a Mac.
-const NOT_VERIFIED: &str = "not been verified on macOS yet";
 const MIB: usize = 1 << 20;
 
 fn create(image: &Path, options: &[&str]) -> Run {
@@ -851,8 +849,7 @@ fn create_makes_an_empty_image_and_says_what_is_next() {
     let r = create(&img, &["--size", "10m"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.out, "");
-    assert_eq!(r.err.lines().count(), 2, "{}", r.err);
-    assert!(r.err.contains(NOT_VERIFIED), "{}", r.err);
+    assert_eq!(r.err.lines().count(), 1, "{}", r.err);
     let next = r.err.lines().last().unwrap();
     for part in ["asif attach --experimental-write", "new.asif", "partition"] {
         assert!(next.contains(part), "{next}");
@@ -1237,8 +1234,7 @@ fn create_with_apfs_makes_a_sound_volume() {
         let r = create(&img, &["--size", size, &format!("--apfs={name}")]);
         assert_eq!(r.code, 0, "{size}: {}", r.err);
         assert_eq!(r.out, "");
-        assert_eq!(r.err.lines().count(), 1, "{}", r.err);
-        assert!(r.err.contains(NOT_VERIFIED), "{}", r.err);
+        assert_eq!(r.err, "");
         assert_eq!(names(d.path()), ["new.asif"]);
         assert_sound(&img);
         let content = judge_apfs(d.path(), &img);
@@ -1460,8 +1456,7 @@ fn from_raw_and_to_raw_give_the_source_again() {
         let r = from_raw(&raw, &img, &["--force"]);
         assert_eq!(r.code, 0, "round {round}: {}", r.err);
         assert_eq!(r.out, "");
-        assert_eq!(r.err.lines().count(), 1, "{}", r.err);
-        assert!(r.err.contains(NOT_VERIFIED), "{}", r.err);
+        assert_eq!(r.err, "");
         assert_sound(&img);
         assert_eq!(to_raw(&img, &again, &["--force"]).code, 0);
         let (want, got) = (fs::read(&raw).unwrap(), fs::read(&again).unwrap());

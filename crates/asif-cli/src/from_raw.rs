@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use asif::{Error, Image, Storage};
 use rustix::io::Errno;
 
-use crate::create::{SECTOR, new_image, note_unverified, sector_count};
+use crate::create::{SECTOR, new_image, sector_count};
 use crate::output::NewFile;
 use crate::util::{Failure, nonzero_runs, print_error};
 
@@ -55,11 +55,7 @@ pub fn run(source: &Path, target: &Path, force: bool) -> Result<ExitCode, Failur
         .flush()
         .map_err(|e| Failure::at(target, format!("cannot write: {e}")))?;
     drop(image);
-    let code = new.finish()?;
-    if code == ExitCode::SUCCESS {
-        note_unverified(target);
-    }
-    Ok(code)
+    new.finish()
 }
 
 fn open_source(source: &Path) -> Result<File, Failure> {

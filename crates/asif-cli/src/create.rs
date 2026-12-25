@@ -30,16 +30,6 @@ const MAX_NAME: usize = 255;
 /// Only writes some metadata, but on a slow disk and for a huge volume that can be a gigabyte.
 const MKFS_LIMIT: Duration = Duration::from_secs(600);
 
-/// What everybody is told who has created `image`. The only place that says so: remove it once
-/// new images have been tried on a Mac.
-pub fn note_unverified(image: &Path) {
-    print_error(&format!(
-        "{}: created; images made by asif have not been verified on macOS yet, so keep the \
-         original data",
-        image.display()
-    ));
-}
-
 /// Convert a size in bytes to sectors, if an image can have it.
 pub fn sector_count(bytes: u64) -> std::result::Result<u64, String> {
     if bytes == 0 {
@@ -125,15 +115,12 @@ pub fn run(sectors: u64, name: Option<&str>, target: &Path, force: bool) -> Resu
         .map_err(|e| Failure::at(target, format!("cannot write: {e}")))?;
     drop(image);
     let code = new.finish()?;
-    if code == ExitCode::SUCCESS {
-        note_unverified(target);
-        if name.is_none() {
-            print_error(&format!(
-                "the image is empty: show it with `asif attach --experimental-write {} DIR`, then \
-                 partition DIR/disk.raw",
-                target.display()
-            ));
-        }
+    if code == ExitCode::SUCCESS && name.is_none() {
+        print_error(&format!(
+            "the image is empty: show it with `asif attach --experimental-write {} DIR`, then \
+             partition DIR/disk.raw",
+            target.display()
+        ));
     }
     Ok(code)
 }
