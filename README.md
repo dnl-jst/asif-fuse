@@ -271,7 +271,7 @@ sudo asif mount secret.asif ~/mnt/disk
 What has been checked: images made by macOS decrypt to the same bytes as macOS's own
 conversion to RAW. Whether macOS opens images that asif-fuse has created or written to has not
 been checked yet: the round trip in CI includes encrypted images, but has not run with them.
-The root tests for encrypted images have not been run yet either
+The root tests with encrypted APFS volumes passed on Linux
 ([docs/testing.md](docs/testing.md#encrypted-images-with-root)).
 
 ### The passphrase
