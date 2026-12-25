@@ -267,8 +267,8 @@ What is known:
   ([details](docs/testing.md#round-trip-on-macos-in-ci)) has macOS 26 create images, asif
   write to them on Linux (raw blocks through `asif attach`, files through `asif mount`) and
   create new ones (`create`, `create --apfs`, `from-raw`), and then macOS check all of them:
-  `diskutil image info` reads them, Apple's conversion to RAW is byte-identical to what was
-  written, `diskutil verifyVolume` passes, every file checksum matches, and macOS can write
+  `diskutil image info` reads them, Apple's view of the whole content (its conversion to RAW,
+  or the attached disk for an image of 136 GB) is byte-identical to what was written, `diskutil verifyVolume` passes, every file checksum matches, and macOS can write
   to them and mount them again. It runs on changes to the code and monthly. The maintainer
   also checked images once on a real Mac (macOS 27.3, see
   [docs/testing.md](docs/testing.md#on-a-mac)). These checks cover the cases they try, not

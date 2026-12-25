@@ -176,8 +176,10 @@ write $((size - 4096)) 4096"
     "$asif" to-raw "$out/linux-from-raw.asif" "$work/round.raw"
     cmp -- "$apple/apple-files.raw" "$work/round.raw"
     rm -- "$work/round.raw"
-    echo "$(sha "$apple/apple-files.raw")  $(stat -c %s "$apple/apple-files.raw")" \
-        > "$out/linux-from-raw.raw-sha256"
+    local sum bytes
+    sum=$(sha "$apple/apple-files.raw")
+    bytes=$(stat -c %s "$apple/apple-files.raw")
+    echo "$sum  $bytes" > "$out/linux-from-raw.raw-sha256"
     cp -- "$apple/apple-files.sha256" "$out/linux-from-raw.sha256"
     echo "linux-from-raw: from Apple's RAW conversion of apple-files"
 }
@@ -233,10 +235,11 @@ volume_sums() {
     (cd "$work/mnt" && find . \( -name .fseventsd -o -name .Spotlight-V100 -o -name .Trashes \
         -o -name .TemporaryItems -o -name .DocumentRevisions-V100 \) -prune \
         -o \( -type f -o -type l \) ! -name .DS_Store -print0 |
-        LC_ALL=C sort -z | xargs -0 sha256sum)
+        LC_ALL=C sort -z | xargs -0 -r sha256sum)
 }
 
 # Change, rename and delete files that ci/make-fixtures-macos.sh created on the mounted volume.
+# changed_paths below must name every file whose content this changes or which it deletes.
 change_files() {
     local dir=$work/mnt i
     echo "appended on Linux" >> "$dir/nested/a/b/c/deep.txt"
@@ -263,10 +266,55 @@ add_files() {
     ln -s random.bin "$dir/link-to-random"
 }
 
-# finish NAME: record the checksums, unmount, and compare them on a read-only mount. The list
-# only goes to macOS when it is complete: a partial one would pass there.
+# The paths, as in a checksum list, of the files whose content change_files changes (a link
+# counts with its target) or which it deletes. It also renames "naïve café" and re-points the link
+# into it; the content stays, so those files are compared under their new paths.
+changed_paths() {
+    printf '%s\n' ./nested/a/b/c/deep.txt ./random.bin ./link-to-random ./small/f300.txt \
+        ./small/f100.txt ./empty/e1
+    seq -f './small/f%g.txt' 10 59
+}
+
+# check_untouched APPLE_LIST LINUX_LIST: every file that macOS created and change_files leaves
+# alone must still have Apple's checksum, and the deleted ones must be gone. Otherwise damage
+# that Linux did to them while writing elsewhere would go into the list and macOS would agree.
+check_untouched() {
+    local differing gone
+    changed_paths | LC_ALL=C sort > "$work/changed"
+    sed 's|^\([0-9a-f]\{64\}  \)\./naïve café/|\1./naïve café renamed/|' "$1" |
+        awk -v changed="$work/changed" '
+            BEGIN { while ((getline line < changed) > 0) skip[line] = 1 }
+            !(substr($0, 67) in skip)' | LC_ALL=C sort > "$work/untouched"
+    LC_ALL=C sort -- "$2" > "$work/written"
+    differing=$(LC_ALL=C comm -23 "$work/untouched" "$work/written")
+    gone=$(seq -f './small/f%g.txt' 10 59 | awk -v list="$work/written" '
+        BEGIN { while ((getline line < list) > 0) have[substr(line, 67)] = 1 }
+        $0 in have')
+    if [ -n "$differing" ] || [ -n "$gone" ]; then
+        [ -z "$differing" ] || printf 'changed or missing, though Linux did not touch them:\n%s\n' \
+            "$differing" >&2
+        [ -z "$gone" ] || printf 'still there, though Linux deleted them:\n%s\n' "$gone" >&2
+        return 1
+    fi
+    echo "$(grep -c . "$work/untouched") files of macOS that Linux did not touch are unchanged"
+}
+
+# check_new_random LIST: the checksum of linux/random.bin, computed without the volume.
+check_new_random() {
+    local want
+    want=$(pattern linux-random 12000000 | sha256sum | cut -d' ' -f1)
+    grep -qxF "$want  ./linux/random.bin" "$1" || die "linux/random.bin is not what was written"
+}
+
+# finish NAME [APPLE_LIST]: record the checksums, check them (against Apple's list for the files
+# that Linux did not touch), unmount, and compare them on a read-only mount. The list only goes
+# to macOS when it is complete and checked: a wrong one would pass there.
 finish() {
     volume_sums > "$work/sums"
+    check_new_random "$work/sums"
+    if [ $# = 2 ]; then
+        check_untouched "$2" "$work/sums" || die "$1: files of macOS were damaged"
+    fi
     mv -- "$work/sums" "$out/$1.sha256"
     unmount_image
     mount_image "$out/$1.asif"
@@ -283,7 +331,7 @@ step_files() {
         mount_image "$out/$name-linux.asif" --experimental-write
         change_files
         add_files
-        finish "$name-linux"
+        finish "$name-linux" "$apple/$name.sha256"
     done
     "$asif" create --size 300m --apfs LINUXNEW "$out/linux-apfs.asif"
     mount_image "$out/linux-apfs.asif" --experimental-write

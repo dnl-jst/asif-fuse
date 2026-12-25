@@ -20,6 +20,8 @@ on:
     - cron: "29 4 11 * *"
   workflow_dispatch:
     inputs:
+      # Free text, used only in runs-on. Harmless while the repository has no self-hosted
+      # runners; with one, whoever can start a run could send these jobs there.
       macos_runner:
         description: "Label of the macOS runner, to try a new macOS release"
         type: string

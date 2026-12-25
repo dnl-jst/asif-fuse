@@ -314,6 +314,10 @@ with GitHub's macOS runners. Three jobs, connected by artifacts that hold only a
      directory with an accented name renamed, 50 files deleted, one truncated, one empty file
      filled, and a directory of new files of all kinds added; `asif create --apfs` of 300 MiB
      gets the same new files. A new list of checksums for each, compared on a read-only mount.
+     For Apple's images, every file that Linux did not touch must still have Apple's checksum
+     and every deleted file must be gone, and the new 12 MB file must have the checksum of the
+     pattern computed off the volume; otherwise damage that a write did elsewhere would go into
+     the list and macOS would agree with it.
    - `check`: `asif check` of every image, Apple's and Linux's.
 3. **verify** (`macos-26`, `ci/verify-macos.sh`): `diskutil image info` of every image. For the
    images without a file system and for the one from `from-raw`, Apple's view of the whole
