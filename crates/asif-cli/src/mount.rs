@@ -16,13 +16,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use asif::Image;
+use asif::Error;
+use asif::encrypted::Keys;
 use serde::{Deserialize, Serialize};
 
 use crate::attach;
 use crate::fs::{DISK_INODE, DISK_NAME};
 use crate::gpt::{self, Location};
 use crate::mounts::MountEntry;
+use crate::passphrase::{self, Source};
 use crate::state::{self, Process, Session, StateDir};
 use crate::system::{Held, Host, System, run};
 use crate::util::{Failure, Result, print_error};
@@ -68,7 +70,8 @@ struct Plan {
     options: MountOpts,
 }
 
-/// Mount the APFS file system in `image` on `dir`.
+/// Mount the APFS file system in `image` on `dir`; an encrypted image is unlocked with a
+/// passphrase from `source`.
 pub fn mount(
     image: &Path,
     dir: &Path,
@@ -76,14 +79,20 @@ pub fn mount(
     partition: Option<u32>,
     volume: u32,
     keep_owner: bool,
+    source: Source,
 ) -> Result<ExitCode> {
     require_root(rustix::process::geteuid().as_raw())?;
     let env = std::env::var_os;
     let owner = owner(keep_owner, env("SUDO_UID"), env("SUDO_GID"))?;
     let image = attach::canonical_image(image)?;
     let target = attach::canonical_target(dir)?;
-    // Everything that can be wrong with the image shows before anything is changed.
-    let content = Image::open(&image).map_err(|e| attach::open_failure(&image, e))?;
+    // Everything that can be wrong with the image, the passphrase included, shows before
+    // anything is changed.
+    let keys = passphrase::keys(&image, source)?;
+    let content = asif::open_image(&image, false, &mut |_| {
+        keys.as_ref().map(passphrase::copy).ok_or(Error::Encrypted)
+    })
+    .map_err(|e| attach::open_failure(&image, e))?;
     let location = gpt::locate(&content, partition).map_err(|e| Failure::at(&image, e))?;
     let block_size = content.header().block_size;
     drop(content);
@@ -111,7 +120,9 @@ pub fn mount(
         location,
         options,
     };
-    bring_up(&host, &plan)?;
+    bring_up(&host, &plan, keys.as_ref())?;
+    // The server has its own copy now.
+    drop(keys);
     if writable {
         print_error(&format!(
             "{}; writing is experimental in the APFS driver of Linux as well",
@@ -180,7 +191,7 @@ pub fn mount_args(b: Backend, dev: &Path, dir: &Path, o: &MountOpts) -> Result<V
 // ---------------------------------------------------------------- up
 
 /// Do everything that `plan` says, or nothing.
-fn bring_up(sys: &impl System, plan: &Plan) -> Result<()> {
+fn bring_up(sys: &impl System, plan: &Plan, keys: Option<&Keys>) -> Result<()> {
     let backend = find_backend(sys, plan.options.writable)?;
     let mut session = Session::for_mount(
         &plan.image,
@@ -189,7 +200,7 @@ fn bring_up(sys: &impl System, plan: &Plan) -> Result<()> {
         backend,
         plan.options.writable,
     );
-    let Err(cause) = assemble(sys, plan, backend, &mut session) else {
+    let Err(cause) = assemble(sys, plan, backend, keys, &mut session) else {
         return Ok(());
     };
     let undone = release(sys, &session, &|_| {});
@@ -237,7 +248,13 @@ fn knows_apfs(sys: &impl System) -> Result<bool> {
 
 /// Set up one layer after the other. `s` is recorded before each step that relies on it, so it
 /// always leads to everything that exists.
-fn assemble(sys: &impl System, plan: &Plan, backend: Backend, s: &mut Session) -> Result<()> {
+fn assemble(
+    sys: &impl System,
+    plan: &Plan,
+    backend: Backend,
+    keys: Option<&Keys>,
+    s: &mut Session,
+) -> Result<()> {
     let go_on = || match sys.is_interrupted() {
         true => Err(Failure::at(&plan.target, "interrupted, not mounted")),
         false => Ok(()),
@@ -246,7 +263,7 @@ fn assemble(sys: &impl System, plan: &Plan, backend: Backend, s: &mut Session) -
     sys.save(s)?;
     sys.create_dir(&s.fuse_dir)?;
 
-    let server = sys.start_server(&plan.image, &s.fuse_dir, plan.options.writable)?;
+    let server = sys.start_server(&plan.image, &s.fuse_dir, plan.options.writable, keys)?;
     (s.pid, s.start_time) = (server.pid, server.start_time);
     let table = mount_table(sys)?;
     let fuse = table.iter().rfind(|m| m.point == s.fuse_dir);
@@ -795,6 +812,8 @@ mod tests {
         /// Instead of the device name.
         losetup_says: Option<&'static str>,
         server: Option<Process>,
+        /// The keys the server got.
+        server_keys: Option<Vec<u8>>,
         last_words: Option<&'static str>,
         dirs: BTreeSet<PathBuf>,
         record: Option<Session>,
@@ -882,6 +901,7 @@ mod tests {
                 new_loops_say: "2 0:80\n",
                 losetup_says: None,
                 server: None,
+                server_keys: None,
                 last_words: None,
                 dirs: BTreeSet::new(),
                 record: None,
@@ -1240,9 +1260,17 @@ mod tests {
             })
         }
 
-        fn start_server(&self, image: &Path, dir: &Path, writable: bool) -> Result<Process> {
+        fn start_server(
+            &self,
+            image: &Path,
+            dir: &Path,
+            writable: bool,
+            keys: Option<&Keys>,
+        ) -> Result<Process> {
             assert_eq!(image, Path::new(IMAGE));
+            let keys = keys.map(|k| k.to_bytes().to_vec());
             self.do_step("start server".into(), |w| {
+                w.server_keys = keys;
                 assert!(w.dirs.contains(dir));
                 let server = Process {
                     pid: 42,
@@ -1315,9 +1343,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_keys_of_an_encrypted_image_go_to_the_server() {
+        let f = Fake::new();
+        bring_up(&f, &plan(), None).unwrap();
+        assert_eq!(f.w().server_keys, None);
+        let f = Fake::new();
+        let keys = Keys::from_bytes(&[5; 52]);
+        bring_up(&f, &plan(), Some(&keys)).unwrap();
+        assert_eq!(f.w().server_keys, Some(vec![5; 52]));
+    }
+
     fn mounted() -> Fake {
         let f = Fake::new();
-        bring_up(&f, &plan()).unwrap();
+        bring_up(&f, &plan(), None).unwrap();
         f.restart();
         f
     }
@@ -1326,7 +1365,7 @@ mod tests {
     fn refused(change: impl FnOnce(&mut World)) -> (String, Vec<String>) {
         let f = Fake::new();
         change(&mut f.w());
-        let e = bring_up(&f, &plan()).unwrap_err().to_string();
+        let e = bring_up(&f, &plan(), None).unwrap_err().to_string();
         f.assert_clean(&e);
         (e, f.take_log())
     }
@@ -1352,7 +1391,7 @@ mod tests {
     #[test]
     fn layers_are_built_in_order_and_removed_in_reverse() {
         let f = Fake::new();
-        bring_up(&f, &plan()).unwrap();
+        bring_up(&f, &plan(), None).unwrap();
         assert_eq!(f.take_log(), UP);
         assert!(f.is_intact());
         let s = f.w().record.clone().unwrap();
@@ -1375,7 +1414,7 @@ mod tests {
         ] {
             let f = Fake::new();
             f.w().new_loops_say = query;
-            bring_up(&f, &plan()).unwrap();
+            bring_up(&f, &plan(), None).unwrap();
             assert_eq!(f.take_log(), UP, "{query:?}");
             assert!(f.is_intact(), "{query:?}");
             f.unmount_ok();
@@ -1398,7 +1437,7 @@ mod tests {
         let mut p = plan();
         p.location = Location::WholeDisk;
         p.block_size = 4096;
-        bring_up(&f, &p).unwrap();
+        bring_up(&f, &p, None).unwrap();
         let log = f.take_log();
         assert!(log[4].contains("--sector-size 4096 "), "{log:?}");
         assert!(log[6].ends_with(" /dev/loop5 /mnt/a"), "{log:?}");
@@ -1412,13 +1451,13 @@ mod tests {
         for fault in [Fault::Fails, Fault::FailsAfterwards] {
             for at in 1..=7 {
                 let f = Fake::with_fault(at, fault);
-                let e = bring_up(&f, &plan()).unwrap_err().to_string();
+                let e = bring_up(&f, &plan(), None).unwrap_err().to_string();
                 assert!(e.contains("simulated failure"), "{fault:?} at {at}: {e}");
                 assert!(!e.contains("undoing"), "{fault:?} at {at}: {e}");
                 f.assert_clean(&format!("{fault:?} at {at}"));
             }
             let f = Fake::with_fault(8, fault);
-            bring_up(&f, &plan()).unwrap();
+            bring_up(&f, &plan(), None).unwrap();
         }
     }
 
@@ -1427,7 +1466,7 @@ mod tests {
         for fault in [Fault::Crash, Fault::CrashAfterwards] {
             for at in 1..=7 {
                 let f = Fake::with_fault(at, fault);
-                bring_up(&f, &plan()).unwrap_err();
+                bring_up(&f, &plan(), None).unwrap_err();
                 f.restart();
                 assert_eq!(f.is_intact(), (at, fault) == (7, Fault::CrashAfterwards));
                 if f.w().record.is_some() {
@@ -1446,7 +1485,7 @@ mod tests {
             for at in 7..=10 {
                 let f = Fake::with_fault(at, fault);
                 f.w().partitions_from = Duration::MAX;
-                let e = bring_up(&f, &plan()).unwrap_err().to_string();
+                let e = bring_up(&f, &plan(), None).unwrap_err().to_string();
                 assert!(e.contains("did not find this partition"), "{at}: {e}");
                 if (at, fault) == DETACHED {
                     f.assert_clean("the loop device is gone, whatever losetup says");
@@ -1542,7 +1581,7 @@ mod tests {
 
     fn mounted_writable() -> Fake {
         let f = Fake::new();
-        bring_up(&f, &writable_plan()).unwrap();
+        bring_up(&f, &writable_plan(), None).unwrap();
         f.restart();
         f
     }
@@ -1581,7 +1620,7 @@ mod tests {
     #[test]
     fn changes_are_saved_layer_by_layer_from_the_top() {
         let f = Fake::new();
-        bring_up(&f, &writable_plan()).unwrap();
+        bring_up(&f, &writable_plan(), None).unwrap();
         assert_eq!(f.take_log(), UP_WRITABLE);
         let s = f.w().record.clone().unwrap();
         assert!(s.writable && s.mount.unwrap().was_writable);
@@ -1597,7 +1636,7 @@ mod tests {
         let f = Fake::new();
         let mut p = writable_plan();
         p.location = Location::WholeDisk;
-        bring_up(&f, &p).unwrap();
+        bring_up(&f, &p, None).unwrap();
         f.take_log();
         f.unmount_ok();
         let log = f.take_log();
@@ -1609,7 +1648,9 @@ mod tests {
     fn a_driver_that_only_reads_is_refused() {
         let f = Fake::new();
         f.w().falls_back = true;
-        let e = bring_up(&f, &writable_plan()).unwrap_err().to_string();
+        let e = bring_up(&f, &writable_plan(), None)
+            .unwrap_err()
+            .to_string();
         assert!(e.starts_with("/mnt/a: "), "{e}");
         assert!(e.contains("mounted this volume read-only"), "{e}");
         assert!(e.contains("dmesg"), "{e}");
@@ -1623,7 +1664,7 @@ mod tests {
     fn a_refused_writable_mount_points_to_the_kernel_log() {
         for (plan, hint) in [(plan(), false), (writable_plan(), true)] {
             let f = Fake::with_fault(7, Fault::Fails);
-            let e = bring_up(&f, &plan).unwrap_err().to_string();
+            let e = bring_up(&f, &plan, None).unwrap_err().to_string();
             assert_eq!(e.contains("dmesg"), hint, "{e}");
             f.assert_clean("refused");
         }
@@ -1695,7 +1736,9 @@ mod tests {
         for fault in [Fault::Fails, Fault::FailsAfterwards] {
             for at in 1..=8 {
                 let f = Fake::with_fault(at, fault);
-                let e = bring_up(&f, &writable_plan()).unwrap_err().to_string();
+                let e = bring_up(&f, &writable_plan(), None)
+                    .unwrap_err()
+                    .to_string();
                 assert!(e.contains("simulated failure"), "{fault:?} at {at}: {e}");
                 assert!(!e.contains("undoing"), "{fault:?} at {at}: {e}");
                 assert!(!e.contains("lost"), "{fault:?} at {at}: {e}");
@@ -1709,7 +1752,7 @@ mod tests {
         for fault in [Fault::Crash, Fault::CrashAfterwards] {
             for at in 1..=8 {
                 let f = Fake::with_fault(at, fault);
-                bring_up(&f, &writable_plan()).unwrap_err();
+                bring_up(&f, &writable_plan(), None).unwrap_err();
                 f.restart();
                 let context = format!("{fault:?} at {at}");
                 let is_mounted =
@@ -1805,7 +1848,9 @@ mod tests {
             if apfs_fuse {
                 f.w().missing.remove("apfs-fuse");
             }
-            let e = bring_up(&f, &writable_plan()).unwrap_err().to_string();
+            let e = bring_up(&f, &writable_plan(), None)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("install linux-apfs-rw"), "{e}");
             assert!(!e.contains("apfs-fuse"), "{e}");
             assert_eq!(f.take_log(), Vec::<String>::new());
@@ -1959,11 +2004,11 @@ mod tests {
                 let context = format!("{name}, apfs-fuse: {fuse_driver}");
                 // It survives a rollback and does not block unmounting.
                 f.w().fault = Some((7, Fault::Fails));
-                let e = bring_up(&f, &plan()).unwrap_err().to_string();
+                let e = bring_up(&f, &plan(), None).unwrap_err().to_string();
                 assert!(!e.contains("undoing"), "{context}: {e}");
                 assert!(f.w().mounts.contains(&fake), "{context}: rollback");
                 f.restart();
-                bring_up(&f, &plan()).unwrap();
+                bring_up(&f, &plan(), None).unwrap();
                 f.unmount_ok();
                 assert!(f.w().mounts.contains(&fake), "{context}: unmount");
                 f.w().mounts.retain(|m| *m != fake);
@@ -1982,7 +2027,7 @@ mod tests {
         assert!(f.w().mounts.contains(&other));
         // Another one than the one that we have recorded.
         let f = with_apfs_fuse();
-        bring_up(&f, &plan()).unwrap();
+        bring_up(&f, &plan(), None).unwrap();
         f.w().mounts.push(other.clone());
         f.unmount_ok();
         assert!(f.w().mounts.contains(&other));
@@ -1995,7 +2040,7 @@ mod tests {
             for at in 1..=8 {
                 let f = with_apfs_fuse();
                 f.w().fault = Some((at, fault));
-                bring_up(&f, &plan()).unwrap_err();
+                bring_up(&f, &plan(), None).unwrap_err();
                 f.assert_clean(&format!("{fault:?} at {at}"));
             }
         }
@@ -2003,7 +2048,7 @@ mod tests {
             for at in 1..=8 {
                 let f = with_apfs_fuse();
                 f.w().fault = Some((at, fault));
-                bring_up(&f, &plan()).unwrap_err();
+                bring_up(&f, &plan(), None).unwrap_err();
                 f.restart();
                 if f.w().record.is_some() {
                     f.unmount_ok();
@@ -2013,7 +2058,7 @@ mod tests {
         }
         let f = with_apfs_fuse();
         f.w().mount_goes_to = Some("/etc");
-        let e = bring_up(&f, &plan()).unwrap_err().to_string();
+        let e = bring_up(&f, &plan(), None).unwrap_err().to_string();
         assert!(e.contains("did not appear"), "{e}");
         f.assert_clean("mounted elsewhere");
     }
@@ -2072,7 +2117,7 @@ mod tests {
         let f = Fake::new();
         f.w().partitions_from = Duration::from_secs(2);
         f.w().nodes_from = Duration::from_secs(4);
-        bring_up(&f, &plan()).unwrap();
+        bring_up(&f, &plan(), None).unwrap();
         assert!(f.now() >= Duration::from_secs(4));
     }
 
@@ -2087,7 +2132,7 @@ mod tests {
         assert!(e.contains("/dev/loop5p1: the device node did not"), "{e}");
         let f = Fake::new();
         f.w().partitions_from = Duration::MAX;
-        bring_up(&f, &plan()).unwrap_err();
+        bring_up(&f, &plan(), None).unwrap_err();
         let waited = f.now();
         assert!(waited >= Duration::from_secs(5) && waited < Duration::from_secs(6));
     }
@@ -2154,7 +2199,7 @@ mod tests {
         f.w().missing.remove("apfs-fuse");
         let e = find_backend(&f, true).unwrap_err().to_string();
         assert!(e.contains("install linux-apfs-rw"), "{e}");
-        bring_up(&f, &plan()).unwrap();
+        bring_up(&f, &plan(), None).unwrap();
         let log = f.take_log();
         assert_eq!(
             log[6],

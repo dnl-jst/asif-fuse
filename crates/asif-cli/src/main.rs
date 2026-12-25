@@ -114,6 +114,8 @@ enum Command {
     },
     /// Show the content of an image as the file DIR/disk.raw, read-only by default
     Attach {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// Allow changes to the image. EXPERIMENTAL: can damage it, so keep a backup copy
         #[arg(long = serve::WRITE_FLAG)]
         writable: bool,
@@ -127,6 +129,8 @@ enum Command {
     },
     /// Mount the APFS file system in an image, read-only by default (needs root)
     Mount {
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
         /// Allow changes to the files. EXPERIMENTAL: can damage the image, so keep a backup copy.
         /// Needs the kernel module linux-apfs-rw
         #[arg(long = serve::WRITE_FLAG)]
@@ -157,6 +161,8 @@ enum Command {
         writable: bool,
         #[arg(long = serve::FILE_SYSTEM_FLAG, requires = "writable")]
         file_system: bool,
+        #[arg(long = serve::KEYS_FLAG)]
+        keys_on_stdin: bool,
         image: PathBuf,
         dir: PathBuf,
     },
@@ -210,23 +216,34 @@ fn main() -> ExitCode {
             force,
         } => from_raw::run(source, image, *force),
         Command::Attach {
+            passphrase,
             writable,
             foreground,
             image,
             dir,
-        } => attach::attach(image, dir, *foreground, *writable),
+        } => attach::attach(image, dir, *foreground, *writable, passphrase.source()),
         Command::Mount {
+            passphrase,
             writable,
             partition,
             volume,
             keep_owner,
             image,
             dir,
-        } => mount::mount(image, dir, *writable, *partition, *volume, *keep_owner),
+        } => mount::mount(
+            image,
+            dir,
+            *writable,
+            *partition,
+            *volume,
+            *keep_owner,
+            passphrase.source(),
+        ),
         Command::Unmount { dir } => attach::unmount(dir),
         Command::Serve {
             writable,
             file_system,
+            keys_on_stdin,
             image,
             dir,
         } => {
@@ -235,7 +252,7 @@ fn main() -> ExitCode {
                 (true, false) => fs::Access::Programs,
                 (true, true) => fs::Access::FileSystem,
             };
-            serve::run_background(image, dir, access)
+            serve::run_background(image, dir, access, *keys_on_stdin)
         }
         Command::Probe { save, path } => Ok(mounts::probe(path, save.as_deref())),
         Command::GenerateDocs { dir } => manual::run(&Cli::command(), dir),

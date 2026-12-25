@@ -12,12 +12,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use asif::{FileStorage, Image, Storage};
+use asif::encrypted::Keys;
+use asif::{AnyStorage, Storage};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, Signal};
+use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use zeroize::Zeroizing;
 
 use crate::attach::open_failure;
 use crate::fs::{Access, Disk, DiskFs, Unsaved, mount_config};
@@ -34,6 +36,13 @@ pub const WRITE_FLAG: &str = "experimental-write";
 /// The option for a background server whose image holds a file system that is mounted for
 /// writing, see [`Access::FileSystem`].
 pub const FILE_SYSTEM_FLAG: &str = "file-system";
+
+/// The option for a background server that reads the keys of an encrypted image from its
+/// standard input: exactly [`KEY_LEN`] bytes, as [`Keys::to_bytes`] gives them.
+pub const KEYS_FLAG: &str = "keys-on-stdin";
+
+/// How many bytes of keys follow [`KEYS_FLAG`].
+const KEY_LEN: usize = 52;
 
 /// What the background server writes once the image is accessible.
 const READY: &str = "ready";
@@ -59,24 +68,37 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Start a background server that shows `image` at `fuse_dir` (both absolute) and return its
 /// pid once the content is accessible. On failure nothing stays behind.
 ///
+/// The `keys` of an encrypted image go through a pipe on the server's standard input, never
+/// through its arguments or environment.
+///
 /// Until the caller ends or waits for it, the server is its child, so the pid cannot be reused
 /// before the caller has built a [`Session`] from it.
-pub fn start(image: &Path, fuse_dir: &Path, access: Access) -> Result<u32> {
+pub fn start(image: &Path, fuse_dir: &Path, access: Access, keys: Option<&Keys>) -> Result<u32> {
     let cannot = |e: io::Error| Failure::Message(format!("cannot start the server: {e}"));
     let (mut reader, writer) = io::pipe().map_err(cannot)?;
     let mut child = Command::new(std::env::current_exe().map_err(cannot)?)
         .arg(COMMAND)
         .args(access.is_writable().then(|| format!("--{WRITE_FLAG}")))
         .args((access == Access::FileSystem).then(|| format!("--{FILE_SYSTEM_FLAG}")))
+        .args(keys.is_some().then(|| format!("--{KEYS_FLAG}")))
         .arg(image)
         .arg(fuse_dir)
         .current_dir("/")
-        .stdin(Stdio::null())
+        .stdin(if keys.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         // Both end up in the pipe, so the text of a panic is reported as well.
         .stdout(writer.try_clone().map_err(cannot)?)
         .stderr(writer)
         .spawn()
         .map_err(cannot)?;
+    if let (Some(keys), Some(mut stdin)) = (keys, child.stdin.take()) {
+        // Fits into the pipe, so this does not wait for the server. If the server has died
+        // already, its output says why; the pipe closes when `stdin` is dropped.
+        let _ = stdin.write_all(&keys.to_bytes()[..]);
+    }
     // Ends when the server lets go of the pipe: detached and ready, or dead.
     let mut output = vec![];
     reader.read_to_end(&mut output).map_err(cannot)?;
@@ -303,8 +325,20 @@ fn has_ended(pidfd: &OwnedFd, timeout: Duration) -> Result<bool> {
 
 // ---------------------------------------------------------------- being the server
 
-/// Entry point of the background process: detach, serve, tell [`start`] about it.
-pub fn run_background(image: &Path, dir: &Path, access: Access) -> Result<ExitCode> {
+/// Entry point of the background process: detach, serve, tell [`start`] about it. With
+/// `keys_on_stdin`, the keys of the encrypted image come first on standard input.
+pub fn run_background(
+    image: &Path,
+    dir: &Path,
+    access: Access,
+    keys_on_stdin: bool,
+) -> Result<ExitCode> {
+    // Before anything else, so that nothing can fail with the keys still in the pipe.
+    let keys = if keys_on_stdin {
+        Some(receive_keys()?)
+    } else {
+        None
+    };
     let cannot = |e: io::Error| Failure::Message(format!("cannot detach the server: {e}"));
     close_inherited_descriptors().map_err(cannot)?;
     rustix::process::setsid().map_err(|e| cannot(e.into()))?;
@@ -327,7 +361,7 @@ pub fn run_background(image: &Path, dir: &Path, access: Access) -> Result<ExitCo
             ));
         }
     }
-    let server = Server::launch(image, dir, access)?;
+    let server = Server::launch(image, dir, access, keys)?;
     let mut out = io::stdout().lock();
     // Fails if whoever started us is gone; then nobody knows about the mount.
     if let Err(e) = writeln!(out, "{READY}").and_then(|()| detach_stdio(&null)) {
@@ -340,13 +374,19 @@ pub fn run_background(image: &Path, dir: &Path, access: Access) -> Result<ExitCo
 
 /// Serve in the calling process until interrupted or unmounted. `ready` runs once the content is
 /// accessible; if it fails, the image is unmounted again.
+///
+/// The `keys` of an encrypted image stay in this process, which then never dumps core.
 pub fn run_foreground(
     image: &Path,
     dir: &Path,
     access: Access,
+    keys: Option<Keys>,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<ExitCode> {
-    let server = Server::launch(image, dir, access)?;
+    if keys.is_some() {
+        forbid_core_dumps()?;
+    }
+    let server = Server::launch(image, dir, access, keys)?;
     if let Err(e) = ready() {
         server.abandon();
         return Err(e);
@@ -360,6 +400,41 @@ pub fn run_foreground(
 fn serve(server: Server, tell: impl Fn(&Failure) + Send) -> Result<ExitCode> {
     let ended = std::thread::scope(|scope| scope.spawn(|| server.run(tell)).join());
     ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Read the keys that [`start`] sends, then let go of the pipe: standard input becomes
+/// `/dev/null`. From now on the process never dumps core.
+fn receive_keys() -> Result<Keys> {
+    let cannot = |e: io::Error| Failure::Message(format!("cannot receive the keys: {e}"));
+    forbid_core_dumps()?;
+    let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+    let mut done = 0;
+    while done < KEY_LEN {
+        let n = rustix::io::retry_on_intr(|| rustix::io::read(io::stdin(), &mut bytes[done..]))
+            .map_err(|e| cannot(e.into()))?;
+        if n == 0 {
+            return Err(Failure::Message(
+                "cannot receive the keys: they ended early".into(),
+            ));
+        }
+        done += n;
+    }
+    let null = File::open("/dev/null").map_err(cannot)?;
+    rustix::stdio::dup2_stdin(&null).map_err(|e| cannot(e.into()))?;
+    Ok(Keys::from_bytes(&bytes))
+}
+
+/// Make sure that no core dump can write the keys to disk: the soft and the hard limit of its
+/// size are 0, so they cannot be raised again.
+fn forbid_core_dumps() -> Result<()> {
+    let none = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    rustix::process::setrlimit(Resource::Core, none).map_err(|e| {
+        let e = io::Error::from(e);
+        Failure::Message(format!("cannot switch off core dumps: {e}"))
+    })
 }
 
 /// Close everything except the standard streams, for example what a shell had open. Must run
@@ -401,7 +476,7 @@ impl Drop for SessionEnd {
 }
 
 /// A mounted image and what is needed to end it in order.
-struct Server<S: Storage = FileStorage> {
+struct Server<S: Storage = AnyStorage> {
     disk: Arc<Disk<S>>,
     events: Receiver<Event>,
     dir: PathBuf,
@@ -421,15 +496,16 @@ struct Server<S: Storage = FileStorage> {
 type Ending = Arc<Mutex<bool>>;
 
 impl Server {
-    fn launch(image: &Path, dir: &Path, access: Access) -> Result<Self> {
+    /// Open and mount `image`; an encrypted one with `keys`, which are dropped if it is plain.
+    fn launch(image: &Path, dir: &Path, access: Access, mut keys: Option<Keys>) -> Result<Self> {
         let state = StateDir::open_default()?;
         let process = Process::current()
             .map_err(|e| Failure::Message(format!("cannot identify this process: {e}")))?;
-        let content = if access.is_writable() {
-            Image::open_writable(image)
-        } else {
-            Image::open(image)
-        };
+        // Without keys, `open_failure` says that the image is encrypted.
+        let content = asif::open_image(image, access.is_writable(), &mut |_| {
+            keys.take().ok_or(asif::Error::Encrypted)
+        });
+        drop(keys);
         let content = content.map_err(|e| open_failure(image, e))?;
         // Before mounting: from then on a signal must never just kill the process.
         let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])
@@ -738,6 +814,7 @@ mod tests {
     use crate::fs::THREADS;
     use crate::mounts;
     use crate::testing::{AbortOnDrop, fuse_available};
+    use asif::Image;
     use fuser::{INodeNo, ReplyEntry, Request};
     use std::ffi::OsStr;
     use std::process::Child;

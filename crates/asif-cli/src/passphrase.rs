@@ -10,7 +10,7 @@ use std::os::fd::AsFd;
 use std::path::Path;
 
 use asif::encrypted::{self, EncryptionHeader, Keys};
-use asif::{AnyStorage, Error, Image};
+use asif::{AnyStorage, Error, FileStorage, Image};
 use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use zeroize::Zeroizing;
 
@@ -324,6 +324,30 @@ impl<'a> Unlocker<'a> {
 pub fn open(image: &Path, writable: bool, source: Source) -> Result<Image<AnyStorage>, Failure> {
     let mut unlocker = Unlocker::new(image, source);
     asif::open_image(image, writable, &mut |h| unlocker.unlock(h)).map_err(|e| unlocker.failure(e))
+}
+
+/// The keys of `image` if it is encrypted, unlocked with a passphrase from `source`, for a
+/// server that opens the image itself. `None` for a plain image, which never asks; also if the
+/// file cannot be read, as opening it later reports why.
+pub fn keys(image: &Path, source: Source) -> Result<Option<Keys>, Failure> {
+    let Ok(file) = File::open(image) else {
+        return Ok(None);
+    };
+    let header = match EncryptionHeader::read(&FileStorage::new(file)) {
+        Ok(header) => header,
+        Err(Error::NotAsif | Error::Io(_)) => return Ok(None),
+        Err(e) => return Err(open_failure(image, e)),
+    };
+    let mut unlocker = Unlocker::new(image, source);
+    unlocker
+        .unlock(&header)
+        .map(Some)
+        .map_err(|e| unlocker.failure(e))
+}
+
+/// A copy of `keys`, for [`asif::open_image`], which takes them over.
+pub fn copy(keys: &Keys) -> Keys {
+    Keys::from_bytes(&keys.to_bytes())
 }
 
 #[cfg(test)]

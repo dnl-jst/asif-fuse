@@ -11,6 +11,7 @@ use rustix::io::Errno;
 
 use crate::fs::{Access, DISK_NAME};
 use crate::mounts::{MountEntry, MountIdentity, SaveAnswer};
+use crate::passphrase::{self, Source};
 use crate::state::{self, Session};
 use crate::system::Host;
 use crate::util::{Failure, Result, emit, print_error};
@@ -20,9 +21,17 @@ use crate::{mount, mounts, serve};
 /// stops a server can take.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Result<ExitCode> {
+pub fn attach(
+    image: &Path,
+    dir: &Path,
+    foreground: bool,
+    writable: bool,
+    source: Source,
+) -> Result<ExitCode> {
     let image = canonical_image(image)?;
     let target = canonical_target(dir)?;
+    // Before anything is changed: a wrong passphrase leaves nothing behind.
+    let keys = passphrase::keys(&image, source)?;
     let claim = state::claim(&target, Duration::ZERO)?;
     prepare_target(&target)?;
     for failure in state::unseen_failures(&image, &target)? {
@@ -35,7 +44,7 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Res
         Access::ReadOnly
     };
     if foreground {
-        return serve::run_foreground(&image, &target, access, || {
+        return serve::run_foreground(&image, &target, access, keys, || {
             record(std::process::id(), &image, &target, writable)?;
             drop(claim);
             warn_about_writing(&image, writable);
@@ -43,7 +52,9 @@ pub fn attach(image: &Path, dir: &Path, foreground: bool, writable: bool) -> Res
             Ok(())
         });
     }
-    let pid = serve::start(&image, &target, access)?;
+    let pid = serve::start(&image, &target, access, keys.as_ref())?;
+    // The server has its own copy now.
+    drop(keys);
     let session = record(pid, &image, &target, writable)?;
     if !serve::is_running(&session)? {
         // It may have ended before it was recorded.

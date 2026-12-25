@@ -260,6 +260,47 @@ fn problems_with_the_image_or_the_directory_show_before_anything_starts() {
 }
 
 #[test]
+fn an_encrypted_image_is_unlocked_in_the_command_and_its_keys_reach_the_server() {
+    use asif::Storage;
+    if is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    let plain = fs::read(f.root.join("a.asif")).unwrap();
+    let file = fs::File::create_new(f.root.join("e.asif")).unwrap();
+    let storage = asif::create_encrypted(asif::FileStorage::new(file), b"pass", 1000).unwrap();
+    storage.write_all_at(&plain, 0).unwrap();
+    storage.sync_data().unwrap();
+
+    let script = "printf wrong | \"$asif\" mount --stdin-passphrase e.asif mnt; echo \"code $?\"";
+    let Some((out, err)) = f.sh_as_root(script) else {
+        return;
+    };
+    assert_eq!(out, "code 1\n", "{err}");
+    assert_eq!(
+        err,
+        format!(
+            "asif: {}: wrong passphrase\n",
+            f.root.join("e.asif").display()
+        )
+    );
+    f.assert_nothing_left();
+
+    if !knows_apfs() {
+        return;
+    }
+    // The server serves the decrypted image: only the loop device fails.
+    let script = "printf pass | \"$asif\" mount --stdin-passphrase e.asif mnt; echo \"code $?\"; \
+                  grep \"$root\" /proc/self/mountinfo; :";
+    let Some((out, err)) = f.sh_as_root(script) else {
+        return;
+    };
+    assert_eq!(out, "code 1\n", "{err}");
+    assert!(err.contains("`losetup` failed (exit status: 1)"), "{err}");
+    f.assert_nothing_left();
+}
+
+#[test]
 fn unmounting_a_mount_of_root_without_sudo_gives_a_hint() {
     if is_root() {
         return;
