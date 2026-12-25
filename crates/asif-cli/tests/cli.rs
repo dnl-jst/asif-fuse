@@ -2628,6 +2628,11 @@ fn has_no_core_dumps(pid: u32) -> bool {
 #[test]
 fn every_command_dumps_no_core_once_it_reads_a_passphrase() {
     use std::io::Write;
+    let own = rustix::process::getrlimit(rustix::process::Resource::Core);
+    if own.maximum == Some(0) {
+        common::skip("core dumps are off for the tests already, so nothing would be shown");
+        return;
+    }
     let d = tmp();
     let img = write_encrypted(d.path(), "e.asif", &small_image(), PASSPHRASE);
     let raw = write_image(d.path(), "s.raw", &small_raw());
@@ -2666,6 +2671,10 @@ fn every_command_dumps_no_core_once_it_reads_a_passphrase() {
         // The command waits for the end of the passphrase meanwhile, so this is no race.
         let deadline = Instant::now() + Duration::from_secs(20);
         while !has_no_core_dumps(child.id()) {
+            if child.try_wait().unwrap().is_some() {
+                let r = run_of(child.wait_with_output().unwrap());
+                panic!("{args:?}: ended before reading the passphrase: {}", r.err);
+            }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 panic!("{args:?}: core dumps are still on while the passphrase is read");

@@ -252,8 +252,10 @@ Not run yet with root; the results follow after the first run.
 
 | Test | Checks | Result |
 |---|---|---|
-| `encrypted_apfs_mounts_reads_and_writes` | `asif create --encrypt --apfs --size 300m`, `mount --experimental-write --stdin-passphrase`, the files of `a_new_apfs_volume_can_be_used` written and compared, `unmount`; then `asif check`, the counts of free blocks and `apfsck`, also with `-c` and `-w`, each against a copy of the new image; a piece of a written file is not in the image file in plain text; mounted read-only again, files and names compared | not run yet |
+| `encrypted_apfs_mounts_reads_and_writes` | `asif create --encrypt --apfs --size 300m`, `mount --experimental-write --stdin-passphrase`, the files of `a_new_apfs_volume_can_be_used` written and compared, `unmount`; then `asif check`, the counts of free blocks and `apfsck`, also with `-c` and `-w`, each against a copy of the new image, and `-c` and `-w` must exit with 0; a piece of a written file is not in the image file in plain text; mounted read-only again, files and names compared | not run yet |
 | `encrypted_mount_with_wrong_passphrase_leaves_nothing` | `mount`, `mount --experimental-write`, `attach` and `attach --experimental-write` with a wrong passphrase: exit status 1, only `IMAGE: wrong passphrase`, no loop device on the image (neither in `/sys/block/loop*/loop/backing_file` nor in `losetup --associated`), no mount, no server, no state, an empty mount directory and an unchanged image; then `attach` with the right passphrase works | not run yet |
+
+`loops_on(image)` only finds loop devices on the image file itself. A loop device on the `disk.raw` of a decrypting server would have a different backing file; the check of all loop devices on files below the directory of the test (`assert_nothing_left`) is what rules that out. The write test asserts that `apfsck -c` and `-w` exit with 0 on the written image, beyond the comparison with the original that the other tests do.
 
 ## On a Mac
 

@@ -1840,6 +1840,14 @@ fn encrypted_apfs_mounts_reads_and_writes() {
     // `asif check`, the counts of free blocks, and `apfsck` with and without `-c` and `-w`, each
     // through the decrypting server.
     f.verify_image(&original, &image);
+    // The helper only shows `-c` and `-w`; here they must be clean as well.
+    for options in [&["-c"][..], &["-w"]] {
+        let Some((code, lines)) = f.apfsck(options, &image) else {
+            common::skip("apfsck is not installed");
+            break;
+        };
+        assert_eq!(code, Some(0), "apfsck {options:?}: {lines:?}");
+    }
 
     // What was written is in the image, but not in plain text.
     let data = pseudo_random(1001, 20 * MIB);
@@ -1852,7 +1860,7 @@ fn encrypted_apfs_mounts_reads_and_writes() {
     f.mount_ok(&[], &image);
     written.verify(&f.mnt);
     written.verify_names(&f.mnt, "new");
-    f.unmount_ok();
+    assert_eq!(f.unmount_ok(), "");
 }
 
 /// The loop devices on `image` itself, by both ways of finding them.
