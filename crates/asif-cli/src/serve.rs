@@ -426,7 +426,7 @@ fn receive_keys() -> Result<Keys> {
 
 /// Make sure that no core dump can write the keys to disk: the soft and the hard limit of its
 /// size are 0, so they cannot be raised again.
-fn forbid_core_dumps() -> Result<()> {
+pub fn forbid_core_dumps() -> Result<()> {
     let none = Rlimit {
         current: Some(0),
         maximum: Some(0),

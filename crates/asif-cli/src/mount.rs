@@ -120,9 +120,8 @@ pub fn mount(
         location,
         options,
     };
-    bring_up(&host, &plan, keys.as_ref())?;
-    // The server has its own copy now.
-    drop(keys);
+    // Taken over: dropped, and so zeroed, as soon as the server has its own copy.
+    bring_up(&host, &plan, keys)?;
     if writable {
         print_error(&format!(
             "{}; writing is experimental in the APFS driver of Linux as well",
@@ -191,7 +190,7 @@ pub fn mount_args(b: Backend, dev: &Path, dir: &Path, o: &MountOpts) -> Result<V
 // ---------------------------------------------------------------- up
 
 /// Do everything that `plan` says, or nothing.
-fn bring_up(sys: &impl System, plan: &Plan, keys: Option<&Keys>) -> Result<()> {
+fn bring_up(sys: &impl System, plan: &Plan, keys: Option<Keys>) -> Result<()> {
     let backend = find_backend(sys, plan.options.writable)?;
     let mut session = Session::for_mount(
         &plan.image,
@@ -252,7 +251,7 @@ fn assemble(
     sys: &impl System,
     plan: &Plan,
     backend: Backend,
-    keys: Option<&Keys>,
+    keys: Option<Keys>,
     s: &mut Session,
 ) -> Result<()> {
     let go_on = || match sys.is_interrupted() {
@@ -263,7 +262,15 @@ fn assemble(
     sys.save(s)?;
     sys.create_dir(&s.fuse_dir)?;
 
-    let server = sys.start_server(&plan.image, &s.fuse_dir, plan.options.writable, keys)?;
+    let server = sys.start_server(
+        &plan.image,
+        &s.fuse_dir,
+        plan.options.writable,
+        keys.as_ref(),
+    );
+    // The server has its own copy now, or never gets one.
+    drop(keys);
+    let server = server?;
     (s.pid, s.start_time) = (server.pid, server.start_time);
     let table = mount_table(sys)?;
     let fuse = table.iter().rfind(|m| m.point == s.fuse_dir);
@@ -1350,7 +1357,7 @@ mod tests {
         assert_eq!(f.w().server_keys, None);
         let f = Fake::new();
         let keys = Keys::from_bytes(&[5; 52]);
-        bring_up(&f, &plan(), Some(&keys)).unwrap();
+        bring_up(&f, &plan(), Some(keys)).unwrap();
         assert_eq!(f.w().server_keys, Some(vec![5; 52]));
     }
 

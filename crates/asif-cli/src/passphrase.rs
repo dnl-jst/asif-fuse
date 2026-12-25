@@ -327,17 +327,18 @@ pub fn open(image: &Path, writable: bool, source: Source) -> Result<Image<AnySto
 }
 
 /// The keys of `image` if it is encrypted, unlocked with a passphrase from `source`, for a
-/// server that opens the image itself. `None` for a plain image, which never asks; also if the
-/// file cannot be read, as opening it later reports why.
+/// server that opens the image itself. `None` for a plain image, which never asks.
+///
+/// Before the passphrase is read, this process stops dumping core for good, so neither the
+/// passphrase nor the keys can end up in a core file.
 pub fn keys(image: &Path, source: Source) -> Result<Option<Keys>, Failure> {
-    let Ok(file) = File::open(image) else {
-        return Ok(None);
-    };
+    let file = File::open(image).map_err(|e| open_failure(image, Error::Io(e)))?;
     let header = match EncryptionHeader::read(&FileStorage::new(file)) {
         Ok(header) => header,
-        Err(Error::NotAsif | Error::Io(_)) => return Ok(None),
+        Err(Error::NotAsif) => return Ok(None),
         Err(e) => return Err(open_failure(image, e)),
     };
+    crate::serve::forbid_core_dumps()?;
     let mut unlocker = Unlocker::new(image, source);
     unlocker
         .unlock(&header)
@@ -450,6 +451,25 @@ mod tests {
         assert_eq!(typed(b"pw\x1c"), (b"pw".to_vec(), Some(End::Interrupt)));
         // Other control bytes are part of the passphrase.
         assert_eq!(typed(b"a\x1ab"), (b"a\x1ab".to_vec(), None));
+    }
+
+    #[test]
+    fn unreadable_images_are_io_failures_not_passphrase_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.asif");
+        // A directory opens, but reading it fails.
+        for (image, reason) in [
+            (&missing, "No such file"),
+            (&dir.path().to_owned(), "directory"),
+        ] {
+            let e = keys(image, Source::Stdin).err().unwrap().to_string();
+            assert!(e.contains(reason), "{e}");
+            assert!(!e.contains("passphrase"), "{e}");
+        }
+        // Plain files never ask.
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"not an image").unwrap();
+        assert!(keys(&plain, Source::Stdin).unwrap().is_none());
     }
 
     #[test]

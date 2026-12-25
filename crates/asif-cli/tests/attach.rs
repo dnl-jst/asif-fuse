@@ -3673,3 +3673,74 @@ fn a_server_whose_keys_end_early_says_so() {
         f.assert_nothing_left();
     }
 }
+
+#[test]
+fn encrypted_image_without_terminal_or_flag_names_the_flag_and_starts_nothing() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let mut c = if File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_err()
+    {
+        f.command(&["attach".as_ref(), img.as_os_str(), f.mnt.as_os_str()])
+    } else if Path::new("/usr/bin/setsid").exists() {
+        // A new session has no controlling terminal.
+        let mut c = Command::new("/usr/bin/setsid");
+        c.args(["--wait", env!("CARGO_BIN_EXE_asif"), "attach"])
+            .args([&img, &f.mnt])
+            .stdin(Stdio::null());
+        f.isolate(&mut c);
+        c
+    } else {
+        assert!(
+            std::env::var_os("ASIF_REQUIRE_TTY_TOOLS").is_none_or(|v| v != "1"),
+            "ASIF_REQUIRE_TTY_TOOLS=1, but a terminal is open and setsid is missing"
+        );
+        common::skip("a terminal is open and setsid is missing");
+        return;
+    };
+    let r = finish(&mut c);
+    assert_eq!(r.code, 1);
+    assert_eq!(r.out, "");
+    assert_eq!(
+        r.err,
+        format!(
+            "asif: {} is encrypted; give the passphrase on a terminal or with \
+             --stdin-passphrase\n",
+            img.display()
+        )
+    );
+    f.assert_nothing_left();
+    assert!(!f.state_dir().exists());
+}
+
+#[test]
+fn the_attach_command_dumps_no_core_once_it_reads_a_passphrase() {
+    let f = fixture!();
+    let img = f.encrypted_image("e.asif", &small_image());
+    let args = [
+        "attach".as_ref(),
+        "--stdin-passphrase".as_ref(),
+        img.as_os_str(),
+        f.mnt.as_os_str(),
+    ];
+    let mut c = f.command(&args);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = KillOnDrop(c.start().unwrap());
+    // It waits for the end of the passphrase meanwhile.
+    let pid = child.0.id();
+    wait_until("core dumps are off in the command", || {
+        has_no_core_dumps(pid)
+    });
+    let mut stdin = child.0.stdin.take().unwrap();
+    stdin.write_all(PASSPHRASE).unwrap();
+    drop(stdin);
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+    f.server();
+    f.assert_attached();
+    f.unmount_ok();
+}
