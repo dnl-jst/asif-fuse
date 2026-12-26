@@ -4,7 +4,7 @@ use super::{BLOCK, EncryptionHeader, Keys};
 use crate::{Error, Storage};
 use aes::Aes256;
 use aes::cipher::block_padding::NoPadding;
-use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, InnerIvInit};
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use std::io;
@@ -27,6 +27,9 @@ const SEGMENT: usize = 1 << 20;
 /// re-encrypts the whole block; such read-modify-writes of the same block are serialized, so
 /// concurrent writes to different bytes of one block keep each other's bytes.
 ///
+/// The keys are not kept as bytes but as the set-up cipher and MAC state, which are zeroed when
+/// dropped like the keys themselves.
+///
 /// # Deviation from the [`Storage`] contract
 ///
 /// The format stores whole blocks only, so the length is always a multiple of 512: a write that
@@ -40,7 +43,10 @@ pub struct EncryptedStorage<S: Storage> {
     inner: S,
     /// Where the payload starts in `inner`.
     offset: u64,
-    keys: Keys,
+    /// AES-256 with the payload key, set up once; cloned for every block.
+    cipher: Aes256,
+    /// HMAC-SHA1 keyed with the HMAC key, set up once; cloned for every IV.
+    mac: Hmac<Sha1>,
     /// Held shared by reads and writes inside the payload, exclusively by anything that changes
     /// its length.
     resize: RwLock<()>,
@@ -100,7 +106,9 @@ impl<S: Storage> EncryptedStorage<S> {
         Ok(EncryptedStorage {
             inner,
             offset,
-            keys,
+            cipher: Aes256::new(keys.aes_key().into()),
+            mac: <Hmac<Sha1> as KeyInit>::new_from_slice(keys.hmac_key())
+                .expect("HMAC takes keys of any length"),
             resize: RwLock::new(()),
             stripes: (0..STRIPES).map(|_| RwLock::new(())).collect(),
         })
@@ -115,8 +123,7 @@ impl<S: Storage> EncryptedStorage<S> {
     fn iv(&self, n: u64) -> io::Result<[u8; 16]> {
         let n = u32::try_from(n)
             .map_err(|_| invalid("encrypted payload is limited to 2^32 blocks of 512 bytes"))?;
-        let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(self.keys.hmac_key())
-            .expect("HMAC takes keys of any length");
+        let mut mac = self.mac.clone();
         mac.update(&n.to_be_bytes());
         let digest = mac.finalize().into_bytes();
         Ok(digest[..16].try_into().unwrap())
@@ -124,7 +131,7 @@ impl<S: Storage> EncryptedStorage<S> {
 
     fn encrypt(&self, n: u64, block: &mut [u8]) -> io::Result<()> {
         let iv = self.iv(n)?;
-        cbc::Encryptor::<Aes256>::new(self.keys.aes_key().into(), &iv.into())
+        cbc::Encryptor::<Aes256>::inner_iv_init(self.cipher.clone(), &iv.into())
             .encrypt_padded::<NoPadding>(block, BLOCK)
             .expect("one whole block");
         Ok(())
@@ -132,7 +139,7 @@ impl<S: Storage> EncryptedStorage<S> {
 
     fn decrypt(&self, n: u64, block: &mut [u8]) -> io::Result<()> {
         let iv = self.iv(n)?;
-        cbc::Decryptor::<Aes256>::new(self.keys.aes_key().into(), &iv.into())
+        cbc::Decryptor::<Aes256>::inner_iv_init(self.cipher.clone(), &iv.into())
             .decrypt_padded::<NoPadding>(block)
             .expect("one whole block");
         Ok(())
