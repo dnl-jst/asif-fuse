@@ -8,6 +8,7 @@ use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, InnerIvInit};
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const B: u64 = BLOCK as u64;
@@ -39,6 +40,14 @@ const SEGMENT: usize = 1 << 20;
 /// ASIF code never notices. Also unlike a file, `punch_hole` writes encrypted zeros instead of
 /// deallocating (a hole in the outer file would decrypt to garbage), and the payload can hold at
 /// most 2^32 blocks (2 TiB); accesses beyond that fail with [`io::ErrorKind::InvalidInput`].
+///
+/// Growing the payload is lazy: `set_len` beyond the end of the inner file only raises the
+/// length this storage reports, and the bytes up to it read as zeros. They are written as
+/// encrypted zeros at the next [`sync_data`](Storage::sync_data), or as the gap before a write
+/// that starts beyond the inner file's end; so after `sync_data` the inner file holds exactly
+/// what writing the zeros at once would have given. Until then the inner file is shorter than
+/// [`len`](Storage::len), and dropping this storage (or [`into_inner`](Self::into_inner))
+/// without `sync_data` leaves it as if the growth had not happened, like a crash before a sync.
 pub struct EncryptedStorage<S: Storage> {
     inner: S,
     /// Where the payload starts in `inner`.
@@ -50,6 +59,10 @@ pub struct EncryptedStorage<S: Storage> {
     /// Held shared by reads and writes inside the payload, exclusively by anything that changes
     /// its length.
     resize: RwLock<()>,
+    /// The length of the payload when it is past the end of the inner file's payload (the part
+    /// between reads as zeros and is not written yet), else 0. Changed only while `resize` is
+    /// held exclusively, read while it is held.
+    lazy_end: AtomicU64,
     /// Per-block locks, shared for reading a block, exclusive for writing it. Taken after
     /// `resize`, in ascending order.
     stripes: Box<[RwLock<()>]>,
@@ -110,11 +123,14 @@ impl<S: Storage> EncryptedStorage<S> {
             mac: <Hmac<Sha1> as KeyInit>::new_from_slice(keys.hmac_key())
                 .expect("HMAC takes keys of any length"),
             resize: RwLock::new(()),
+            lazy_end: AtomicU64::new(0),
             stripes: (0..STRIPES).map(|_| RwLock::new(())).collect(),
         })
     }
 
-    /// The outer storage, header included.
+    /// The outer storage, header included. Space grown into since the last
+    /// [`sync_data`](Storage::sync_data) is not written: the inner file ends where it did before
+    /// the growth.
     pub fn into_inner(self) -> S {
         self.inner
     }
@@ -155,6 +171,21 @@ impl<S: Storage> EncryptedStorage<S> {
                 format!("encrypted image is {len} bytes long: not the header and whole blocks"),
             )),
         }
+    }
+
+    /// The length of the payload: that of the inner file, or the lazy length past it. The caller
+    /// holds `resize`; `materialized` is [`payload_len`](Self::payload_len).
+    fn logical_len(&self, materialized: u64) -> u64 {
+        materialized.max(self.lazy_end.load(Ordering::Relaxed))
+    }
+
+    /// Forget the lazy length if the inner file reaches it. The caller holds `resize`
+    /// exclusively.
+    fn settle_lazy_end(&self) -> io::Result<()> {
+        if self.lazy_end.load(Ordering::Relaxed) <= self.payload_len()? {
+            self.lazy_end.store(0, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn shared(&self) -> RwLockReadGuard<'_, ()> {
@@ -307,7 +338,8 @@ impl<S: Storage> EncryptedStorage<S> {
 
 impl<S: Storage> Storage for EncryptedStorage<S> {
     fn len(&self) -> io::Result<u64> {
-        self.payload_len()
+        let _resize = self.shared();
+        Ok(self.logical_len(self.payload_len()?))
     }
 
     fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -316,9 +348,17 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
         }
         let end = range_end(off, buf.len())?;
         let _resize = self.shared();
-        if end > self.payload_len()? {
+        let materialized = self.payload_len()?;
+        if end > self.logical_len(materialized) {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        // What lies past the inner file is not written yet: zeros.
+        let (buf, lazy) = buf.split_at_mut((materialized.clamp(off, end) - off) as usize);
+        lazy.fill(0);
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = off + buf.len() as u64;
         let (first, last) = (off / B, (end - 1) / B);
         let _locks = self.lock_read(first, last);
         let mut n = first;
@@ -360,35 +400,54 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
                 return self.write_blocks(buf, off, len);
             }
         }
-        // Past the end: alone, fill the gap with encrypted zeros, then write.
+        // Past the end of the inner file: alone, fill the gap with encrypted zeros, then write.
         let _resize = self.exclusive();
         let mut len = self.payload_len()?;
         let gap_end = off / B * B;
-        if gap_end > len {
-            self.write_zeros(len, gap_end, len)?;
-            len = gap_end;
-        }
-        self.write_blocks(buf, off, len)
+        let result = (|| {
+            if gap_end > len {
+                self.write_zeros(len, gap_end, len)?;
+                len = gap_end;
+            }
+            self.write_blocks(buf, off, len)
+        })();
+        // The write's own error comes first.
+        let settled = self.settle_lazy_end();
+        result.and(settled)
     }
 
     fn set_len(&self, new: u64) -> io::Result<()> {
         let new = round_up(new)?;
         let _resize = self.exclusive();
-        let len = self.payload_len()?;
-        if new < len {
-            self.inner.set_len(self.offset + new)
+        let materialized = self.payload_len()?;
+        if new < materialized {
+            self.inner.set_len(self.offset + new)?;
+            self.lazy_end.store(0, Ordering::Relaxed);
         } else {
-            self.write_zeros(len, new, len)
+            // Nothing is written: the zeros follow at the next `sync_data`.
+            let lazy = if new > materialized { new } else { 0 };
+            self.lazy_end.store(lazy, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     fn sync_data(&self) -> io::Result<()> {
+        {
+            let _resize = self.exclusive();
+            let materialized = self.payload_len()?;
+            let lazy = self.lazy_end.load(Ordering::Relaxed);
+            if lazy > materialized {
+                self.write_zeros(materialized, lazy, materialized)?;
+            }
+            self.lazy_end.store(0, Ordering::Relaxed);
+        }
         self.inner.sync_data()
     }
 
     fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
         let _resize = self.shared();
         let size = self.payload_len()?;
+        // Only below the end of the inner file: the lazy part is zeros already.
         self.write_zeros(off, off.saturating_add(len).min(size), size)
     }
 }
@@ -398,26 +457,45 @@ mod tests {
     use super::*;
     use crate::encrypted::keys::{new_header_with, tests::fixed_secrets};
     use proptest::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     const OFFSET: usize = 0x4000;
 
-    /// In-memory storage; clones share the bytes.
+    /// In-memory storage; clones share the bytes, the count of bytes written and the limit.
     #[derive(Clone, Default)]
-    struct Mem(Arc<Mutex<Vec<u8>>>);
+    struct Mem {
+        data: Arc<Mutex<Vec<u8>>>,
+        /// Bytes passed to `write_all_at`, summed.
+        written: Arc<AtomicU64>,
+        /// If not 0: writes that end past this outer offset store the part before it, then fail
+        /// with `StorageFull`.
+        full_at: Arc<AtomicU64>,
+    }
 
     impl Mem {
+        fn new(bytes: Vec<u8>) -> Mem {
+            Mem {
+                data: Arc::new(Mutex::new(bytes)),
+                ..Mem::default()
+            }
+        }
+
         fn bytes(&self) -> Vec<u8> {
-            self.0.lock().unwrap().clone()
+            self.data.lock().unwrap().clone()
+        }
+
+        fn written(&self) -> u64 {
+            self.written.load(Ordering::Relaxed)
         }
     }
 
     impl Storage for Mem {
         fn len(&self) -> io::Result<u64> {
-            Ok(self.0.lock().unwrap().len() as u64)
+            Ok(self.data.lock().unwrap().len() as u64)
         }
         fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
-            let d = self.0.lock().unwrap();
+            let d = self.data.lock().unwrap();
             let off = off as usize;
             let src = d
                 .get(off..off + buf.len())
@@ -426,23 +504,35 @@ mod tests {
             Ok(())
         }
         fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
-            let mut d = self.0.lock().unwrap();
-            let (off, end) = (off as usize, off as usize + buf.len());
+            self.written.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            let mut d = self.data.lock().unwrap();
+            let full_at = self.full_at.load(Ordering::Relaxed) as usize;
+            let (off, mut end) = (off as usize, off as usize + buf.len());
+            let full = full_at != 0 && end > full_at;
+            if full {
+                if off >= full_at {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                end = full_at;
+            }
             if d.len() < end {
                 d.resize(end, 0);
             }
-            d[off..end].copy_from_slice(buf);
+            d[off..end].copy_from_slice(&buf[..end - off]);
+            if full {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             Ok(())
         }
         fn set_len(&self, len: u64) -> io::Result<()> {
-            self.0.lock().unwrap().resize(len as usize, 0);
+            self.data.lock().unwrap().resize(len as usize, 0);
             Ok(())
         }
         fn sync_data(&self) -> io::Result<()> {
             Ok(())
         }
         fn punch_hole(&self, off: u64, len: u64) -> io::Result<()> {
-            let mut d = self.0.lock().unwrap();
+            let mut d = self.data.lock().unwrap();
             let end = (off + len).min(d.len() as u64) as usize;
             if (off as usize) < end {
                 d[off as usize..end].fill(0);
@@ -462,11 +552,17 @@ mod tests {
         let (header, keys) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
         let mut raw = header.serialize();
         raw.resize(OFFSET + payload, 0);
-        let mem = Mem(Arc::new(Mutex::new(raw)));
+        let mem = Mem::new(raw);
         (
             EncryptedStorage::new(mem.clone(), &header, keys).unwrap(),
             mem,
         )
+    }
+
+    /// A new encrypted storage over the bytes of `mem`, as after reopening the image.
+    fn reopen(mem: &Mem) -> EncryptedStorage<Mem> {
+        let (header, keys) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
+        EncryptedStorage::new(mem.clone(), &header, keys).unwrap()
     }
 
     fn read(s: &impl Storage, off: u64, len: usize) -> Vec<u8> {
@@ -491,6 +587,7 @@ mod tests {
         SetLen(u64),
         Punch { off: u64, len: u64 },
         Read { off: u64, len: usize },
+        Sync,
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -501,6 +598,7 @@ mod tests {
             1 => (0..3 * MIB + 4096).prop_map(Op::SetLen),
             1 => (0..3 * MIB, 0..200_000u64).prop_map(|(off, len)| Op::Punch { off, len }),
             3 => (0..3 * MIB + 70_000, 0..70_000usize).prop_map(|(off, len)| Op::Read { off, len }),
+            1 => Just(Op::Sync),
         ]
     }
 
@@ -513,7 +611,7 @@ mod tests {
 
         #[test]
         fn decrypted_view_matches_a_plain_model(ops in prop::collection::vec(op(), 1..16)) {
-            let (s, _) = empty();
+            let (s, mem) = empty();
             let mut model: Vec<u8> = Vec::new();
             for op in ops {
                 match op {
@@ -548,6 +646,10 @@ mod tests {
                             prop_assert!(b == model[off as usize..end], "read {off} +{len}");
                         }
                     }
+                    Op::Sync => {
+                        s.sync_data().unwrap();
+                        prop_assert!(read(&reopen(&mem), 0, model.len()) == model);
+                    }
                 }
                 prop_assert_eq!(s.len().unwrap(), model.len() as u64);
             }
@@ -571,6 +673,7 @@ mod tests {
         let (s, mem) = empty();
         s.set_len(4096).unwrap();
         assert_eq!(s.len().unwrap(), 4096);
+        s.sync_data().unwrap();
         assert_eq!(mem.bytes().len(), OFFSET + 4096);
         assert_eq!(read(&s, 0, 4096), vec![0; 4096]);
         // Stored as ciphertext: zeros in the outer file would decrypt to garbage.
@@ -620,7 +723,7 @@ mod tests {
         let (header, _) = new_header_with(b"pw", 1000, fixed_secrets()).unwrap();
         for len in [OFFSET + 100, OFFSET - 512, 0] {
             let keys = Keys::from_bytes(&[7; 52]);
-            let mem = Mem(Arc::new(Mutex::new(vec![0; len])));
+            let mem = Mem::new(vec![0; len]);
             let r = EncryptedStorage::new(mem, &header, keys);
             assert!(matches!(r, Err(Error::Corrupt(_))), "length {len}");
         }
@@ -771,7 +874,7 @@ mod tests {
         s.write_all_at(&[], 5000).unwrap();
         assert_eq!(s.len().unwrap(), 1024);
         // Changed under it to a length that is not whole blocks.
-        mem.0.lock().unwrap().truncate(OFFSET + 1000);
+        mem.data.lock().unwrap().truncate(OFFSET + 1000);
         assert_eq!(s.len().unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(s.into_inner().bytes().len(), OFFSET + 1000);
     }
@@ -790,5 +893,81 @@ mod tests {
         model.extend_from_slice(&data);
         model[511..511 + over.len()].copy_from_slice(&over);
         assert!(read(&s, 0, model.len()) == model);
+    }
+
+    #[test]
+    fn growing_set_len_writes_nothing_until_sync() {
+        let (s, mem) = empty();
+        s.set_len(1 << 20).unwrap();
+        assert_eq!(s.len().unwrap(), 1 << 20);
+        assert_eq!(mem.bytes().len(), OFFSET);
+        assert_eq!(read(&s, 4096, 8192), vec![0; 8192]);
+        s.sync_data().unwrap();
+        assert_eq!(mem.bytes().len(), OFFSET + (1 << 20));
+        // The same bytes as zeros written explicitly.
+        let (eager, eager_mem) = empty();
+        eager.write_all_at(&vec![0; 1 << 20], 0).unwrap();
+        assert!(mem.bytes() == eager_mem.bytes());
+        assert_eq!(read(&reopen(&mem), 0, 1 << 20), vec![0; 1 << 20]);
+    }
+
+    #[test]
+    fn new_space_is_encrypted_once() {
+        let (s, mem) = empty();
+        s.set_len(1 << 20).unwrap();
+        s.write_all_at(&pattern(1 << 20, 3), 0).unwrap();
+        s.sync_data().unwrap();
+        assert_eq!(mem.written(), 1 << 20);
+    }
+
+    #[test]
+    fn write_after_a_gap_in_the_lazy_range() {
+        let (s, mem) = empty();
+        s.set_len(1 << 20).unwrap();
+        s.write_all_at(b"xyz", 512 * 1024 + 7).unwrap();
+        let mut model = vec![0; 1 << 20];
+        model[512 * 1024 + 7..512 * 1024 + 10].copy_from_slice(b"xyz");
+        assert!(read(&s, 0, 1 << 20) == model);
+        s.sync_data().unwrap();
+        assert!(read(&reopen(&mem), 0, 1 << 20) == model);
+    }
+
+    #[test]
+    fn shrinking_inside_the_lazy_range() {
+        let (s, mem) = empty();
+        s.set_len(1 << 20).unwrap();
+        s.write_all_at(&[0xAB; 4096], 0).unwrap();
+        s.set_len(8192).unwrap();
+        assert_eq!(s.len().unwrap(), 8192);
+        assert_eq!(read(&s, 4096, 4096), vec![0; 4096]);
+        s.punch_hole(4096, 1 << 20).unwrap();
+        assert_eq!(mem.bytes().len(), OFFSET + 4096);
+        s.sync_data().unwrap();
+        assert_eq!(mem.bytes().len(), OFFSET + 8192);
+        assert_eq!(read(&reopen(&mem), 0, 4096), vec![0xAB; 4096]);
+    }
+
+    #[test]
+    fn a_drop_without_sync_leaves_the_file_as_before_the_growth() {
+        let (s, mem) = with_payload(0);
+        s.write_all_at(&[1; 1024], 0).unwrap();
+        s.set_len(1 << 20).unwrap();
+        drop(s);
+        assert_eq!(mem.bytes().len(), OFFSET + 1024);
+        assert_eq!(reopen(&mem).len().unwrap(), 1024);
+    }
+
+    #[test]
+    fn sync_failure_is_reported() {
+        let (s, mem) = empty();
+        s.set_len(1 << 20).unwrap();
+        mem.full_at.store((OFFSET + 4096) as u64, Ordering::Relaxed);
+        let e = s.sync_data().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        mem.full_at.store(0, Ordering::Relaxed);
+        let again = reopen(&mem);
+        let len = again.len().unwrap();
+        assert_eq!(len % B, 0);
+        assert!(read(&again, 0, len as usize).iter().all(|&x| x == 0));
     }
 }
