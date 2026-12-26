@@ -410,8 +410,11 @@ passed, 1 failed). These runs were before the encrypted images were added.
 With the encrypted images (2026-12-25, `macos-26` runner, commit 6318889): run 51850884412
 passed, "12 images: 102 passed, 0 failed" on macOS. `asif to-raw` of Apple's two encrypted
 images was identical to Apple's conversion, and all five encrypted images from Linux were
-reported as encrypted and had the expected content. The control test with `corrupt=true` has
-not been run again since the encrypted images were added.
+reported as encrypted and had the expected content. The run after the merge into `main`
+(51864243317, commit a3021a0) passed the same way. The control test, run 51864430475 with
+`corrupt=true` at commit a3021a0, failed as it must: create and Linux passed, verify found both
+`linux-blank` and `linux-enc-blank` with "content is 31e71a…, expected d0af72…" (100 passed,
+2 failed).
 
 ## More tests without root (Task 11)
 
