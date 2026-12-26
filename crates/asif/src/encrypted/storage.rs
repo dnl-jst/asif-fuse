@@ -9,7 +9,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const B: u64 = BLOCK as u64;
 /// Block numbers go into the IV as 32 bits: the payload holds at most 2^32 blocks (2 TiB).
@@ -52,6 +52,9 @@ const MAX_THREADS: usize = 4;
 /// what writing the zeros at once would have given. Until then the inner file is shorter than
 /// [`len`](Storage::len), and dropping this storage (or [`into_inner`](Self::into_inner))
 /// without `sync_data` leaves it as if the growth had not happened, like a crash before a sync.
+///
+/// A write that ends past the inner file's end holds the resize lock exclusively until all of it
+/// is stored, so reads of existing data wait for writes into new space.
 pub struct EncryptedStorage<S: Storage> {
     inner: S,
     /// Where the payload starts in `inner`.
@@ -64,8 +67,9 @@ pub struct EncryptedStorage<S: Storage> {
     /// its length.
     resize: RwLock<()>,
     /// The length of the payload when it is past the end of the inner file's payload (the part
-    /// between reads as zeros and is not written yet), else 0. Changed only while `resize` is
-    /// held exclusively, read while it is held.
+    /// between reads as zeros and is not written yet), else 0 or a length the inner file has
+    /// reached, which means the same. Changed only while `resize` is held exclusively, read
+    /// while it is held.
     lazy_end: AtomicU64,
     /// Per-block locks, shared for reading a block, exclusive for writing it. Taken after
     /// `resize`, in ascending order.
@@ -212,33 +216,63 @@ impl<S: Storage> EncryptedStorage<S> {
         {
             return Err(too_many_blocks());
         }
+        // Too short to split: decided before asking for the number of CPUs, which is not cached
+        // and costs far more than one block.
+        let threads = if run.len() < 2 * PARALLEL_MIN {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_THREADS)
+                .min(run.len() / PARALLEL_MIN)
+        };
+        self.crypt_run_with(first, run, encrypt, threads, |_| true)
+    }
+
+    /// [`crypt_run`](Self::crypt_run) in up to `threads` contiguous parts, each on a thread of
+    /// its own. A part whose thread the OS refuses, or `may_spawn` does (given the part's
+    /// number; for tests), is done on the calling thread: a panic here would poison the image's
+    /// locks.
+    fn crypt_run_with(
+        &self,
+        first: u64,
+        run: &mut [u8],
+        encrypt: bool,
+        threads: usize,
+        may_spawn: impl Fn(usize) -> bool,
+    ) -> io::Result<()> {
         // Borrowed on their own: the threads must not need `S` to be `Sync`.
         let (cipher, mac) = (&self.cipher, &self.mac);
-        // Too short to split: done before asking for the number of CPUs, which is not cached and
-        // costs far more than one block.
-        if run.len() < 2 * PARALLEL_MIN {
+        if threads <= 1 {
             return crypt_blocks(cipher, mac, first, run, encrypt);
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(MAX_THREADS)
-            .min(run.len() / PARALLEL_MIN);
-        if threads == 1 {
-            return crypt_blocks(cipher, mac, first, run, encrypt);
-        }
-        let per_part = blocks.div_ceil(threads);
+        let per_part = (run.len() / BLOCK).div_ceil(threads);
+        // In mutexes, never contended: a part must still be at hand if its spawn fails, which
+        // drops the closure that was given to the thread.
+        let parts: Vec<_> = run.chunks_mut(per_part * BLOCK).map(Mutex::new).collect();
         std::thread::scope(|scope| {
-            let parts: Vec<_> = run
-                .chunks_mut(per_part * BLOCK)
-                .enumerate()
-                .map(|(i, part)| {
-                    let first = first + (i * per_part) as u64;
-                    scope.spawn(move || crypt_blocks(cipher, mac, first, part, encrypt))
-                })
-                .collect();
-            parts.into_iter().try_for_each(|part| {
-                part.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            let mut handles = Vec::with_capacity(parts.len());
+            let mut result = Ok(());
+            for (i, part) in parts.iter().enumerate() {
+                let first = first + (i * per_part) as u64;
+                let job = move || {
+                    let mut part = part.lock().unwrap_or_else(PoisonError::into_inner);
+                    crypt_blocks(cipher, mac, first, &mut part, encrypt)
+                };
+                let spawned = may_spawn(i)
+                    .then(|| std::thread::Builder::new().spawn_scoped(scope, job).ok())
+                    .flatten();
+                match spawned {
+                    Some(handle) => handles.push(handle),
+                    None => result = result.and(job()),
+                }
+            }
+            handles.into_iter().fold(result, |result, handle| {
+                result.and(
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                )
             })
         })
     }
@@ -489,9 +523,10 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
             }
             self.write_blocks(buf, off, len)
         })();
-        // The write's own error comes first.
-        let settled = self.settle_lazy_end();
-        result.and(settled)
+        // Only tidying up: a lazy length the inner file has reached counts like 0, so failing
+        // here must not turn a write that is stored into an error.
+        let _ = self.settle_lazy_end();
+        result
     }
 
     fn set_len(&self, new: u64) -> io::Result<()> {
@@ -535,8 +570,9 @@ mod tests {
     use super::*;
     use crate::encrypted::keys::{new_header_with, tests::fixed_secrets};
     use proptest::prelude::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
 
     const OFFSET: usize = 0x4000;
 
@@ -549,6 +585,8 @@ mod tests {
         /// If not 0: writes that end past this outer offset store the part before it, then fail
         /// with `StorageFull`.
         full_at: Arc<AtomicU64>,
+        /// If set: `len` fails once something has been written.
+        len_fails_after_write: Arc<AtomicBool>,
     }
 
     impl Mem {
@@ -570,6 +608,9 @@ mod tests {
 
     impl Storage for Mem {
         fn len(&self) -> io::Result<u64> {
+            if self.len_fails_after_write.load(Ordering::Relaxed) && self.written() > 0 {
+                return Err(io::Error::other("len fails"));
+            }
             Ok(self.data.lock().unwrap().len() as u64)
         }
         fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -921,21 +962,71 @@ mod tests {
         assert!(zeros.iter().all(|&x| x == 0));
     }
 
+    /// `plain`, the blocks from `first` on, encrypted one block after the other.
+    fn serially_encrypted(s: &EncryptedStorage<Mem>, first: u64, plain: &[u8]) -> Vec<u8> {
+        let mut out = plain.to_vec();
+        for (i, b) in out.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+            s.encrypt(first + i as u64, b).unwrap();
+        }
+        out
+    }
+
     #[test]
     fn parallel_and_serial_crypto_agree() {
         let (s, _) = empty();
-        for (first, blocks) in [(0, 1), (5, 127), (0, 128), (3, 129), (1000, 2051)] {
+        // From this many blocks on a run is split (if there is more than one CPU).
+        let split = 2 * PARALLEL_MIN / BLOCK;
+        let odd = MAX_THREADS * PARALLEL_MIN / BLOCK * 2 + 3;
+        for (first, blocks) in [
+            (0, 1),
+            (0, split - 1),
+            (0, split),
+            (0, split + 1),
+            (7, split),
+            (1000, odd),
+        ] {
             let plain = pattern(blocks * BLOCK, first as u8);
-            let mut serial = plain.clone();
-            for (i, b) in serial.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-                s.encrypt(first + i as u64, b).unwrap();
-            }
+            let serial = serially_encrypted(&s, first, &plain);
             let mut parallel = plain.clone();
             s.crypt_run(first, &mut parallel, true).unwrap();
             assert!(serial == parallel, "encrypt {first} +{blocks}");
             s.crypt_run(first, &mut parallel, false).unwrap();
             assert!(parallel == plain, "decrypt {first} +{blocks}");
         }
+    }
+
+    #[test]
+    fn every_split_gives_the_serial_bytes_also_without_threads() {
+        let (s, _) = empty();
+        // Which parts get a thread: all, none, every other one.
+        let spawns: [fn(usize) -> bool; 3] = [|_| true, |_| false, |i| i % 2 == 1];
+        for threads in [2, 3, 4] {
+            // Parts of unequal length, and fewer blocks than threads.
+            for blocks in [1, 10, 513, 1025] {
+                for (which, may_spawn) in spawns.iter().enumerate() {
+                    let case = format!("{threads} threads, {blocks} blocks, spawns {which}");
+                    let plain = pattern(blocks * BLOCK, threads as u8);
+                    let serial = serially_encrypted(&s, 5, &plain);
+                    let mut split = plain.clone();
+                    s.crypt_run_with(5, &mut split, true, threads, may_spawn)
+                        .unwrap();
+                    assert!(serial == split, "encrypt: {case}");
+                    s.crypt_run_with(5, &mut split, false, threads, may_spawn)
+                        .unwrap();
+                    assert!(split == plain, "decrypt: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_write_succeeds_even_if_tidying_up_fails() {
+        let (s, mem) = empty();
+        mem.len_fails_after_write.store(true, Ordering::Relaxed);
+        s.write_all_at(&[7; BLOCK], 0).unwrap();
+        mem.len_fails_after_write.store(false, Ordering::Relaxed);
+        assert_eq!(s.len().unwrap(), B);
+        assert_eq!(read(&s, 0, BLOCK), [7; BLOCK]);
     }
 
     #[test]
