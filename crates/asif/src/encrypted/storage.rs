@@ -212,13 +212,17 @@ impl<S: Storage> EncryptedStorage<S> {
         {
             return Err(too_many_blocks());
         }
+        // Borrowed on their own: the threads must not need `S` to be `Sync`.
+        let (cipher, mac) = (&self.cipher, &self.mac);
+        // Too short to split: done before asking for the number of CPUs, which is not cached and
+        // costs far more than one block.
+        if run.len() < 2 * PARALLEL_MIN {
+            return crypt_blocks(cipher, mac, first, run, encrypt);
+        }
         let threads = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(MAX_THREADS)
-            .min(run.len() / PARALLEL_MIN)
-            .max(1);
-        // Borrowed on their own: the threads must not need `S` to be `Sync`.
-        let (cipher, mac) = (&self.cipher, &self.mac);
+            .min(run.len() / PARALLEL_MIN);
         if threads == 1 {
             return crypt_blocks(cipher, mac, first, run, encrypt);
         }
