@@ -367,7 +367,8 @@ What is known:
   (btrfs, ZFS) that write usually fails too when the disk is full, and then the encrypted
   image refuses further changes where a plain one would have waited for space. The same
   happens if the disk is full when an encrypted image saves: the zeros for its new space are
-  only written then. The file keeps its last saved state.
+  only written then. The tables in the file stay as last saved, so newly allocated data is not
+  in it; changes to existing data may already be. Check the image.
 
 ## Owners
 

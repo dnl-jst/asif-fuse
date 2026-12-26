@@ -571,13 +571,14 @@ package container was statically linked.
 ## Performance
 
 Speed of plain and encrypted images, measured on 2026-12-26 before and after three changes to
-encrypted images: the keys are set up once per image, the zeros of new encrypted space are written
-only once (at the next sync), and the crypto of runs of 256 KiB and more is spread over up to four
-threads (at least 128 KiB each; shorter runs stay serial). "Before" is commit `3ea8307`.
+encrypted images: the keys are set up once per image, new encrypted space is no longer written
+twice, and the crypto of runs of 256 KiB and more is spread over up to
+four threads (at least 128 KiB each; shorter runs stay serial). "Before" is commit `3ea8307`.
 
 **Machine:** i5-1235U (2 P + 8 E cores), NVMe with LUKS and btrfs, Linux 7.4.0-5-cachyos.
 **Method:** 2 GiB of random data, warm page cache, release build, median of three rounds.
-`scripts/bench.sh` runs every case except `mount` (without root; its header explains how):
+`scripts/bench.sh` runs every case except `mount`; the script needs no root, and its header
+explains how to use it:
 
 ```sh
 cargo build --release --locked
@@ -601,7 +602,8 @@ Before:
 | `mount`, read | 2830–3060 | 1370–1450 |
 
 The `mount` numbers come from a script outside the repository that runs as root, with
-linux-apfs-rw built from master `9b5630a`, since 0.3.22 does not build on kernel 7.4.
+linux-apfs-rw built from master `9b5630a`, since 0.3.22 does not build on kernel 7.4. They come
+from two rounds, not three, shown as a range (both plain writes were about 312).
 
 After (`attach`, read: `dd` with blocks of 1 MiB and of 128 KiB):
 
@@ -636,6 +638,7 @@ just not (2.7 times).
 
 **A full disk and the deferred zeros.** Because the zeros of new space in an encrypted image are
 written at the next sync, a disk that is full at that moment makes the flush fail, which poisons
-the image: the server accepts no more writes, and the file keeps its last synced state. Before,
-only the one write that grew the file failed. Data writes themselves still fail with "no room" as
-before.
+the image: the server accepts no more writes. The tables in the file stay as last synced, so
+newly allocated data is not in it; changes to existing data may already be. Check the image.
+Before, only the one write that grew the file failed. Data writes themselves still fail with "no
+room" as before.
