@@ -18,6 +18,10 @@ const MAX_BLOCKS: u64 = 1 << 32;
 const STRIPES: usize = 64;
 /// Most bytes encrypted and written in one call to the inner storage.
 const SEGMENT: usize = 1 << 20;
+/// Bytes of a run of blocks each thread gets at least; a run below twice this is done in place.
+const PARALLEL_MIN: usize = 128 * 1024;
+/// Most threads one run is spread over.
+const MAX_THREADS: usize = 4;
 
 /// The payload of an encrypted image, decrypted: a [`Storage`] whose bytes are the ASIF file
 /// inside the container. Reads decrypt, writes encrypt; the header is never written.
@@ -72,13 +76,60 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
 }
 
+fn too_many_blocks() -> io::Error {
+    invalid("encrypted payload is limited to 2^32 blocks of 512 bytes")
+}
+
+/// The IV of block `n`.
+fn block_iv(mac: &Hmac<Sha1>, n: u64) -> io::Result<[u8; 16]> {
+    let n = u32::try_from(n).map_err(|_| too_many_blocks())?;
+    let mut mac = mac.clone();
+    mac.update(&n.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    Ok(digest[..16].try_into().unwrap())
+}
+
+/// Encrypt or decrypt block `n` in place.
+fn crypt_block(
+    cipher: &Aes256,
+    mac: &Hmac<Sha1>,
+    n: u64,
+    block: &mut [u8],
+    encrypt: bool,
+) -> io::Result<()> {
+    let iv = block_iv(mac, n)?;
+    let cipher = cipher.clone();
+    if encrypt {
+        cbc::Encryptor::<Aes256>::inner_iv_init(cipher, &iv.into())
+            .encrypt_padded::<NoPadding>(block, BLOCK)
+            .expect("one whole block");
+    } else {
+        cbc::Decryptor::<Aes256>::inner_iv_init(cipher, &iv.into())
+            .decrypt_padded::<NoPadding>(block)
+            .expect("one whole block");
+    }
+    Ok(())
+}
+
+/// [`crypt_block`] for each block of `run`, whole blocks of which the first is block `first`.
+fn crypt_blocks(
+    cipher: &Aes256,
+    mac: &Hmac<Sha1>,
+    first: u64,
+    run: &mut [u8],
+    encrypt: bool,
+) -> io::Result<()> {
+    for (i, block) in run.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+        crypt_block(cipher, mac, first + i as u64, block, encrypt)?;
+    }
+    Ok(())
+}
+
 /// `n` rounded up to whole blocks.
 fn round_up(n: u64) -> io::Result<u64> {
     let blocks = n.div_ceil(B);
     if blocks > MAX_BLOCKS {
-        return Err(invalid(
-            "encrypted payload is limited to 2^32 blocks of 512 bytes",
-        ));
+        return Err(too_many_blocks());
     }
     Ok(blocks * B)
 }
@@ -136,29 +187,56 @@ impl<S: Storage> EncryptedStorage<S> {
     }
 
     /// The IV of block `n`.
+    #[cfg(test)]
     fn iv(&self, n: u64) -> io::Result<[u8; 16]> {
-        let n = u32::try_from(n)
-            .map_err(|_| invalid("encrypted payload is limited to 2^32 blocks of 512 bytes"))?;
-        let mut mac = self.mac.clone();
-        mac.update(&n.to_be_bytes());
-        let digest = mac.finalize().into_bytes();
-        Ok(digest[..16].try_into().unwrap())
+        block_iv(&self.mac, n)
     }
 
+    #[cfg(test)]
     fn encrypt(&self, n: u64, block: &mut [u8]) -> io::Result<()> {
-        let iv = self.iv(n)?;
-        cbc::Encryptor::<Aes256>::inner_iv_init(self.cipher.clone(), &iv.into())
-            .encrypt_padded::<NoPadding>(block, BLOCK)
-            .expect("one whole block");
-        Ok(())
+        crypt_block(&self.cipher, &self.mac, n, block, true)
     }
 
     fn decrypt(&self, n: u64, block: &mut [u8]) -> io::Result<()> {
-        let iv = self.iv(n)?;
-        cbc::Decryptor::<Aes256>::inner_iv_init(self.cipher.clone(), &iv.into())
-            .decrypt_padded::<NoPadding>(block)
-            .expect("one whole block");
-        Ok(())
+        crypt_block(&self.cipher, &self.mac, n, block, false)
+    }
+
+    /// Encrypt or decrypt `run`, whole blocks of which the first is block `first`, in place. A
+    /// large run is split over up to [`MAX_THREADS`] threads; every block is independent.
+    fn crypt_run(&self, first: u64, run: &mut [u8], encrypt: bool) -> io::Result<()> {
+        debug_assert!(run.len().is_multiple_of(BLOCK));
+        let blocks = run.len() / BLOCK;
+        if first
+            .checked_add(blocks as u64)
+            .is_none_or(|end| end > MAX_BLOCKS)
+        {
+            return Err(too_many_blocks());
+        }
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_THREADS)
+            .min(run.len() / PARALLEL_MIN)
+            .max(1);
+        // Borrowed on their own: the threads must not need `S` to be `Sync`.
+        let (cipher, mac) = (&self.cipher, &self.mac);
+        if threads == 1 {
+            return crypt_blocks(cipher, mac, first, run, encrypt);
+        }
+        let per_part = blocks.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = run
+                .chunks_mut(per_part * BLOCK)
+                .enumerate()
+                .map(|(i, part)| {
+                    let first = first + (i * per_part) as u64;
+                    scope.spawn(move || crypt_blocks(cipher, mac, first, part, encrypt))
+                })
+                .collect();
+            parts.into_iter().try_for_each(|part| {
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })
     }
 
     /// Length of the payload, checked to be whole blocks.
@@ -287,9 +365,7 @@ impl<S: Storage> EncryptedStorage<S> {
                 self.plain_block(&old, n, count as usize - 1, &mut segment[tail..])?;
             }
             segment[head..head + take].copy_from_slice(&buf[done..done + take]);
-            for (i, block) in segment.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-                self.encrypt(n + i as u64, block)?;
-            }
+            self.crypt_run(n, &mut segment, true)?;
             if let Err(e) = self.inner.write_all_at(&segment, self.offset + start) {
                 let grew = start + segment.len() as u64 > len;
                 return Err(self.undo(e, start, &old, grew.then_some(len)));
@@ -370,9 +446,7 @@ impl<S: Storage> Storage for EncryptedStorage<S> {
                 // A run of whole blocks: decrypt in place.
                 let run = &mut buf[done..done + rest / BLOCK * BLOCK];
                 self.inner.read_exact_at(run, self.offset + n * B)?;
-                for (i, block) in run.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-                    self.decrypt(n + i as u64, block)?;
-                }
+                self.crypt_run(n, run, false)?;
                 done += run.len();
                 n += (run.len() / BLOCK) as u64;
             } else {
@@ -841,6 +915,23 @@ mod tests {
         let mut zeros = first.clone();
         zeros[BLOCK + 200..BLOCK + 203].fill(0);
         assert!(zeros.iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn parallel_and_serial_crypto_agree() {
+        let (s, _) = empty();
+        for (first, blocks) in [(0, 1), (5, 127), (0, 128), (3, 129), (1000, 2051)] {
+            let plain = pattern(blocks * BLOCK, first as u8);
+            let mut serial = plain.clone();
+            for (i, b) in serial.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+                s.encrypt(first + i as u64, b).unwrap();
+            }
+            let mut parallel = plain.clone();
+            s.crypt_run(first, &mut parallel, true).unwrap();
+            assert!(serial == parallel, "encrypt {first} +{blocks}");
+            s.crypt_run(first, &mut parallel, false).unwrap();
+            assert!(parallel == plain, "decrypt {first} +{blocks}");
+        }
     }
 
     #[test]
