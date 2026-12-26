@@ -1,6 +1,6 @@
 # Faster encrypted images — design
 
-Status: draft, 2026-12-26.
+Status: approved on 2026-12-26.
 
 ## Why
 
