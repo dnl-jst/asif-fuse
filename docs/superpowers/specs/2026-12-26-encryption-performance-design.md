@@ -76,6 +76,9 @@ for the torn-block protection and the I/O stay as they are; only the encrypt and
 run in parallel. Measured in isolation with today's per-block code: 1 → 4 → 8 threads give
 390 → 1550 → 3000 MB/s for encryption and 715 → 2750 → 5000 MB/s for decryption.
 
+Chosen, after measuring: runs of at least 256 KiB are split, with at least 128 KiB per thread,
+on up to 4 threads (8 was not faster).
+
 ## Tests
 
 - The existing tests of `EncryptedStorage` (model property test, concurrency, torn blocks,

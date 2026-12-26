@@ -19,12 +19,7 @@ workflow refuses the tag otherwise and uses the text of the entry as the release
 - The passphrase is asked for on the terminal, or read from standard input with
   `--stdin-passphrase`.
 - The round trip in CI includes encrypted images.
-
-### Changed
-
-- Encrypted images are faster: in one session on a laptop, `from-raw --encrypt` went from 229 to
-  854 MB/s, writing into a new image through `attach` from 240 to 652 MB/s, `to-raw` from 832 to
-  1340 MB/s and reading through `attach` from about 1250 to 1790–2260 MB/s. See
+- The crypto of large reads and writes runs on several cores; for measured speeds see
   [docs/testing.md](docs/testing.md#performance).
 
 ## [0.1.0] - 2026-12-25

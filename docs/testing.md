@@ -574,6 +574,8 @@ Speed of plain and encrypted images, measured on 2026-12-26 before and after thr
 encrypted images: the keys are set up once per image, new encrypted space is no longer written
 twice, and the crypto of runs of 256 KiB and more is spread over up to
 four threads (at least 128 KiB each; shorter runs stay serial). "Before" is commit `3ea8307`.
+A write into new space of an encrypted image holds off all other access until it is stored, so
+reads of existing data wait for it.
 
 **Machine:** i5-1235U (2 P + 8 E cores), NVMe with LUKS and btrfs, Linux 7.4.0-5-cachyos.
 **Method:** 2 GiB of random data, warm page cache, release build, median of three rounds.
