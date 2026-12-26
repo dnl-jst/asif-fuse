@@ -24,6 +24,7 @@ die() {
   exit 1
 }
 
+[ "$(id -u)" != 0 ] || die "do not run as root; it needs no root"
 [ $# = 2 ] || die "usage: scripts/bench.sh DATA WORKDIR"
 asif=${ASIF:-$(dirname "$0")/../target/release/asif}
 reps=${REPS:-3}
@@ -33,7 +34,6 @@ pass=bench-passphrase # protects only the scratch images of this run
 [ -f "$1" ] || die "$1 is not a file"
 raw=$(realpath -- "$1")
 size=$(stat -c %s -- "$raw")
-mb=$((size / 1000000))
 
 made_work=
 if [ -e "$2" ]; then
@@ -70,8 +70,8 @@ t() {
     return 1
   fi
   read -r wall user sys <<<"$out"
-  awk -v n="$name" -v w="$wall" -v u="$user" -v s="$sys" -v m="$mb" \
-    'BEGIN { printf "%-28s %7s %7s %7s %8.0f", n, w, u, s, (w > 0 ? m / w : 0) }'
+  awk -v n="$name" -v w="$wall" -v u="$user" -v s="$sys" -v b="$size" \
+    'BEGIN { printf "%-28s %7s %7s %7s %8.0f", n, w, u, s, (w > 0 ? b / 1000000 / w : 0) }'
 }
 
 # User and system time in seconds of the server of image $1.
@@ -100,12 +100,11 @@ with_pass() {
 attach() { # attach IMAGE ENC [OPTION...]
   local img=$1 enc=$2
   shift 2
-  attached=1
   with_pass "$enc" attach "$@" "$img" "$mnt" >/dev/null 2>"$work/err" || {
     cat "$work/err" >&2
-    attached=
     return 1
   }
+  attached=1
 }
 
 detach() {
