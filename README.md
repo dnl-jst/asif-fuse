@@ -365,7 +365,9 @@ What is known:
   memory and waits until space is freed. For an encrypted image that only holds if the old
   ciphertext of the damaged blocks could be written back; on copy-on-write file systems
   (btrfs, ZFS) that write usually fails too when the disk is full, and then the encrypted
-  image refuses further changes where a plain one would have waited for space.
+  image refuses further changes where a plain one would have waited for space. The same
+  happens if the disk is full when an encrypted image saves: the zeros for its new space are
+  only written then. The file keeps its last saved state.
 
 ## Owners
 

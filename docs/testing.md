@@ -567,3 +567,75 @@ shared libraries):
 Not run here: the aarch64 packages (the release workflow builds and installs them on an aarch64
 runner). A cross build of the binary for `aarch64-unknown-linux-musl` with `rust-lld` in the
 package container was statically linked.
+
+## Performance
+
+Speed of plain and encrypted images, measured on 2026-12-26 before and after three changes to
+encrypted images: the keys are set up once per image, the zeros of new encrypted space are written
+only once (at the next sync), and the crypto of runs of 256 KiB and more is spread over up to four
+threads (at least 128 KiB each; shorter runs stay serial). "Before" is commit `3ea8307`.
+
+**Machine:** i5-1235U (2 P + 8 E cores), NVMe with LUKS and btrfs, Linux 7.4.0-5-cachyos.
+**Method:** 2 GiB of random data, warm page cache, release build, median of three rounds.
+`scripts/bench.sh` runs every case except `mount` (without root; its header explains how):
+
+```sh
+cargo build --release --locked
+head -c 2G /dev/urandom > data.raw
+scripts/bench.sh data.raw work
+```
+
+The timings of this laptop flip between two speeds, so single runs vary, sometimes by a factor of
+two. All numbers are MB/s.
+
+Before:
+
+| | plain | encrypted |
+|---|---|---|
+| `from-raw` | 2080 | 130 |
+| `to-raw` | 1990 | 547 |
+| `attach`, read | 905–1270 | 470–520 |
+| `attach`, write into a new image | 530 | 104 |
+| `attach`, overwrite | 530 | 152 |
+| `mount`, write | 312 | 138–155 |
+| `mount`, read | 2830–3060 | 1370–1450 |
+
+The `mount` numbers come from a script outside the repository that runs as root, with
+linux-apfs-rw built from master `9b5630a`, since 0.3.22 does not build on kernel 7.4.
+
+After (`attach`, read: `dd` with blocks of 1 MiB and of 128 KiB):
+
+| | plain | encrypted |
+|---|---|---|
+| `from-raw` | 3470 | 933 |
+| `to-raw` | 3650 | 1820 |
+| `attach`, read | 4170–5700 | 1840–2290 |
+| `attach`, write into a new image | 1440 | 771 |
+| `attach`, overwrite | 1460 | 612 |
+
+`mount` after the change is still to be measured (it needs root).
+
+The two tables are from different sessions, and even plain images, whose speed these changes do
+not aim at, are far faster in the second one. So do not read the gain off them. For that, the old
+and the new build were also run in turns in one session (five rounds each, median):
+
+| | plain, before / after | encrypted, before / after |
+|---|---|---|
+| `from-raw` | 3010 / 2730 | 229 / 854 |
+| `to-raw` | 2930 / 2390 | 832 / 1340 |
+| `attach`, read | 3490–4350 / 3560–4920 | 1240–1270 / 1790–2260 |
+| `attach`, write into a new image | 1170 / 1260 | 240 / 652 |
+| `attach`, overwrite | 1270 / 1250 | 389 / 534 |
+
+The differences between the plain columns show how much the measurements scatter. The design
+aimed for reading encrypted images (`to-raw`, `attach`) within about 1.5 times the time of plain
+ones; that is not reached (about 1.6 to 2.8 times here, 1.8 to 3.1 times in the "after" table).
+It also aimed for `from-raw --encrypt` and writes into new encrypted images at least 3 times as
+fast as before: `from-raw` reaches that (3.7 times in the same session), writing into a new image
+just not (2.7 times).
+
+**A full disk and the deferred zeros.** Because the zeros of new space in an encrypted image are
+written at the next sync, a disk that is full at that moment makes the flush fail, which poisons
+the image: the server accepts no more writes, and the file keeps its last synced state. Before,
+only the one write that grew the file failed. Data writes themselves still fail with "no room" as
+before.
