@@ -73,6 +73,8 @@ impl Storage for FileStorage {
 
 /// The storage of an image file that may or may not be encrypted: the file itself, or the
 /// decrypted view of an encrypted one.
+// One value per open image, so the size of the cipher state in `Encrypted` does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum AnyStorage {
     Plain(FileStorage),
     Encrypted(EncryptedStorage<FileStorage>),

@@ -19,6 +19,8 @@ workflow refuses the tag otherwise and uses the text of the entry as the release
 - The passphrase is asked for on the terminal, or read from standard input with
   `--stdin-passphrase`.
 - The round trip in CI includes encrypted images.
+- The crypto of large reads and writes runs on several cores; for measured speeds see
+  [docs/testing.md](docs/testing.md#performance).
 
 ## [0.1.0] - 2026-12-25
 
